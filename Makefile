@@ -1,33 +1,35 @@
 CXX ?= c++
 PACKAGES = libcurl expat zlib jsoncpp
 CPPFLAGS += $(shell pkg-config --cflags $(PACKAGES))
-CXXFLAGS ?= -O2
+OPTIMIZE ?= -O2
+CXXFLAGS ?= $(OPTIMIZE)
 CXXFLAGS += -std=c++23 -Wall -Wextra -Wpedantic -pthread -MMD -MP
 LDLIBS += -pthread $(shell pkg-config --libs $(PACKAGES))
 SOURCES := $(wildcard src/*.cpp)
-OBJECTS := $(SOURCES:src/%.cpp=build/%.o)
+BUILD_DIR ?= build
+OBJECTS := $(SOURCES:src/%.cpp=$(BUILD_DIR)/%.o)
 PREFIX ?= /usr/local
 
 .PHONY: all clean install test
-all: build/site-audit
-build/site-audit: $(OBJECTS)
+all: $(BUILD_DIR)/site-audit
+$(BUILD_DIR)/site-audit: $(OBJECTS)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
-build/%.o: src/%.cpp
-	@mkdir -p build
+$(BUILD_DIR)/%.o: src/%.cpp
+	@mkdir -p "$(BUILD_DIR)"
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 -include $(OBJECTS:.o=.d)
 
-test: all build/desktop-invariants
-	build/desktop-invariants
-	python3 tests/test_audit.py
+test: all $(BUILD_DIR)/desktop-invariants
+	$(BUILD_DIR)/desktop-invariants
+	SITE_AUDIT_BINARY="$(abspath $(BUILD_DIR)/site-audit)" python3 tests/test_audit.py
 
-build/desktop-invariants: desktop/invariants_test.cpp desktop/model.hpp
-	@mkdir -p build
+$(BUILD_DIR)/desktop-invariants: desktop/invariants_test.cpp desktop/model.hpp
+	@mkdir -p "$(BUILD_DIR)"
 	$(CXX) $(CXXFLAGS) $< -o $@
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 755 build/site-audit "$(DESTDIR)$(PREFIX)/bin/site-audit"
+	install -m 755 $(BUILD_DIR)/site-audit "$(DESTDIR)$(PREFIX)/bin/site-audit"
 
 clean:
-	rm -rf build
+	rm -rf "$(BUILD_DIR)"

@@ -162,3 +162,10 @@ See [desktop invariants](desktop/invariants.md) for the state, layout and persis
 For live Search Console, set `SITE_AUDIT_GSC_TOKEN` to an access token with Search Console read-only access. The export path expects `{"property":"https://example.com/","sitemaps":[...],"inspections":[...]}` where each inspection has a `url` and an `inspectionResult` from the official API. An optional `captured_at` records when the export was made. A crawler-log import accepts `{"events":[{"ip":"...","status":403,"url":"/sitemap.xml","timestamp":"..."}]}` from your own server. Matching uses the published address ranges at the time of the audit. Review historical addresses against their historical ranges if precision matters.
 
 A crawl checkpoint describes the current frontier. Reuse it to continue that crawl. Use `--full` with the same options to rebuild the frontier after deploying a changed site. The reports expose budgets and incomplete observations so an agent can distinguish a coverage gap from a regression.
+
+## CI
+
+- Pull requests to `main` run the Linux integration suite, real Chrome and the desktop layout tests. A PR that touches only this README or `desktop/invariants.md` completes the Linux check without building. If GitHub cannot verify the changed files, the workflow runs the tests.
+- A code push to `main` runs the optimized Linux build and the Windows package build, including the native window smoke test and real Chrome. Windows caches vcpkg binary packages, and vcpkg checks their ABI before reuse.
+- Use **Build and test → Run workflow** on GitHub for a Windows package from a selected branch or for the full Linux, Windows and macOS matrix. Manual dispatch is available once the workflow is on the default branch.
+- Starting a newer run for the same PR cancels the superseded run. For a fast local cold build, use `make -j4 BUILD_DIR=build/fast OPTIMIZE=-O0 test`. Use the default `make test` to test your regular optimized build.
