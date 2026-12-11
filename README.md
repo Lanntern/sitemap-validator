@@ -167,5 +167,26 @@ A crawl checkpoint describes the current frontier. Reuse it to continue that cra
 
 - Pull requests to `main` run the Linux integration suite, real Chrome and the desktop layout tests. A PR that touches only this README or `desktop/invariants.md` completes the Linux check without building. If GitHub cannot verify the changed files, the workflow runs the tests.
 - A code push to `main` runs the optimized Linux build and the Windows package build, including the native window smoke test and real Chrome. Windows caches vcpkg binary packages, and vcpkg checks their ABI before reuse.
-- Use **Build and test → Run workflow** on GitHub for a Windows package from a selected branch or for the full Linux, Windows and macOS matrix. Manual dispatch is available once the workflow is on the default branch.
+- Changes under `macos/` also build and test the Mac app. Use **Build and test → Run workflow** on GitHub for an individual platform package or the full Linux, Windows and macOS matrix. Manual dispatch is available once the workflow is on the default branch.
 - Starting a newer run for the same PR cancels the superseded run. For a fast local cold build, use `make -j4 BUILD_DIR=build/fast OPTIMIZE=-O0 test`. Use the default `make test` to test your regular optimized build.
+
+## macOS app
+
+Site Audit runs on macOS Sonoma 14 and later. The macOS ZIP contains the app, the C++23 audit engine, and its third-party runtime libraries.
+
+- Start a scan with **⌘N**, run it with **⌘R**, or stop an active operation with **⌘.**. Save sites and scan options in the sidebar. Scope choices cover a standard or full audit, sitemap files, robots.txt, and llms.txt.
+- Search local scan history, compare a report with an earlier scan of the same URL, and keep notes in the inspector. Use **⌘Y** for Quick Look, **⌘⇧F** to reveal a report in Finder, or share from the report menu.
+- Import a report by opening a `.siteaudit` file, dropping it onto the window, or pressing **⌘O**. Export a portable `.siteaudit` file, HTML, or CSV. Settings include default scan options, browser selection, and opt-in notifications for background scans.
+- Reports are stored in `~/Library/Application Support/Site Audit/Reports`. Removing a report moves its folder to the Trash.
+
+Build on either Apple silicon or Intel with the Xcode command-line tools:
+
+```sh
+brew install pkgconf curl expat jsoncpp zlib
+export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
+SITE_AUDIT_MAC_SMOKE=1 bash macos/package.sh
+```
+
+The build produces a native ZIP for the build machine's architecture in `build/macos`. The GitHub workflow packages Apple silicon by default for macOS app changes. Choose **macos-intel** in the manual workflow for Intel. Default CI bundles are ad hoc signed. A build with a Developer ID may set `SITE_AUDIT_MAC_SIGN_IDENTITY`; notarization still requires an Apple developer account and a separate submission.
+
+The bundled headless browser checks require an installed Chromium-based browser. The app does not download one. The local scan, comparison, and export paths work without it.

@@ -1,0 +1,183 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import UserNotifications
+
+struct AuditOptionsView: View {
+    @Binding var options: ScanOptions
+    var browserAvailable = false
+    @State private var advanced = false
+
+    var body: some View {
+        Section("Scan Options") {
+            Picker("Scope", selection: $options.mode) {
+                ForEach(ScanMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            Text(options.mode.description)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            if options.mode.supportsBrowser {
+                Toggle("Browser checks", isOn: $options.browser)
+                    .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
+                            "Choose an installed Chromium-based browser in Settings.")
+                if options.browser && !browserAvailable {
+                    Text("Choose a browser in Settings to use this option.").foregroundStyle(.secondary)
+                }
+            }
+        }
+        Section {
+            DisclosureGroup("Advanced", isExpanded: $advanced) {
+                if options.mode.supportsBrowser {
+                    Toggle("Compare fetch and delivery behavior", isOn: $options.diagnostics)
+                    Toggle("Flag pages that should be indexable", isOn: $options.requireIndexable)
+                    Toggle("Check media URLs from sitemaps", isOn: $options.checkMedia)
+                    Toggle("Compare internal links with the sitemap", isOn: $options.followLinks)
+                    if options.followLinks {
+                        Stepper(value: $options.crawlBudget, in: 1...250_000) {
+                            LabeledContent("Crawl limit", value: options.crawlBudget.formatted())
+                        }
+                    }
+                    Toggle("Limit page checks", isOn: $options.limitPages)
+                    if options.limitPages {
+                        Stepper(value: $options.pageBudget, in: 1...250_000) {
+                            LabeledContent("Page limit", value: options.pageBudget.formatted())
+                        }
+                    }
+                    TextField("Changed routes", text: value($options.changedRoutes), axis: .vertical)
+                        .lineLimit(1...4)
+                    TextField("Preview origins", text: $options.previewOrigins, axis: .vertical).lineLimit(1...4)
+                    fileRow("Source map", $options.sourceMap, types: [.json])
+                    fileRow("Source repository", $options.sourceRepository, folders: true)
+                    TextField("Changed since Git ref", text: value($options.changedSince))
+                    fileRow("Route manifest", $options.routeManifest, types: [.json])
+                    TextField("Compare with site", text: value($options.compareSite))
+                    fileRow("Redirect map", $options.redirectMap, types: [.json])
+                    fileRow("Search Console export", $options.searchConsoleExport, types: [.json])
+                    fileRow("Crawler log", $options.crawlerLog, types: [.json])
+                }
+                if options.mode == .sitemap || options.mode.supportsBrowser {
+                    TextField("Sitemap URLs", text: $options.sitemapURLs, axis: .vertical).lineLimit(1...4)
+                }
+                if options.mode == .robots || options.mode.supportsBrowser {
+                    TextField("Robots paths", text: $options.crawlerPaths, axis: .vertical).lineLimit(1...4)
+                }
+                if options.mode != .sitemap {
+                    TextField("Crawler names", text: $options.crawlerAgents, axis: .vertical).lineLimit(1...4)
+                }
+                if options.mode == .llms || options.mode.supportsBrowser {
+                    TextField("LLMs.txt URLs", text: $options.llmsURLs, axis: .vertical).lineLimit(1...4)
+                }
+                TextField("Allowed origins", text: $options.extraOrigins, axis: .vertical).lineLimit(1...4)
+                Text("For lists, enter one value per line.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func value(_ binding: Binding<String?>) -> Binding<String> {
+        Binding(get: { binding.wrappedValue ?? "" }, set: { binding.wrappedValue = $0.isEmpty ? nil : $0 })
+    }
+
+    private func fileRow(_ name: String, _ path: Binding<String?>, types: [UTType] = [], folders: Bool = false) -> some View {
+        HStack {
+            Text(name)
+            Spacer()
+            if let file = path.wrappedValue {
+                Text(URL(fileURLWithPath: file).lastPathComponent)
+                    .foregroundStyle(.secondary).lineLimit(1).help(file)
+                Button("Clear", systemImage: "xmark.circle") { path.wrappedValue = nil }
+                    .labelStyle(.iconOnly)
+                    .accessibilityLabel("Clear \(name)")
+            }
+            Button("Choose…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = folders
+                panel.canChooseFiles = !folders
+                panel.allowedContentTypes = types
+                panel.prompt = "Choose"
+                panel.message = name
+                panel.begin { response in
+                    if response == .OK { path.wrappedValue = panel.url?.path }
+                }
+            }
+            .accessibilityLabel("Choose \(name)")
+        }
+    }
+}
+
+struct ApplicationSettings: View {
+    @ObservedObject var workspace: Workspace
+    @AppStorage("BrowserPath") private var browserPath = ""
+    @AppStorage("NotifyWhenDone") private var notifications = false
+    @State private var defaults: ScanOptions
+    @State private var notificationStatus: String?
+
+    init(workspace: Workspace) {
+        self.workspace = workspace
+        _defaults = State(initialValue: workspace.defaultOptions)
+    }
+
+    var body: some View {
+        TabView {
+            Form {
+                Section("Browser") {
+                    LabeledContent("Chromium browser") {
+                        Text(workspace.configuredBrowser()?.lastPathComponent ?? "Unavailable")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Button("Choose Browser…", action: selectBrowser)
+                        if !browserPath.isEmpty { Button("Use Automatic Detection") { browserPath = "" } }
+                    }
+                    if !browserPath.isEmpty { Text(browserPath).lineLimit(2).foregroundStyle(.secondary) }
+                }
+                Section("Notifications") {
+                    Toggle("Notify when a background scan finishes", isOn: Binding(
+                        get: { notifications }, set: { enabled in
+                            if !enabled { notifications = false; return }
+                            Task { @MainActor in
+                                do {
+                                    notifications = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+                                    notificationStatus = notifications ? nil : "Notifications are disabled in System Settings."
+                                } catch { notificationStatus = error.localizedDescription }
+                            }
+                        }
+                    ))
+                    if let notificationStatus { Text(notificationStatus).foregroundStyle(.secondary) }
+                }
+                Section("Reports") {
+                    Button("Show Report Folder in Finder", systemImage: "folder") {
+                        NSWorkspace.shared.open(workspace.disk.history)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("General", systemImage: "gearshape") }
+            Form {
+                AuditOptionsView(options: $defaults, browserAvailable: workspace.configuredBrowser() != nil)
+                Button("Restore Defaults") { defaults = ScanOptions() }
+            }
+            .formStyle(.grouped)
+            .onChange(of: defaults) { _, value in workspace.setDefaultOptions(value) }
+            .tabItem { Label("Scan Defaults", systemImage: "slider.horizontal.3") }
+        }
+        .padding(12)
+        .frame(width: 520, height: 480)
+    }
+
+    private func selectBrowser() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application, .unixExecutable]
+        panel.canChooseDirectories = false
+        panel.prompt = "Choose"
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            if let bundle = Bundle(url: url), let executable = bundle.executableURL {
+                browserPath = executable.path
+            } else {
+                browserPath = url.path
+            }
+        }
+    }
+}

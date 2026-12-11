@@ -124,7 +124,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
     for (const auto& sitemap : report.sitemaps) {
         out << "<tr><td><code>" << escape(sitemap["url"].asString()) << "</code></td>";
         for (const auto* key : {"entries", "lastmod_valid", "lastmod_missing", "status"}) {
-            out << "<td>" << (sitemap.isMember(key) ? sitemap[key].asString() : "—") << "</td>";
+            out << "<td>" << (sitemap.isMember(key) ? escape(sitemap[key].asString()) : "—") << "</td>";
         }
         out << "<td><code>" << escape(sitemap["discovered_from"].asString()) << "</code></td></tr>";
     }
@@ -134,8 +134,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                "<th scope=col>HTTP</th><th scope=col>Bytes</th><th scope=col>Links checked</th></tr></thead><tbody>";
         for (const auto& file : report.crawl_files) {
             out << "<tr><td><code>" << escape(file["url"].asString()) << "</code></td><td>"
-                << file["status"].asString() << "</td><td>" << file["bytes"].asString() << "</td><td>"
-                << (file.isMember("checked_links") ? file["checked_links"].asString() : "—") << "</td></tr>";
+                << escape(file["status"].asString()) << "</td><td>" << escape(file["bytes"].asString()) << "</td><td>"
+                << (file.isMember("checked_links") ? escape(file["checked_links"].asString()) : "—") << "</td></tr>";
         }
         out << "</tbody></table></div>";
     }
@@ -324,4 +324,37 @@ void write_json_atomic(const std::filesystem::path& path, const Value& value) {
 #else
     std::filesystem::rename(file, path);
 #endif
+}
+
+Report report_from_json(const Value& value) {
+    if (!value.isObject() || !value["schema_version"].isInt() || value["schema_version"].asInt() != 1 ||
+        !value["target"].isString() || !value["summary"].isObject() ||
+        !value["findings"].isArray() || !value["coverage_complete"].isBool())
+        throw std::runtime_error("Expected a complete schema v1 Site Audit report");
+    Report report;
+    report.target = value["target"].asString();
+    report.profile = value["audit_profile"];
+    report.complete = value["coverage_complete"].asBool();
+    report.discovered = value["summary"]["unique_page_urls"].asUInt();
+    report.page_limit = value["summary"]["page_check_limit"].asUInt();
+    report.pages = value["pages"];
+    report.sitemaps = value["sitemaps"];
+    report.browsers = value["browser_pages"];
+    report.crawl_files = value["crawl_files"];
+    report.source_history = value["source_history"];
+    report.inventory = value["sitemap_inventory"];
+    report.diagnostics = value["diagnostics"];
+    for (const auto& finding : value["findings"]) {
+        if (!finding.isObject() || !finding["severity"].isString() || !finding["code"].isString() ||
+            !finding["url"].isString() || !finding["message"].isString())
+            throw std::runtime_error("Invalid finding in the report");
+        auto severity = finding["severity"].asString();
+        if (severity != "info" && severity != "warning" && severity != "error")
+            throw std::runtime_error("Invalid finding severity in the report");
+        report.add(finding["severity"].asString(), finding["code"].asString(), finding["url"].asString(),
+                   finding["message"].asString(), finding["sitemap"].asString(), finding["line"].asUInt(),
+                   finding["fix"].asString(), finding["evidence"]);
+    }
+    for (const auto& url : value["unverified_urls"]) report.incomplete_urls.insert(url.asString());
+    return report;
 }

@@ -427,6 +427,25 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(two["diagnostics"]["discovery"]["crawl_complete"])
             self.assertEqual(2, two["diagnostics"]["discovery"]["reached_urls"])
 
+    def test_render_saved_report_offline(self):
+        report = self.audit("--sitemap-only", target="/discovery.xml")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            saved = directory / "report.json"
+            html = directory / "rendered.html"
+            csv = directory / "findings.csv"
+            report["sitemaps"][0]["entries"] = "<img src=x onerror=alert(1)>"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--baseline", saved, "--html", html, "--csv", csv],
+                           capture_output=True, check=True, timeout=15)
+            self.assertIn("Baseline comparison", html.read_text(encoding="utf-8"))
+            self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html.read_text(encoding="utf-8"))
+            self.assertIn("severity,code", csv.read_text(encoding="utf-8"))
+            response = subprocess.run([BINARY, "report", saved, "--html", saved],
+                                      capture_output=True, timeout=15)
+            self.assertEqual(response.returncode, 2)
+            self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["schema_version"], 1)
+
     def test_exact_changed_routes_and_xml_error_positions(self):
         exact = self.audit("--only", "sitemap", "--changed-only", "--changed", "/good",
                            target="/discovery.xml")

@@ -13,6 +13,7 @@ namespace {
 constexpr auto help = R"HELP(site-audit 0.1.0
 
 Usage: site-audit SITE [options]
+       site-audit report INPUT [--baseline JSON] [--html PATH] [--csv PATH]
 
 Options
   --sitemap URL         Override discovery. Repeat for multiple sitemaps.
@@ -188,6 +189,32 @@ Options parse_args(int argc, char** argv) {
     return options;
 }
 
+int render_saved_report(int argc, char** argv) {
+    if (argc < 3) throw std::runtime_error("report requires an input JSON path");
+    const auto input = utf8_path(argv[2]);
+    std::filesystem::path html, csv, baseline;
+    for (int i = 3; i < argc; ++i) {
+        const string option = argv[i];
+        if (++i >= argc || !*argv[i]) throw std::runtime_error("Missing value for " + option);
+        if (option == "--html") html = utf8_path(argv[i]);
+        else if (option == "--csv") csv = utf8_path(argv[i]);
+        else if (option == "--baseline") baseline = utf8_path(argv[i]);
+        else throw std::runtime_error("Unknown report option: " + option);
+    }
+    if (html.empty() && csv.empty()) throw std::runtime_error("report requires --html or --csv");
+    auto same = [](const auto& a, const auto& b) {
+        return !a.empty() && !b.empty() && (std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b) ||
+            (std::filesystem::exists(a) && std::filesystem::exists(b) && std::filesystem::equivalent(a, b)));
+    };
+    if (same(input, html) || same(input, csv) || same(html, csv) || same(baseline, html) || same(baseline, csv))
+        throw std::runtime_error("Report inputs and outputs must identify different files");
+    auto report = report_from_json(read_json(input));
+    if (!baseline.empty()) report.compare(read_json(baseline));
+    if (!html.empty()) write_html(html, report);
+    if (!csv.empty()) write_csv(csv, report, {});
+    return 0;
+}
+
 void print_text(const Report& report) {
     Json::StreamWriterBuilder writer;
     writer["indentation"] = "";
@@ -219,6 +246,7 @@ int run_cli(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     try {
+        if (argc > 1 && string(argv[1]) == "report") return render_saved_report(argc, argv);
         auto options = parse_args(argc, argv);
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;

@@ -117,6 +117,7 @@ struct Xml {
 Xml parse_xml(const string& body);
 
 Value read_json(const std::filesystem::path& path);
+Report report_from_json(const Value& value);
 void write_json_atomic(const std::filesystem::path& path, const Value& value);
 string body_fingerprint(std::string_view input);
 Value audit_profile(const Options& options);

@@ -86,28 +86,6 @@ void json_file(const fs::path& path, const Value& value) {
     output.close();
 }
 
-Report restore_report(const Value& value) {
-    Report report;
-    report.target = value["target"].asString();
-    report.profile = value["audit_profile"];
-    report.complete = value["coverage_complete"].asBool();
-    report.discovered = value["summary"]["unique_page_urls"].asUInt();
-    report.page_limit = value["summary"]["page_check_limit"].asUInt();
-    report.pages = value["pages"];
-    report.sitemaps = value["sitemaps"];
-    report.browsers = value["browser_pages"];
-    report.crawl_files = value["crawl_files"];
-    report.source_history = value["source_history"];
-    report.inventory = value["sitemap_inventory"];
-    report.diagnostics = value["diagnostics"];
-    for (const auto& finding : value["findings"]) {
-        report.add(finding["severity"].asString(), finding["code"].asString(), finding["url"].asString(),
-                   finding["message"].asString(), finding["sitemap"].asString(), finding["line"].asUInt(),
-                   finding["fix"].asString(), finding["evidence"]);
-    }
-    for (const auto& url : value["unverified_urls"]) report.incomplete_urls.insert(url.asString());
-    return report;
-}
 
 class PendingDirectory {
     fs::path path;
@@ -357,7 +335,7 @@ class Window {
         if (compare_previous) {
             auto* prior = scans.previous();
             if (!prior) return;
-            auto current = restore_report(read_json(reports / selected->id / L"report.json"));
+            auto current = report_from_json(read_json(reports / selected->id / L"report.json"));
             current.compare(read_json(reports / prior->id / L"report.json"));
             auto comparisons = data / L"comparisons";
             fs::create_directories(comparisons);
