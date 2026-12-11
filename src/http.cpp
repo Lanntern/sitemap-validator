@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "http_cache.hpp"
 
 #include <curl/curl.h>
 #include <zlib.h>
@@ -90,13 +91,23 @@ size_t header_callback(char* buffer, size_t size, size_t count, void* opaque) no
 }
 }
 
-Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit) {
+Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
+               const HttpCache& cache) {
     Response response;
     std::set<string> visited;
     Url next = url;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     if (!handle) throw std::runtime_error("Cannot allocate HTTP client");
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+
+    auto entry = origins.contains(url.origin) ? read_cache(url, limit, cache) : CachedResponse{};
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> validators(nullptr, curl_slist_free_all);
+    if (entry.stored) {
+        auto tag = entry.stored->header("etag");
+        auto last_modified = entry.stored->header("last-modified");
+        auto header = tag.empty() ? "If-Modified-Since: " + last_modified : "If-None-Match: " + tag;
+        validators.reset(curl_slist_append(nullptr, header.c_str()));
+    }
 
     for (;;) {
         response.final_url = next.absolute;
@@ -125,6 +136,7 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
         curl_easy_setopt(handle.get(), CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT_MS, static_cast<long>(remaining));
         curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(handle.get(), CURLOPT_HTTPHEADER, response.redirects.empty() ? validators.get() : nullptr);
         curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, body_callback);
         curl_easy_setopt(handle.get(), CURLOPT_WRITEDATA, &transfer);
         curl_easy_setopt(handle.get(), CURLOPT_HEADERFUNCTION, header_callback);
@@ -135,15 +147,33 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
             response.error = curl_easy_strerror(result);
             return response;
         }
+        if (response.status == 304 && response.redirects.empty() && validators && entry.stored) {
+            for (auto& [name, values] : response.headers) {
+                if (name != "content-length" && name != "content-range")
+                    entry.stored->headers[name] = std::move(values);
+            }
+            response = std::move(*entry.stored);
+            response.revalidated = true;
+            save_cache(url, limit, entry, response);
+            return response;
+        }
         auto redirect = response.header("location");
         if ((response.status != 301 && response.status != 302 && response.status != 303 &&
-             response.status != 307 && response.status != 308) || redirect.empty()) return response;
+             response.status != 307 && response.status != 308) || redirect.empty()) {
+            save_cache(url, limit, entry, response);
+            return response;
+        }
         auto destination = parse_url(redirect, next.absolute);
         if (!destination) {
             response.error = "Invalid redirect Location";
             return response;
         }
         response.redirects.push_back(destination->absolute);
+        if (!entry.path.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(entry.path, ignored);
+            entry.path.clear();
+        }
         next = *destination;
     }
 }
@@ -179,6 +209,10 @@ Value response_evidence(const Response& response) {
     Value value(Json::objectValue);
     value["status"] = static_cast<Json::Int64>(response.status);
     value["final_url"] = response.final_url;
+    if (response.revalidated) {
+        value["http_status"] = 304;
+        value["revalidated"] = true;
+    }
     value["content_type"] = response.header("content-type");
     Value headers(Json::objectValue);
     for (const auto* key : {"last-modified", "etag", "content-encoding", "x-robots-tag", "link",
@@ -197,7 +231,7 @@ Value response_evidence(const Response& response) {
 
 
 std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
-                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body) {
+                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache) {
     std::vector<Response> results(urls.size());
     std::atomic_size_t position{0};
     {
@@ -212,7 +246,7 @@ std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<s
             workers.emplace_back([&] {
                 for (size_t index = position++; index < urls.size(); index = position++) {
                     try {
-                        results[index] = fetch(urls[index], origins, timeout, limit);
+                        results[index] = fetch(urls[index], origins, timeout, limit, cache);
                         if (!retain_body) string().swap(results[index].body);
                     } catch (const std::exception& error) {
                         results[index].error = error.what();

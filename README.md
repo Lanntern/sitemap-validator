@@ -78,3 +78,50 @@ SITE_AUDIT_CHROME=google-chrome make test
 ```
 
 The suite serves local fixtures and exercises the browser protocol with a deterministic test process. Setting `SITE_AUDIT_CHROME` also runs the browser tests in real headless Chrome against the same local server.
+
+## Incremental and release checks
+
+Create a baseline from a known deployment, then keep the same audit scope when comparing changes. The example uses a local preview with a stable URL.
+
+```sh
+site-audit http://localhost:4321 --only sitemap --json baseline.json
+site-audit http://localhost:4321 --only sitemap --baseline baseline.json --new-only \
+  --changed /docs/api --cache-dir .site-audit-cache --json audit.json --html audit.html
+site-audit http://localhost:4321 --only sitemap --full --baseline baseline.json --new-only --json -
+```
+
+- The JSON classifies findings as new, recurring, or escalated. The baseline section also lists prior findings as fixed or unverified. It requires a comparable audit scope and adequate coverage to declare a prior finding fixed. A current failure to fetch or inspect the affected resource can leave the prior finding unverified. Line-number changes alone do not create a new finding. Add `--fail-on warning` to gate on warnings as well.
+- `--changed` moves specified routes ahead of the normal HTTP sample and adds routes missing from the sitemap. With default browser targets, up to five changed routes also receive a live browser check. Explicit `--browser-url` arguments control browser coverage independently.
+- `--cache-dir` enables a local cache for native HTTP responses. The auditor revalidates with an ETag or Last-Modified header, reuses the saved representation after HTTP 304, and records the revalidation in JSON. Redirects, private responses, and responses marked `no-store` are excluded. The cache retains downloaded content until you remove it. Choose a directory outside the site’s public output and version control.
+- `--full` bypasses saved responses and raises the default budgets to 250,000 page URLs, 1,000 sitemap requests, and 1,000 live links per llms.txt. Explicit limits take precedence and the protocol limits and origin scope still apply. Use this mode for deployments where response headers may change independently of the body validator.
+
+## Production indexing policy
+
+```sh
+site-audit https://example.com --full --expect-indexable \
+  --preview-origin https://preview.example.com --json -
+```
+
+Native page checks compare sitemap entries against HTTP Link and the first 96 KiB of the HTML head. A conflict between canonical declarations and a canonical pointing away from the listed URL have separate finding codes. `--expect-indexable` checks the entry page and sampled URLs for Googlebot crawl blocks and noindex directives. Use `--preview-origin` for each hostname you want forbidden in public sitemap, canonical, and llms.txt references. A preview origin stays outside the native fetch scope unless explicitly added with `--allow-origin`.
+
+For curated HTML links, the auditor also compares the response against a bounded missing-route probe on that origin. An identical HTTP 200 response is flagged as a likely fallback, with evidence for reviewing shared page shells.
+
+## Git-based lastmod validation
+
+Supply a route-to-source map for pages whose content files you know. For example, save this as `audit-routes.json`.
+
+```json
+{
+  "routes": {
+    "/docs/api": ["docs/api.md", "data/api-reference.json"],
+    "/": ["content/home.md"]
+  }
+}
+```
+
+```sh
+site-audit http://localhost:4321 --only sitemap --source-repo . \
+  --source-map audit-routes.json --changed-since HEAD~1 --json -
+```
+
+Paths are relative to the Git worktree root. The checker compares an XML sitemap date with the latest mapped file’s Git committer timestamp on the checked-out revision. Date-only values compare against the UTC day, and timestamp values compare at second precision after timezone conversion. Missing, later, and earlier values have separate findings. Uncommitted or unavailable mapped sources are reported as unverified. Map the files that represent meaningful page changes. For a deployed audit, use the same source revision as the deployment. `--changed-since` also prioritizes mapped routes with committed or working-tree changes relative to the supplied ref.

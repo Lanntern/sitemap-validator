@@ -280,8 +280,8 @@ void audit_robots(const Url& url, const Response& response, const Options& optio
 }
 
 void audit_llms(const Url& url, const Url& root, const Options& options, const std::set<string>& origins,
-                const Response& root_robots, Report& report) {
-    auto response = fetch(url, origins, options.timeout, llms_limit);
+                const Response& root_robots, Report& report, const HttpCache& cache) {
+    auto response = fetch(url, origins, options.timeout, llms_limit, cache);
     auto item = response_evidence(response);
     item["type"] = "llms";
     item["url"] = url.absolute;
@@ -381,11 +381,35 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
         if (origins.contains(link.url.origin) && live_targets.size() < options.max_llms_links &&
             live_index.try_emplace(link.url.absolute, live_targets.size()).second) live_targets.push_back(link.url);
     }
-    auto responses = fetch_batch(live_targets, origins, options.timeout, 8 * 1024, options.jobs, true);
+    auto responses = fetch_batch(live_targets, origins, options.timeout, 8 * 1024, options.jobs, true, cache);
     std::map<string, std::vector<RobotsRule>> link_rules;
     if (root_robots.status == 200 && !root_robots.truncated && root_robots.error.empty() && !html_payload(root_robots)) {
         for (const auto& bot : options.bots) link_rules.try_emplace(bot, crawler_rules(root_robots.body, bot));
     }
+    std::map<string, Response> fallback_probes;
+    auto fallback = [&](const Response& candidate) -> const Response* {
+        if (candidate.status != 200 || candidate.truncated || candidate.body.empty() ||
+            (!lower(candidate.header("content-type")).starts_with("text/html") && !html_payload(candidate))) return nullptr;
+        auto final = parse_url(candidate.final_url);
+        if (!final) return nullptr;
+        auto folder = final->path.substr(0, final->path.rfind('/') + 1);
+        auto file = std::string_view(final->path).substr(folder.size());
+        auto dot = file.rfind('.');
+        auto suffix = dot == file.npos ? string() : string(file.substr(dot));
+        if (suffix.size() > 12) suffix.clear();
+        // One control request per route shape, with a fixed budget per file.
+        auto control = final->origin + folder + "site-audit-missing-497da971" + suffix;
+        if (control == final->absolute || live_index.contains(control)) return nullptr;
+        auto existing = fallback_probes.find(control);
+        if (existing == fallback_probes.end()) {
+            if (fallback_probes.size() >= 8) return nullptr;
+            existing = fallback_probes.emplace(control, fetch(*parse_url(control), origins, options.timeout,
+                                                               8 * 1024, cache)).first;
+        }
+        const auto& missing = existing->second;
+        return missing.error.empty() && missing.status == 200 && !missing.truncated &&
+               (missing.final_url == candidate.final_url || missing.body == candidate.body) ? &missing : nullptr;
+    };
     for (const auto& link : links) {
         auto [seen, added] = unique.emplace(link.reference, link.line);
         if (!added) {
@@ -396,6 +420,9 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
         entry["url"] = link.reference;
         entry["line"] = link.line;
         entry["label"] = link.label;
+        if (std::ranges::find(options.preview_origins, link.url.origin) != options.preview_origins.end())
+            report.add("warning", "policy.preview_llms_url", link.reference, "Curated link points to a configured preview origin.",
+                       url.absolute, link.line, "Publish the public resource URL.");
         if (link.url.origin == root.origin) {
             for (const auto& [bot, rules] : link_rules) {
                 if (auto rule = blocking_rule(rules,
@@ -420,6 +447,7 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
             entry["checked"] = true;
             entry["response"] = response_evidence(linked);
             if (!linked.error.empty() || linked.status < 200 || linked.status >= 300) {
+                report.incomplete_urls.insert(link.url.absolute);
                 report.add("warning", "llms.link_fetch", link.url.absolute, "Curated link did not return a successful HTTP response.",
                            url.absolute, link.line, "Fix the destination or update the link to the current resource.", entry["response"]);
             } else {
@@ -429,6 +457,13 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
                      (lower(linked.header("content-type")).starts_with("text/html") || html_payload(linked)))
                     report.add("warning", "llms.link_html_fallback", link.url.absolute, "A text resource returned HTML.",
                                url.absolute, link.line, "Check that the raw Markdown or text route is deployed.", entry["response"]);
+                if (auto match = fallback(linked)) {
+                    Value evidence = entry["response"];
+                    evidence["control_response"] = response_evidence(*match);
+                    report.add("warning", "llms.link_soft_404", link.url.absolute,
+                               "Curated resource returned the same HTML as a missing-route probe.", url.absolute, link.line,
+                               "Check deployment and fallback routing for this resource.", evidence);
+                }
                 auto [other, first] = checked_destinations.emplace(linked.final_url, link.line);
                 if (!first && !link.url.fragment) issue("info", "duplicate_destination",
                                   "Another curated link reaches the same final URL from line " + std::to_string(other->second) + ".", link.line);
@@ -441,6 +476,7 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
         issue("info", "link_budget", "The audit skipped " + std::to_string(skipped_budget) + " in-scope links at the configured budget.", 0);
     }
     item["checked_links"] = static_cast<unsigned>(responses.size());
+    item["fallback_probes"] = static_cast<unsigned>(fallback_probes.size());
     item["out_of_scope_links"] = skipped_scope;
     item["unchecked_at_budget"] = skipped_budget;
     report.crawl_files.append(item);

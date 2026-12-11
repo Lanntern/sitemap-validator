@@ -31,6 +31,16 @@ Options
   --browser-wait N      Milliseconds to collect events after load (default 750).
   --json PATH           Save JSON. Use - for stdout with no text summary.
   --html PATH           Save a self-contained HTML report.
+  --baseline PATH       Compare findings with a previous JSON report for this site.
+  --new-only            Fail only for new or escalated findings. Requires --baseline.
+  --cache-dir DIR       Reuse validated HTTP responses between runs.
+  --full                Refresh the HTTP cache and use full audit budgets unless capped.
+  --changed URL         Prioritize this route even if absent from the sitemap. Repeatable.
+  --source-map PATH     Map routes to content files for Git-based lastmod validation.
+  --source-repo DIR     Git working tree for the source map (default current directory).
+  --changed-since REF   Prioritize routes mapped to files changed since this Git ref.
+  --expect-indexable    Treat Googlebot blocks and noindex on public routes as errors.
+  --preview-origin URL  Flag sitemap, canonical and llms.txt links to this origin.
   --fail-on LEVEL       error (default), warning, or never.
   --version             Print the version.
   --help                Show this help.
@@ -51,6 +61,7 @@ unsigned integer(const string& raw, unsigned maximum, const string& flag, unsign
 
 Options parse_args(int argc, char** argv) {
     Options options;
+    bool explicit_page_limit = false, explicit_sitemap_limit = false, explicit_llms_limit = false;
     for (int i = 1; i < argc; ++i) {
         const string flag = argv[i];
         auto take = [&]() -> string {
@@ -65,20 +76,51 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--json") options.json_path = take();
         else if (flag == "--html") options.html_path = take();
         else if (flag == "--fail-on") options.fail_on = take();
+        else if (flag == "--baseline") options.baseline_path = take();
+        else if (flag == "--new-only") options.new_only = true;
+        else if (flag == "--cache-dir") options.cache_dir = take();
+        else if (flag == "--full") options.full = true;
+        else if (flag == "--changed") options.changed_routes.push_back(take());
+        else if (flag == "--source-map") options.source_map = take();
+        else if (flag == "--source-repo") options.source_repo = take();
+        else if (flag == "--changed-since") options.changed_since = take();
+        else if (flag == "--expect-indexable") options.expect_indexable = true;
+        else if (flag == "--preview-origin") options.preview_origins.push_back(take());
         else if (flag == "--only") options.only = take();
         else if (flag == "--robots-path") options.robots_probes.push_back(take());
         else if (flag == "--bot") options.bots.push_back(take());
         else if (flag == "--llms") options.llms_urls.push_back(take());
-        else if (flag == "--max-llms-links") options.max_llms_links = integer(take(), 1000, flag);
+        else if (flag == "--max-llms-links") {
+            options.max_llms_links = integer(take(), 1000, flag);
+            explicit_llms_limit = true;
+        }
         else if (flag == "--sitemap-only") options.sitemap_only = true;
-        else if (flag == "--max-pages") options.max_pages = integer(take(), 50'000, flag);
-        else if (flag == "--max-sitemaps") options.max_sitemaps = integer(take(), 1000, flag, 1);
+        else if (flag == "--max-pages") {
+            options.max_pages = integer(take(), 250'000, flag);
+            explicit_page_limit = true;
+        }
+        else if (flag == "--max-sitemaps") {
+            options.max_sitemaps = integer(take(), 1000, flag, 1);
+            explicit_sitemap_limit = true;
+        }
         else if (flag == "--jobs") options.jobs = integer(take(), 16, flag, 1);
         else if (flag == "--timeout") options.timeout = integer(take(), 120, flag, 1);
         else if (flag == "--browser-wait") options.browser_wait = integer(take(), 10'000, flag);
         else if (!flag.starts_with('-') && options.target.empty()) options.target = flag;
         else throw std::runtime_error("Unexpected argument: " + flag);
     }
+    if (options.full) {
+        if (!explicit_page_limit) options.max_pages = 250'000;
+        if (!explicit_sitemap_limit) options.max_sitemaps = 1000;
+        if (!explicit_llms_limit) options.max_llms_links = 1000;
+    }
+    if (options.new_only && options.baseline_path.empty()) throw std::runtime_error("--new-only requires --baseline");
+    if (!options.changed_since.empty() && options.source_map.empty()) throw std::runtime_error("--changed-since requires --source-map");
+    if ((!options.source_map.empty() || !options.changed_routes.empty() || options.expect_indexable) &&
+        (options.only == "robots" || options.only == "llms"))
+        throw std::runtime_error("Source maps, changed routes and indexing expectations require the sitemap check");
+    if (options.expect_indexable && options.sitemap_only)
+        throw std::runtime_error("--expect-indexable requires native page checks");
     if (options.target.empty()) throw std::runtime_error("Provide a website URL. See --help.");
     if (!options.only.empty() && options.only != "robots" && options.only != "llms" && options.only != "sitemap")
         throw std::runtime_error("--only expects robots, llms, or sitemap");
@@ -109,6 +151,11 @@ void print_text(const Report& report) {
         std::cout << issue.severity << " [" << issue.code << "] "
                   << Json::writeString(writer, issue.url) << " " << Json::writeString(writer, issue.message) << '\n';
     }
+    if (!report.baseline.isNull()) {
+        for (const auto* key : {"new", "escalated", "recurring", "fixed", "unverified"})
+            std::cout << report.baseline[key].size() << " " << key << "  ";
+        std::cout << '\n';
+    }
     std::cout << report.sitemaps.size() << " sitemap responses, " << report.discovered << " unique URLs, "
               << report.pages.size() << " HTTP checks, " << report.browsers.size() << " browser checks, "
               << report.crawl_files.size() << " crawler-file checks, " << report.findings.size() << " findings\n";
@@ -129,7 +176,10 @@ int main(int argc, char** argv) {
         auto options = parse_args(argc, argv);
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
+        auto previous = options.baseline_path.empty() ? Value() : read_json(options.baseline_path);
+        if (!options.cache_dir.empty()) std::filesystem::create_directories(options.cache_dir);
         auto report = run_audit(options);
+        if (!options.baseline_path.empty()) report.compare(previous);
         if (!options.html_path.empty()) write_html(options.html_path, report);
         if (!options.json_path.empty()) {
             Json::StreamWriterBuilder writer;
@@ -146,7 +196,7 @@ int main(int argc, char** argv) {
         }
         if (options.json_path != "-") print_text(report);
         if (!std::cout) throw std::runtime_error("Cannot write stdout");
-        return report.failed(options.fail_on) ? 1 : 0;
+        return report.failed(options.fail_on, options.new_only) ? 1 : 0;
     } catch (const std::exception& error) {
         std::cerr << "site-audit: " << error.what() << '\n';
         return 2;

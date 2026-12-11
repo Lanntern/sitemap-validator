@@ -1,5 +1,7 @@
 #include "audit.hpp"
 
+#include <algorithm>
+
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -351,18 +353,26 @@ public:
             finding("warning", "browser.xml_viewer_csp",
                     "An inline-style CSP violation occurred while displaying XML. Chromium’s built-in XML tree may be affected.");
         }
-        if (metadata["html"].asBool()) check_html(metadata);
+        if (metadata["html"].asBool()) check_html(metadata, options);
         metadata["findings"] = emitted;
         metadata["requested_url"] = url.absolute;
         return metadata;
     }
 
-    void check_html(const Value& metadata) {
+    void check_html(const Value& metadata, const Options& options) {
         if (trim(field(metadata, "title")).empty()) finding("warning", "html.missing_title", "Rendered HTML has no page title.");
         if (!metadata["description"].asBool()) finding("info", "html.missing_description", "Rendered HTML has no meta description.");
         if (field(metadata, "language").empty()) finding("info", "html.missing_lang", "Rendered HTML has no document language.");
         if (metadata["h1"].asInt() == 0) finding("info", "html.missing_h1", "Rendered HTML has no H1.");
         const auto& canonical = metadata["canonical"];
+        for (const auto& candidate : canonical) {
+            auto target = parse_url(candidate.asString());
+            if (target && std::ranges::find(options.preview_origins, target->origin) != options.preview_origins.end()) {
+                Value evidence;
+                evidence["target"] = target->absolute;
+                finding("error", "policy.rendered_preview_canonical", "Rendered canonical points to a configured preview origin.", evidence);
+            }
+        }
         if (canonical.size() > 1) finding("warning", "html.multiple_canonicals", "Rendered HTML has multiple canonical links.");
         else if (canonical.empty()) finding("info", "html.missing_canonical", "Rendered HTML has no canonical link.");
         else {
@@ -379,7 +389,8 @@ public:
                 auto directive = trim(std::string_view(raw).substr(start, end - start));
                 if (directive == "noindex" || directive == "none") {
                     finding("warning", "html.meta_noindex", "Rendered robots meta tag excludes this page from indexing.");
-                    break;
+                    if (options.expect_indexable) finding("error", "policy.rendered_noindex", "An expected public page renders a noindex directive.");
+                    return;
                 }
                 start = end + 1;
             }

@@ -26,6 +26,9 @@ Value Report::json() const {
     Value result;
     result["schema_version"] = 1;
     result["target"] = target;
+    result["audit_profile"] = profile;
+    if (!baseline.isNull()) result["baseline"] = baseline;
+    if (!source_history.isNull()) result["source_history"] = source_history;
     result["coverage_complete"] = complete;
     result["sitemaps"] = sitemaps;
     result["pages"] = pages;
@@ -41,20 +44,15 @@ Value Report::json() const {
     summary["severity_counts"]["info"] = 0;
     summary["severity_counts"]["warning"] = 0;
     summary["severity_counts"]["error"] = 0;
-    for (const auto& issue : findings) {
+    for (size_t i = 0; i < findings.size(); ++i) {
+        const auto& issue = findings[i];
         auto& count = summary["severity_counts"][issue.severity];
         count = count.asUInt() + 1;
-        result["findings"].append(issue.json());
+        auto item = issue.json();
+        if (!baseline.isNull()) item["baseline_status"] = baseline["current_status"][static_cast<Json::ArrayIndex>(i)];
+        result["findings"].append(item);
     }
     return result;
-}
-
-bool Report::failed(const string& threshold) const {
-    for (const auto& issue : findings) {
-        if (threshold != "never" && (issue.severity == "error" ||
-            (threshold == "warning" && issue.severity == "warning"))) return true;
-    }
-    return false;
 }
 
 namespace {
@@ -121,6 +119,21 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         out << "</tbody></table>";
     }
+    if (!report.baseline.isNull()) {
+        out << "<h2>Baseline comparison</h2><p>" << report.baseline["new"].size() << " new · "
+            << report.baseline["escalated"].size() << " escalated · " << report.baseline["recurring"].size()
+            << " recurring · " << report.baseline["fixed"].size() << " fixed · "
+            << report.baseline["unverified"].size() << " unverified</p>";
+        for (const auto* state : {"fixed", "unverified"}) {
+            if (report.baseline[state].empty()) continue;
+            out << "<details><summary>" << state << "</summary><ul>";
+            for (const auto& finding : report.baseline[state]) {
+                out << "<li><code>" << escape(finding["code"].asString()) << "</code> "
+                    << escape(finding["url"].asString()) << "</li>";
+            }
+            out << "</ul></details>";
+        }
+    }
     out << "<h2>Findings</h2>"
            "<label>Search <input id=search type=search></label>"
            "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
@@ -128,9 +141,15 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
            "<p role=status id=count>" << report.findings.size() << " findings</p><section id=findings>";
     Json::StreamWriterBuilder writer;
     writer["indentation"] = "  ";
-    for (const auto& issue : report.findings) {
+    for (size_t i = 0; i < report.findings.size(); ++i) {
+        const auto& issue = report.findings[i];
         out << "<details data-severity=\"" << escape(issue.severity) << "\"><summary><span class=tag>"
-            << escape(issue.severity) << "</span>" << escape(issue.message) << "</summary>"
+            << escape(issue.severity) << "</span>";
+        if (!report.baseline.isNull()) {
+            out << "<span class=muted>" << escape(report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString())
+                << "</span> ";
+        }
+        out << escape(issue.message) << "</summary>"
             << "<p><code>" << escape(issue.code) << "</code><br><code>" << escape(issue.url) << "</code></p>";
         if (!issue.sitemap.empty()) out << "<p>Source <code>" << escape(issue.sitemap)
                                         << (issue.line ? ":" + std::to_string(issue.line) : "") << "</code></p>";

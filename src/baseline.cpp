@@ -1,0 +1,168 @@
+#include "audit.hpp"
+
+#include <algorithm>
+#include <deque>
+#include <fstream>
+#include <stdexcept>
+#include <tuple>
+
+Value read_json(const std::filesystem::path& path) {
+    constexpr auto max_bytes = 256 * 1024 * 1024;
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) throw std::runtime_error("Cannot open JSON file: " + path.string());
+    auto size = input.tellg();
+    if (size < 0 || size > max_bytes) throw std::runtime_error("JSON input exceeds 256 MiB: " + path.string());
+    input.seekg(0);
+    Json::CharReaderBuilder reader;
+    reader["collectComments"] = false;
+    reader["rejectDupKeys"] = true;
+    reader["failIfExtra"] = true;
+    Value result;
+    string errors;
+    if (!Json::parseFromStream(reader, input, &result, &errors))
+        throw std::runtime_error("Invalid JSON in " + path.string() + ": " + errors);
+    return result;
+}
+
+Value audit_profile(const Options& options) {
+    Value profile;
+    auto list = [](auto values) {
+        std::ranges::sort(values);
+        Value result(Json::arrayValue);
+        for (const auto& value : values) result.append(value);
+        return result;
+    };
+    profile["mode"] = options.only;
+    profile["sitemap_only"] = options.sitemap_only;
+    profile["browser"] = !options.browser.empty();
+    profile["browser_wait"] = static_cast<int>(options.browser_wait);
+    profile["browser_urls"] = list(options.browser_urls);
+    profile["sitemaps"] = list(options.sitemaps);
+    profile["origins"] = list(options.allow_origins);
+    profile["preview_origins"] = list(options.preview_origins);
+    profile["bots"] = list(options.bots);
+    profile["robots_paths"] = list(options.robots_probes);
+    profile["llms_files"] = list(options.llms_urls);
+    profile["llms_link_checks"] = options.max_llms_links != 0;
+    profile["page_checks"] = options.max_pages != 0;
+    profile["expect_indexable"] = options.expect_indexable;
+    profile["source_map"] = options.source_map;
+    return profile;
+}
+
+namespace {
+int severity(const string& value) {
+    if (value == "error") return 3;
+    if (value == "warning") return 2;
+    if (value == "info") return 1;
+    return 0;
+}
+
+using Identity = std::tuple<string, string, string, string>;
+Identity identity(const Value& value) {
+    auto evidence = value["evidence"];
+    string variant;
+    const auto code = value["code"].asString();
+    if ((code.starts_with("browser.console_") || code == "browser.exception") && value["message"].isString()) {
+        auto message = value["message"].asString();
+        variant = message.substr(0, message.find('\n'));
+    }
+    if (evidence.isObject()) {
+        for (const auto* key : {"agent", "alternate_url", "hreflang", "resource_url", "source_url"}) {
+            if (evidence[key].isString()) variant += "\n" + evidence[key].asString();
+        }
+    }
+    return {value["code"].asString(), value["url"].asString(), value["sitemap"].asString(), variant};
+}
+
+struct Occurrence {
+    const Value* finding;
+    size_t index;
+    int severity;
+};
+using Groups = std::map<Identity, std::vector<Occurrence>>;
+
+Groups group(const Value& findings) {
+    Groups result;
+    for (Json::ArrayIndex index = 0; index < findings.size(); ++index) {
+        const auto& finding = findings[index];
+        if (!finding.isObject() || !finding["code"].isString() || !finding["url"].isString() ||
+            !finding["severity"].isString() || !severity(finding["severity"].asString()) ||
+            (finding.isMember("sitemap") && !finding["sitemap"].isString()))
+            throw std::runtime_error("Baseline contains an invalid finding");
+        result[identity(finding)].push_back({&finding, index, severity(finding["severity"].asString())});
+    }
+    for (auto& [key, list] : result) {
+        std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.severity > b.severity; });
+    }
+    return result;
+}
+}
+
+void Report::compare(const Value& previous) {
+    if (!previous.isObject() || !previous["schema_version"].isInt() || previous["schema_version"].asInt() != 1 ||
+        !previous["target"].isString() || !previous["findings"].isArray())
+        throw std::runtime_error("Expected a schema v1 site-audit report as the baseline");
+    if (previous["target"].asString() != target) throw std::runtime_error("Baseline target differs from the current target");
+    const bool comparable = previous.isMember("audit_profile") && previous["audit_profile"] == profile;
+    const bool can_resolve = comparable && complete;
+    baseline["comparable_scope"] = comparable;
+    baseline["fixed_eligible"] = can_resolve;
+    for (const auto* key : {"new", "recurring", "escalated", "fixed", "unverified"})
+        baseline[key] = Value(Json::arrayValue);
+    baseline["current_status"] = Value(Json::arrayValue);
+    for (size_t i = 0; i < findings.size(); ++i) baseline["current_status"].append("new");
+
+    auto old = group(previous["findings"]);
+    Value values(Json::arrayValue);
+    for (const auto& finding : findings) values.append(finding.json());
+    auto current = group(values);
+    for (const auto& [key, list] : current) {
+        auto matched = old.find(key);
+        for (size_t i = 0; i < list.size(); ++i) {
+            const auto& item = list[i];
+            string state = "new";
+            if (matched != old.end() && i < matched->second.size())
+                state = item.severity > matched->second[i].severity ? "escalated" : "recurring";
+            baseline["current_status"][static_cast<Json::ArrayIndex>(item.index)] = state;
+            Value reference;
+            for (const auto* key : {"code", "url", "severity", "sitemap", "line"}) {
+                if (item.finding->isMember(key)) reference[key] = (*item.finding)[key];
+            }
+            baseline[state].append(reference);
+        }
+    }
+    std::set<string> observed_browser, observed_pages;
+    for (const auto& page : browsers) observed_browser.insert(page["requested_url"].asString());
+    for (const auto& page : pages) observed_pages.insert(page["url"].asString());
+    for (const auto& [key, list] : old) {
+        auto found = current.find(key);
+        size_t matched = found == current.end() ? 0 : found->second.size();
+        for (size_t i = matched; i < list.size(); ++i) {
+            const auto& item = *list[i].finding;
+            auto code = item["code"].asString();
+            auto url = item["url"].asString();
+            auto sitemap = item["sitemap"].asString();
+            bool verified = can_resolve && !incomplete_urls.contains(url) && !incomplete_urls.contains(sitemap);
+            if (code.starts_with("browser.") || code.starts_with("html.") || code.starts_with("policy.rendered_"))
+                verified = verified && observed_browser.contains(url);
+            if (sitemap.empty() && (code.starts_with("page.") || code == "policy.noindex" ||
+                code == "policy.robots_disallowed" || code == "policy.preview_canonical"))
+                verified = verified && observed_pages.contains(url);
+            if (code == "lastmod.before_source" || code == "lastmod.after_source" ||
+                code == "lastmod.source_missing" || code == "lastmod.source_unverified")
+                verified = verified && checked_source_urls.contains(url);
+            baseline[verified ? "fixed" : "unverified"].append(item);
+        }
+    }
+}
+
+bool Report::failed(const string& threshold, bool new_only) const {
+    if (threshold == "never") return false;
+    const int minimum = severity(threshold);
+    for (size_t i = 0; i < findings.size(); ++i) {
+        if (new_only && baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString() == "recurring") continue;
+        if (severity(findings[i].severity) >= minimum) return true;
+    }
+    return false;
+}

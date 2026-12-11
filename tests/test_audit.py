@@ -71,6 +71,44 @@ A brief introduction.
             content_type = "application/xml"
             extra["Content-Encoding"] = "gzip"
             body = gzip.compress(f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc></url></urlset>'.encode())
+        elif self.path == "/state.xml":
+            content_type = "application/xml"
+            active = "old" if self.server.audit_state == 0 else "new"
+            date = "" if self.server.audit_state in {0, 2} else "<lastmod>2024-01-02</lastmod>"
+            base_issue = "<lastmod>invalid</lastmod>" if self.server.audit_state != 3 else "<lastmod>2024-03-01</lastmod>"
+            extra["ETag"] = f'"state-{self.server.audit_state}"'
+            body = f"""<urlset xmlns="{NS}">
+<url><loc>{base}/stable</loc>{base_issue}</url>
+<url><loc>{base}/{active}</loc>{date}</url>
+</urlset>"""
+        elif self.path == "/history.xml":
+            content_type = "application/xml"
+            body = f"""<urlset xmlns="{NS}">
+<url><loc>{base}/current</loc><lastmod>2024-03-01</lastmod></url>
+<url><loc>{base}/older</loc><lastmod>2024-01-01</lastmod></url>
+<url><loc>{base}/later</loc><lastmod>2024-09-01</lastmod></url>
+<url><loc>{base}/missing</loc></url>
+</urlset>"""
+        elif self.path == "/cache.xml":
+            content_type = "application/xml"
+            extra["Last-Modified"] = "Fri, 01 Mar 2024 12:00:00 GMT"
+            body = f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc></url></urlset>'
+        elif self.path == "/private-cache.xml":
+            content_type = "application/xml"
+            extra.update({"ETag": '"private"', "Cache-Control": "no-store"})
+            body = f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc></url></urlset>'
+        elif self.path == "/policy.xml":
+            content_type = "application/xml"
+            body = f'<urlset xmlns="{NS}"><url><loc>{base}/conflict</loc></url><url><loc>{base}/canonical</loc></url><url><loc>http://localhost:1/draft</loc></url></urlset>'
+        elif self.path == "/conflict":
+            extra["Link"] = '</final>; title="hello, world"; rel=canonical, </other>; rel=alternate'
+            body = """<html><head><!-- <meta name=robots content=noindex> -->
+<script>const tag='<link rel=canonical href=/foo>';</script>
+<template><link rel=canonical href=/nested></template>
+<link REL='alternate canonical' href='http://localhost:1/draft'><meta name="robots" content="noindex">
+</head><body>Real content</body></html>"""
+        elif self.path == "/canonical":
+            body = f"""<head><base href="{base}/docs/"><link rel=canonical href="target?a=1&amp;b=2"></head><main>Content</main>"""
         elif self.path == "/broken.xml":
             content_type = "application/xml"
             body = f'<urlset xmlns="{NS}">\n<url><loc>{base}/good</loc></url]'
@@ -103,6 +141,10 @@ throw new Error("Uncaught fixture error")</script>"""
         elif self.path == "/html-report-escape.xml":
             content_type = "application/xml"
             body = f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc><lastmod>&lt;script&gt;bad()&lt;/script&gt;</lastmod></url></urlset>'
+        if (extra.get("ETag") and self.headers.get("If-None-Match") == extra["ETag"]) or (
+            extra.get("Last-Modified") and self.headers.get("If-Modified-Since") == extra["Last-Modified"]
+        ):
+            status, body = 304, b""
         if isinstance(body, str):
             body = body.encode()
         self.send_response(status)
@@ -119,6 +161,7 @@ class AuditTest(unittest.TestCase):
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixtures)
         cls.base = f"http://127.0.0.1:{cls.server.server_port}"
+        cls.server.audit_state = 0
         cls.thread = threading.Thread(target=cls.server.serve_forever)
         cls.thread.start()
 
@@ -209,6 +252,109 @@ class AuditTest(unittest.TestCase):
                          "llms.link_robots_disallowed"}.issubset(by_code))
         fallback = self.audit("--only", "llms", target="/fallback/llms.txt", status=1)
         self.assertEqual("llms.html_fallback", fallback["findings"][0]["code"])
+
+    def test_baseline_distinguishes_regressions_and_partial_coverage(self):
+        try:
+            self.server.audit_state = 0
+            initial = self.audit("--sitemap-only", target="/state.xml", status=1)
+            with tempfile.TemporaryDirectory() as tmp:
+                baseline = Path(tmp) / "baseline.json"
+                baseline.write_text(json.dumps(initial))
+                self.server.audit_state = 1
+                report = self.audit("--sitemap-only", "--baseline", str(baseline), "--new-only",
+                                    target="/state.xml")
+                self.assertEqual(["lastmod.invalid"], [x["code"] for x in report["baseline"]["recurring"]])
+                self.assertEqual(["lastmod.missing"], [x["code"] for x in report["baseline"]["fixed"]])
+                partial = self.audit("--only", "sitemap", "--baseline", str(baseline), "--new-only", "--max-pages", "1",
+                                     target="/state.xml")
+                self.assertEqual([], partial["baseline"]["fixed"])
+                self.assertEqual(1, len(partial["baseline"]["unverified"]))
+                self.server.audit_state = 2
+                regressed = self.audit("--sitemap-only", "--baseline", str(baseline), "--new-only",
+                                       "--fail-on", "never", target="/state.xml")
+                self.assertEqual(["lastmod.missing"], [x["code"] for x in regressed["baseline"]["new"]])
+                initial["findings"][0]["severity"] = "warning"
+                baseline.write_text(json.dumps(initial))
+                escalated = self.audit("--sitemap-only", "--baseline", str(baseline), "--new-only",
+                                       target="/state.xml", status=1)
+                self.assertEqual(["lastmod.invalid"], [x["code"] for x in escalated["baseline"]["escalated"]])
+        finally:
+            self.server.audit_state = 0
+
+    def test_conditional_cache_and_full_bypass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ("--cache-dir", tmp, "--sitemap-only")
+            for target in ("/state.xml", "/cache.xml", "/private-cache.xml"):
+                with self.subTest(target=target):
+                    status = 1 if target == "/state.xml" else 0
+                    cold = self.audit(*args, target=target, status=status)
+                    warm = self.audit(*args, target=target, status=status)
+                    fresh = self.audit(*args, "--full", target=target, status=status)
+                    self.assertNotIn("revalidated", cold["sitemaps"][0])
+                    self.assertNotIn("revalidated", fresh["sitemaps"][0])
+                    if target != "/private-cache.xml":
+                        self.assertEqual(304, warm["sitemaps"][0]["http_status"])
+                        self.assertEqual(cold["findings"], warm["findings"])
+                    else:
+                        self.assertNotIn("revalidated", warm["sitemaps"][0])
+            self.server.audit_state = 3
+            try:
+                changed = self.audit(*args, target="/state.xml")
+                self.assertNotIn("revalidated", changed["sitemaps"][0])
+            finally:
+                self.server.audit_state = 0
+
+    def test_git_source_history_and_changed_route_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = dict(os.environ, GIT_AUTHOR_DATE="2024-03-01T10:00:00+02:00", GIT_COMMITTER_DATE="2024-03-01T10:00:00+02:00")
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], env=env, text=True, stderr=subprocess.PIPE).strip()
+            git("init")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.com")
+            (repo / "content.md").write_text("one")
+            (repo / "draft page.md").write_text("draft")
+            git("add", "content.md", "draft page.md")
+            git("commit", "-m", "initial")
+            base = git("rev-parse", "HEAD")
+            (repo / "draft page.md").write_text("changed")
+            git("add", "draft page.md")
+            git("commit", "-m", "changed unlisted route")
+            manifest = repo / "routes.json"
+            manifest.write_text(json.dumps({"routes": {
+                "/current": ["content.md"], "/older": ["content.md"],
+                "/later": ["content.md"], "/missing": ["content.md"], "/new-doc": ["draft page.md"],
+            }}))
+            opts = ("--only", "sitemap", "--source-map", str(manifest), "--source-repo", tmp, "--changed-since", base)
+            report = self.audit(*opts, "--max-pages", "1", target="/history.xml")
+            history = report["source_history"]
+            self.assertEqual(4, history["checked"])
+            self.assertEqual(1, history["matched"])
+            self.assertEqual([self.base + "/new-doc"], history["changed_routes"])
+            self.assertEqual([self.base + "/new-doc"], [x["url"] for x in report["pages"]])
+            self.assertTrue(report["pages"][0]["changed_route"])
+            codes = {x["code"] for x in report["findings"]}
+            self.assertTrue({"lastmod.before_source", "lastmod.after_source", "lastmod.source_missing"} <= codes)
+            (repo / "content.md").write_text("uncommitted")
+            dirty = self.audit(*opts, "--sitemap-only", target="/history.xml")
+            self.assertEqual(4, dirty["source_history"]["skipped"])
+            self.assertIn("lastmod.source_unverified", {x["code"] for x in dirty["findings"]})
+
+    def test_indexing_policy_and_soft_404(self):
+        report = self.audit("--only", "sitemap", "--expect-indexable", "--preview-origin", "http://localhost:1",
+                            target="/policy.xml", status=1)
+        codes = {x["code"] for x in report["findings"]}
+        self.assertTrue({"page.canonical_conflict", "page.sitemap_canonical_mismatch", "policy.preview_canonical",
+                         "policy.preview_sitemap_url", "policy.noindex"} <= codes)
+        pages = {x["url"]: x for x in report["pages"]}
+        conflict = pages[self.base + "/conflict"]["indexing"]
+        self.assertEqual(2, len(conflict["canonicals"]))
+        self.assertEqual(self.base + "/final", conflict["canonicals"][0]["target"])
+        canonical = pages[self.base + "/canonical"]["indexing"]["canonicals"][0]["target"]
+        self.assertEqual(self.base + "/docs/target?a=1&b=2", canonical)
+        llms = self.audit("--only", "llms", status=1)
+        self.assertIn("llms.link_soft_404", {x["code"] for x in llms["findings"]})
 
     def test_browser_transport_and_classification(self):
         report = self.browser_report(str(PROJECT / "tests/fake-chromium"))
