@@ -10,7 +10,7 @@ for base in [16, 32, 128, 256, 512] {
     for multiplier in [1, 2] {
         let pixels = base * multiplier
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                                             colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
               let graphics = NSGraphicsContext(bitmapImageRep: bitmap) else { exit(1) }
         NSGraphicsContext.saveGraphicsState()
@@ -37,7 +37,7 @@ for base in [16, 32, 128, 256, 512] {
         line([CGPoint(x: 409, y: 545), CGPoint(x: 554, y: 545)], width: 31, tint: white)
         line([CGPoint(x: 414, y: 390), CGPoint(x: 483, y: 325), CGPoint(x: 610, y: 455)], width: 46, tint: mint)
         NSGraphicsContext.restoreGraphicsState()
-        guard let data = bitmap.representation(using: .png, properties: [:]) else { exit(1) }
+        guard let data = bitmap.representation(using: NSBitmapImageRep.FileType.png, properties: [:]) else { exit(1) }
         let suffix = multiplier == 2 ? "@2x" : ""
         try data.write(to: output.appendingPathComponent("icon_\(base)x\(base)\(suffix).png"))
     }

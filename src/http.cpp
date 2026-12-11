@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "curl_trust.hpp"
 #include "http_cache.hpp"
 
 #include <curl/curl.h>
@@ -98,6 +99,7 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
     Url next = url;
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     if (!handle) throw std::runtime_error("Cannot allocate HTTP client");
+    configure_system_trust(handle.get());
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
 
     auto entry = origins.contains(url.origin) ? read_cache(url, limit, cache) : CachedResponse{};

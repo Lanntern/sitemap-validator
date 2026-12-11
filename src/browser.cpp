@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "child_environment.hpp"
 
 #include <algorithm>
 
@@ -18,7 +19,6 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
-extern char** environ;
 #endif
 
 namespace {
@@ -162,7 +162,8 @@ public:
         check(posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP));
         check(posix_spawnattr_setpgroup(&attrs, 0));
         pid_t pid = -1;
-        check(posix_spawnp(&pid, executable.c_str(), &actions, &attrs, argv.data(), environ));
+        auto environment = child_environment();
+        check(posix_spawnp(&pid, executable.c_str(), &actions, &attrs, argv.data(), environment.data()));
         child.pid = pid;
         // Only the child should hold the peer ends.
         close_peer();

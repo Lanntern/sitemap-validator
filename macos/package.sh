@@ -10,7 +10,8 @@ output=${1:-"$root/build/macos"}
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/site-audit.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+distribution=
+trap 'rm -rf "$work"; if [[ -n "$distribution" ]]; then rm -rf "$distribution"; fi' EXIT
 arch=$(uname -m)
 app="$work/Site Audit.app"
 contents="$app/Contents"
@@ -27,11 +28,27 @@ make -C "$root" -j"$(sysctl -n hw.logicalcpu)" BUILD_DIR="$work/engine" LDFLAGS=
 cp "$work/engine/site-audit" "$contents/Helpers/site-audit"
 python3 "$root/macos/bundle-dependencies.py" "$contents/Helpers/site-audit" "$contents/Frameworks"
 
-xcrun swiftc -parse-as-library -swift-version 5 -target "$arch-apple-macosx14.0" -O     "$root/macos/Models.swift" "$root/macos/Workspace.swift" "$root/macos/ReportBrowser.swift"     "$root/macos/OptionsViews.swift" "$root/macos/SiteAuditApp.swift"     -o "$contents/MacOS/SiteAudit"
+core_sources=(
+    "$root/macos/Models.swift"
+    "$root/macos/Keychain.swift"
+    "$root/macos/Workspace.swift"
+)
+app_sources=(
+    "${core_sources[@]}"
+    "$root/macos/ReportBrowser.swift"
+    "$root/macos/OptionsViews.swift"
+    "$root/macos/SiteAuditApp.swift"
+)
+swift_flags=(-parse-as-library -swift-version 5 -target "$arch-apple-macosx14.0")
+xcrun swiftc "${swift_flags[@]}" -O "${app_sources[@]}" -o "$contents/MacOS/SiteAudit"
 
 mkdir "$work/SiteAudit.iconset"
 xcrun swift "$root/macos/Icon.swift" "$work/SiteAudit.iconset"
 iconutil -c icns "$work/SiteAudit.iconset" -o "$contents/Resources/SiteAudit.icns"
+
+minimum=$(python3 "$root/macos/minimum-system.py" "$contents/MacOS/SiteAudit" "$contents/Helpers/site-audit" "$contents"/Frameworks/*.dylib)
+/usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $minimum" "$contents/Info.plist"
+printf 'Minimum macOS version: %s\n' "$minimum"
 
 identity=${SITE_AUDIT_MAC_SIGN_IDENTITY:--}
 sign_args=(--force --sign "$identity")
@@ -45,11 +62,10 @@ codesign --verify --deep --strict "$app"
 "$contents/Helpers/site-audit" --version
 
 if [[ ${SITE_AUDIT_MAC_SMOKE:-0} == 1 ]]; then
-    xcrun swiftc -parse-as-library -swift-version 5 -target "$arch-apple-macosx14.0" \
-        "$root/macos/Models.swift" "$root/macos/Workspace.swift" "$root/macos/Smoke.swift" -o "$work/smoke"
+    xcrun swiftc "${swift_flags[@]}" "${core_sources[@]}" "$root/macos/Smoke.swift" -o "$work/smoke"
     python3 "$root/macos/test_bundle.py" "$work/smoke" "$app"
 fi
-mkdir "$work/distribution"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$work/distribution/package.zip"
-mv "$work/distribution/package.zip" "$archive"
+distribution=$(mktemp -d "$output/.site-audit.XXXXXX")
+ditto -c -k --sequesterRsrc --keepParent "$app" "$distribution/package.zip"
+python3 -c 'import os,sys; os.link(sys.argv[1], sys.argv[2])' "$distribution/package.zip" "$archive"
 printf 'Created %s\n' "$archive"

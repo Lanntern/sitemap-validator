@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "child_environment.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -13,7 +14,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern char** environ;
 #endif
 
 namespace {
@@ -64,7 +64,8 @@ string git(const string& repo, std::vector<string> args) {
     posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     pid_t pid;
-    if (auto result = posix_spawnp(&pid, "git", &actions, nullptr, argv.data(), environ); result != 0)
+    auto environment = child_environment();
+    if (auto result = posix_spawnp(&pid, "git", &actions, nullptr, argv.data(), environment.data()); result != 0)
         throw std::runtime_error("Cannot start Git: " + string(std::strerror(result)));
     close(writer.fd);
     writer.fd = -1;

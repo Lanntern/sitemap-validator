@@ -69,7 +69,8 @@ final class Engine {
     private var child: Process?
     var executableOverride: URL?
 
-    func run(_ arguments: [String], in directory: URL, findingsAreSuccess: Bool) async throws {
+    func run(_ arguments: [String], in directory: URL, findingsAreSuccess: Bool,
+             searchConsoleToken: String? = nil) async throws {
         try Task.checkCancellation()
         guard child == nil else { throw AppError.launchFailed }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/site-audit")
@@ -84,6 +85,10 @@ final class Engine {
         process.executableURL = actorExecutable
         process.currentDirectoryURL = directory
         process.arguments = arguments
+        var environment = ProcessInfo.processInfo.environment
+        environment["SITE_AUDIT_GSC_TOKEN"] = searchConsoleToken
+        environment["SITE_AUDIT_MAC_SYSTEM_CA"] = "1"
+        process.environment = environment
         process.standardOutput = output
         process.standardError = output
         process.standardInput = FileHandle.nullDevice
@@ -307,6 +312,13 @@ final class Workspace: ObservableObject {
         do {
             let target = try ScanTarget.parse(text)
             let audit = try options.arguments(browserPath: configuredBrowser())
+            let searchConsoleToken: String?
+            if options.mode.supportsBrowser && options.liveSearchConsole == true {
+                guard let token = try AuditKeychain.token() else { throw AppError.missingToken }
+                searchConsoleToken = token
+            } else {
+                searchConsoleToken = nil
+            }
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
             run(.scan) { [self] in
@@ -315,7 +327,8 @@ final class Workspace: ObservableObject {
                 let json = stage.appendingPathComponent("report.json")
                 let html = stage.appendingPathComponent("report.html")
                 try await engine.run([target.absoluteString, "--json", json.path, "--html", html.path,
-                                      "--cache-dir", disk.cache.path] + audit, in: stage, findingsAreSuccess: true)
+                                      "--cache-dir", disk.cache.path] + audit, in: stage, findingsAreSuccess: true,
+                                     searchConsoleToken: searchConsoleToken)
                 let snapshot = try await Task.detached { try ReportSnapshot.read(from: json) }.value
                 try Task.checkCancellation()
                 try disk.write(metadata, to: stage)

@@ -51,6 +51,9 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var compareSite: String?
     var redirectMap: String?
     var searchConsoleExport: String?
+    var liveSearchConsole: Bool?
+    var searchConsoleProperty: String?
+    var inspectURLs: Int?
     var crawlerLog: String?
 
     private func appendLines(_ value: String, as flag: String, to result: inout [String]) {
@@ -91,10 +94,16 @@ struct ScanOptions: Codable, Equatable, Sendable {
                            sourceRepository ?? URL(fileURLWithPath: sourceMap).deletingLastPathComponent().path]
                 if let changedSince, !changedSince.isEmpty { result += ["--changed-since", changedSince] }
             }
+            if liveSearchConsole == true {
+                let property = searchConsoleProperty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !property.isEmpty else { throw AppError.missingProperty }
+                result += ["--gsc-property", property, "--gsc-inspect", String(max(0, min(inspectURLs ?? 0, 200)))]
+            } else if let searchConsoleExport, !searchConsoleExport.isEmpty {
+                result += ["--gsc-export", searchConsoleExport]
+            }
             for (flag, value) in [
                 ("--route-manifest", routeManifest),
-                ("--compare-site", compareSite), ("--redirect-map", redirectMap),
-                ("--gsc-export", searchConsoleExport), ("--crawler-log", crawlerLog)
+                ("--compare-site", compareSite), ("--redirect-map", redirectMap), ("--crawler-log", crawlerLog)
             ] {
                 if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     result += [flag, value]
@@ -214,12 +223,16 @@ enum ReportFormat: String, CaseIterable, Identifiable {
 
 enum AppError: LocalizedError {
     case invalidAddress, invalidReport, engineMissing, browserMissing, needsPrevious, processFailed(String), launchFailed
+    case missingProperty, missingToken, invalidToken
     var errorDescription: String? {
         switch self {
         case .invalidAddress: "Enter an HTTP or HTTPS address without a sign-in or fragment."
         case .invalidReport: "This file is not a supported Site Audit report."
         case .engineMissing: "The audit engine is missing from this copy of Site Audit."
         case .browserMissing: "Choose an installed Chrome, Chromium, Edge, or Brave browser in Settings."
+        case .missingProperty: "Enter the Search Console property for this site."
+        case .missingToken: "Save a read-only Search Console access token in Settings."
+        case .invalidToken: "Paste a valid access token without whitespace."
         case .needsPrevious: "Choose an earlier report for the same URL."
         case let .processFailed(message): message
         case .launchFailed: "The audit engine could not be started."

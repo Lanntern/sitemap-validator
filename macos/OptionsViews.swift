@@ -54,7 +54,18 @@ struct AuditOptionsView: View {
                     fileRow("Route manifest", $options.routeManifest, types: [.json])
                     TextField("Compare with site", text: value($options.compareSite))
                     fileRow("Redirect map", $options.redirectMap, types: [.json])
-                    fileRow("Search Console export", $options.searchConsoleExport, types: [.json])
+                    Toggle("Use live Search Console", isOn: Binding(
+                        get: { options.liveSearchConsole == true }, set: { options.liveSearchConsole = $0 }
+                    ))
+                    if options.liveSearchConsole == true {
+                        TextField("Search Console property", text: value($options.searchConsoleProperty))
+                        Stepper(value: Binding(get: { options.inspectURLs ?? 0 }, set: { options.inspectURLs = $0 }),
+                                in: 0...200) {
+                            LabeledContent("URL inspections", value: (options.inspectURLs ?? 0).formatted())
+                        }
+                    } else {
+                        fileRow("Search Console export", $options.searchConsoleExport, types: [.json])
+                    }
                     fileRow("Crawler log", $options.crawlerLog, types: [.json])
                 }
                 if options.mode == .sitemap || options.mode.supportsBrowser {
@@ -112,6 +123,10 @@ struct ApplicationSettings: View {
     @AppStorage("NotifyWhenDone") private var notifications = false
     @State private var defaults: ScanOptions
     @State private var notificationStatus: String?
+    @State private var token = ""
+    @State private var tokenStored = false
+    @State private var tokenStatus: String?
+    @State private var requestingNotifications = false
 
     init(workspace: Workspace) {
         self.workspace = workspace
@@ -136,7 +151,9 @@ struct ApplicationSettings: View {
                     Toggle("Notify when a background scan finishes", isOn: Binding(
                         get: { notifications }, set: { enabled in
                             if !enabled { notifications = false; return }
+                            requestingNotifications = true
                             Task { @MainActor in
+                                defer { requestingNotifications = false }
                                 do {
                                     notifications = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
                                     notificationStatus = notifications ? nil : "Notifications are disabled in System Settings."
@@ -144,7 +161,22 @@ struct ApplicationSettings: View {
                             }
                         }
                     ))
+                    .disabled(requestingNotifications)
                     if let notificationStatus { Text(notificationStatus).foregroundStyle(.secondary) }
+                }
+                Section("Search Console") {
+                    SecureField("Read-only access token", text: $token)
+                    HStack {
+                        Button(tokenStored ? "Replace Token" : "Save in Keychain") {
+                            keychainAction { try AuditKeychain.save(token.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                            token = ""
+                        }
+                        .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if tokenStored {
+                            Button("Remove Token", role: .destructive) { keychainAction { try AuditKeychain.remove() } }
+                        }
+                    }
+                    if let tokenStatus { Text(tokenStatus).foregroundStyle(.secondary) }
                 }
                 Section("Reports") {
                     Button("Show Report Folder in Finder", systemImage: "folder") {
@@ -154,6 +186,7 @@ struct ApplicationSettings: View {
             }
             .formStyle(.grouped)
             .tabItem { Label("General", systemImage: "gearshape") }
+            .task { keychainAction {} }
             Form {
                 AuditOptionsView(options: $defaults, browserAvailable: workspace.configuredBrowser() != nil)
                 Button("Restore Defaults") { defaults = ScanOptions() }
@@ -164,6 +197,14 @@ struct ApplicationSettings: View {
         }
         .padding(12)
         .frame(width: 520, height: 480)
+    }
+
+    private func keychainAction(_ action: () throws -> Void) {
+        do {
+            try action()
+            tokenStored = try AuditKeychain.exists()
+            tokenStatus = tokenStored ? "Saved in Keychain." : nil
+        } catch { tokenStatus = error.localizedDescription }
     }
 
     private func selectBrowser() {

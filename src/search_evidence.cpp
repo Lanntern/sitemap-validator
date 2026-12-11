@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "curl_trust.hpp"
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -76,6 +77,7 @@ size_t receive_api(char* data, size_t size, size_t count, void* context) {
 Value google_api(const string& endpoint, const string& token, const Value& request, unsigned timeout) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
     if (!handle) throw std::runtime_error("Cannot initialize Search Console connection");
+    configure_system_trust(handle.get());
     curl_slist* head = curl_slist_append(nullptr, ("Authorization: Bearer " + token).c_str());
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(head, curl_slist_free_all);
     if (!head) throw std::runtime_error("Cannot allocate Search Console headers");
