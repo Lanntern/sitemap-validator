@@ -226,7 +226,7 @@ Value response_evidence(const Response& response) {
     }
     value["content_type"] = response.header("content-type");
     if (!response.peer_ip.empty()) value["peer_ip"] = response.peer_ip;
-    if (!response.error.empty() && response.transport_code) value["transport_code"] = response.transport_code;
+    if (!response.error.empty() && response.transport_code) value["transport_code"] = static_cast<Json::Int64>(response.transport_code);
     Value headers(Json::objectValue);
     for (const auto* key : {"last-modified", "etag", "content-encoding", "x-robots-tag", "link",
                             "content-security-policy", "cache-control"}) {

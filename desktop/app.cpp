@@ -71,9 +71,9 @@ ScanStamp now_utc() {
     SYSTEMTIME time{};
     if (!FileTimeToSystemTime(&precise, &time)) win::fail("Cannot read the scan timestamp");
     wchar_t result[48] = {};
-    swprintf_s(result, L"%04u-%02u-%02u %02u:%02u:%02u UTC", static_cast<unsigned>(time.wYear),
+    swprintf_s(result, L"%04u-%02u-%02u %02u:%02u", static_cast<unsigned>(time.wYear),
                static_cast<unsigned>(time.wMonth), static_cast<unsigned>(time.wDay),
-               static_cast<unsigned>(time.wHour), static_cast<unsigned>(time.wMinute), static_cast<unsigned>(time.wSecond));
+               static_cast<unsigned>(time.wHour), static_cast<unsigned>(time.wMinute));
     return {result, (static_cast<std::uint64_t>(precise.dwHighDateTime) << 32) | precise.dwLowDateTime};
 }
 
@@ -195,8 +195,10 @@ class Window {
         if (boxes) {
             RECT table{};
             GetClientRect(control(history), &table);
-            int time = px(182, dpi), result = px(90, dpi);
-            ListView_SetColumnWidth(control(history), 0, std::max(px(80, dpi), static_cast<int>(table.right) - time - result - px(18, dpi)));
+            int time = std::clamp(static_cast<int>(table.right) / 3, px(136, dpi), px(182, dpi));
+            int result = px(88, dpi);
+            int scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+            ListView_SetColumnWidth(control(history), 0, std::max(px(72, dpi), static_cast<int>(table.right) - time - result - scrollbar));
             ListView_SetColumnWidth(control(history), 1, time);
             ListView_SetColumnWidth(control(history), 2, result);
         }
@@ -373,7 +375,7 @@ class Window {
         add(status, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX);
         auto list = add(history, WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, WS_EX_CLIENTEDGE);
         ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        const wchar_t* headers[] = {L"URL", L"Scanned", L"Findings"};
+        const wchar_t* headers[] = {L"URL", L"Scanned (UTC)", L"Findings"};
         for (int i = 0; i < 3; ++i) {
             LVCOLUMNW column{};
             column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;

@@ -15,12 +15,12 @@ using Layout = std::array<Rect, count>;
 
 // Scale boundaries rather than widths so adjacent boxes use the same rounding.
 constexpr int px(int dip, unsigned dpi) { return static_cast<int>((dip * static_cast<long long>(dpi) + 48) / 96); }
-constexpr int minimum_width = 540, minimum_height = 340;
+constexpr int minimum_width = 400, minimum_height = 280;
 constexpr std::optional<Layout> layout(int width, int height, unsigned dpi) {
     if (dpi < 48 || dpi > 960 || width < px(minimum_width, dpi) || height < px(minimum_height, dpi)) return std::nullopt;
     const auto unit = [dpi](int dip) { return px(dip, dpi); };
     const int left = unit(24), right = width - unit(24), bottom = height - unit(24), gap = unit(10);
-    const int scan_width = unit(106), compare_width = unit(136), open_width = unit(112);
+    const int scan_width = unit(106), compare_width = unit(144), open_width = unit(112);
     return Layout{{
         {left, unit(24), right - scan_width - gap, unit(60)},
         {right - scan_width, unit(24), right, unit(60)},
