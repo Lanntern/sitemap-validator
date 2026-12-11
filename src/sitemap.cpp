@@ -1,0 +1,671 @@
+#include "audit.hpp"
+#include "robots.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <deque>
+#include <sstream>
+#include <thread>
+
+namespace {
+constexpr std::string_view sm = "http://www.sitemaps.org/schemas/sitemap/0.9";
+constexpr std::string_view image = "http://www.google.com/schemas/sitemap-image/1.1";
+constexpr std::string_view video = "http://www.google.com/schemas/sitemap-video/1.1";
+constexpr std::string_view news = "http://www.google.com/schemas/sitemap-news/0.9";
+constexpr std::string_view xhtml = "http://www.w3.org/1999/xhtml";
+
+struct Entry {
+    Url url;
+    string sitemap;
+    unsigned line;
+    std::map<string, string> alternates;
+};
+struct Pending {
+    Url url;
+    string parent;
+    unsigned line = 0;
+    bool fallback = false;
+    bool parent_index = false;
+};
+struct Counts {
+    unsigned entries = 0, missing_dates = 0, dated = 0, images = 0, videos = 0, news_items = 0;
+    std::set<string> dates;
+};
+
+bool digits(std::string_view value) {
+    return !value.empty() && std::ranges::all_of(value, [](char c) { return c >= '0' && c <= '9'; });
+}
+int number(std::string_view value) {
+    int result = 0;
+    std::from_chars(value.data(), value.data() + value.size(), result);
+    return result;
+}
+enum class Date { invalid, valid, future };
+Date date_state(std::string_view date) {
+    using namespace std::chrono;
+    if (date.size() < 10 || date[4] != '-' || date[7] != '-' || !digits(date.substr(0, 4)) ||
+        !digits(date.substr(5, 2)) || !digits(date.substr(8, 2))) return Date::invalid;
+    year_month_day day{year(number(date.substr(0, 4))), month(number(date.substr(5, 2))),
+                       std::chrono::day(number(date.substr(8, 2)))};
+    if (!day.ok() || int(day.year()) == 0) return Date::invalid;
+    if (date.size() == 10) return sys_days(day) > floor<days>(system_clock::now()) + days(1) ?
+        Date::future : Date::valid;
+    if (date.size() < 17 || date[10] != 'T' || date[13] != ':' ||
+        !digits(date.substr(11, 2)) || !digits(date.substr(14, 2))) return Date::invalid;
+    int hour = number(date.substr(11, 2)), minute = number(date.substr(14, 2)), second = 0;
+    size_t pos = 16;
+    if (date[pos] == ':') {
+        if (!digits(date.substr(++pos, 2)) || date.size() < pos + 2) return Date::invalid;
+        second = number(date.substr(pos, 2));
+        pos += 2;
+        if (pos < date.size() && date[pos] == '.') {
+            size_t start = ++pos;
+            while (pos < date.size() && digits(date.substr(pos, 1))) ++pos;
+            if (start == pos) return Date::invalid;
+        }
+    }
+    if (hour > 23 || minute > 59 || second > 59 || pos >= date.size()) return Date::invalid;
+    int offset = 0;
+    auto zone = date.substr(pos);
+    if (zone != "Z") {
+        if (zone.size() != 6 || (zone[0] != '+' && zone[0] != '-') || zone[3] != ':' ||
+            !digits(zone.substr(1, 2)) || !digits(zone.substr(4, 2))) return Date::invalid;
+        int zh = number(zone.substr(1, 2)), zm = number(zone.substr(4, 2));
+        if (zh > 14 || zm > 59 || (zh == 14 && zm != 0)) return Date::invalid;
+        offset = (zh * 60 + zm) * (zone[0] == '-' ? -1 : 1);
+    }
+    auto time = sys_days(day) + hours(hour) + minutes(minute - offset) + seconds(second);
+    return time > system_clock::now() + minutes(5) ? Date::future : Date::valid;
+}
+
+std::vector<const Element*> children(const Xml& xml, const Element& parent,
+                                     std::string_view ns, std::string_view name) {
+    std::vector<const Element*> found;
+    for (auto index : parent.children) {
+        const auto& child = xml.elements[index];
+        if (child.ns == ns && child.name == name) found.push_back(&child);
+    }
+    return found;
+}
+
+string attr(const Element& element, const string& key) {
+    auto entry = element.attrs.find(key);
+    return entry == element.attrs.end() ? string() : entry->second;
+}
+
+string directory(const Url& url) {
+    return url.path.substr(0, url.path.rfind('/') + 1);
+}
+
+Value response_evidence(const Response& response) {
+    Value value(Json::objectValue);
+    value["status"] = static_cast<Json::Int64>(response.status);
+    value["final_url"] = response.final_url;
+    value["content_type"] = response.header("content-type");
+    Value headers(Json::objectValue);
+    for (const auto* key : {"last-modified", "etag", "content-encoding", "x-robots-tag", "link",
+                            "content-security-policy", "cache-control"}) {
+        if (auto match = response.headers.find(key); match != response.headers.end()) {
+            headers[key] = Value(Json::arrayValue);
+            for (const auto& member : match->second) headers[key].append(member);
+        }
+    }
+    value["headers"] = std::move(headers);
+    value["redirects"] = Value(Json::arrayValue);
+    for (const auto& hop : response.redirects) value["redirects"].append(hop);
+    if (!response.error.empty()) value["error"] = response.error;
+    return value;
+}
+
+void check_extensions(const Xml& xml, const Element& node, Entry& entry, Counts& counts, Report& report) {
+    unsigned image_count = 0, video_count = 0, news_count = 0;
+    auto issue = [&](string severity, string code, string message, unsigned line, string fix = {}) {
+        report.add(severity, code, entry.url.absolute, message, entry.sitemap, line, fix);
+    };
+    for (auto index : node.children) {
+        const auto& child = xml.elements[index];
+        if (child.ns == image && child.name == "image") {
+            ++image_count;
+            auto locations = children(xml, child, image, "loc");
+            if (locations.size() != 1 || !parse_url(trim(locations.front()->text))) {
+                issue("error", "image.invalid_location", "An image entry needs exactly one absolute image URL.", child.line);
+            }
+        } else if (child.ns == video && child.name == "video") {
+            ++video_count;
+            for (const auto* tag : {"title", "description", "thumbnail_loc"}) {
+                auto fields = children(xml, child, video, tag);
+                if (fields.size() != 1 || trim(fields.front()->text).empty() ||
+                    (string(tag) == "thumbnail_loc" && !parse_url(trim(fields.front()->text)))) {
+                    issue("error", "video.required_field", string("Missing or invalid video:") + tag, child.line);
+                }
+            }
+            auto content = children(xml, child, video, "content_loc");
+            auto player = children(xml, child, video, "player_loc");
+            if ((content.empty() || !parse_url(trim(content.front()->text))) &&
+                (player.empty() || !parse_url(trim(player.front()->text)))) {
+                issue("error", "video.missing_source", "Supply a valid video content or player URL.", child.line);
+            }
+        } else if (child.ns == news && child.name == "news") {
+            ++news_count;
+            auto publication = children(xml, child, news, "publication");
+            auto title = children(xml, child, news, "title");
+            auto date = children(xml, child, news, "publication_date");
+            auto has = [&](const char* name) {
+                if (publication.size() != 1) return false;
+                auto fields = children(xml, *publication.front(), news, name);
+                return fields.size() == 1 && !trim(fields.front()->text).empty();
+            };
+            if (!has("name") || !has("language") || title.size() != 1 || trim(title.front()->text).empty() ||
+                date.size() != 1 || date_state(trim(date.front()->text)) != Date::valid) {
+                issue("error", "news.required_fields", "News entry needs publication name and language, title, and a valid publication date.", child.line);
+            }
+        } else if (child.ns == xhtml && child.name == "link" && lower(attr(child, "rel")) == "alternate") {
+            auto language = lower(attr(child, "hreflang"));
+            auto href = parse_url(attr(child, "href"));
+            if (language.empty() || !href || href->fragment) {
+                issue("error", "hreflang.invalid", "Alternate needs an hreflang value and an absolute HTTP(S) URL without a fragment.", child.line);
+            } else if (!entry.alternates.emplace(language, href->absolute).second) {
+                issue("warning", "hreflang.duplicate_language", "Repeated hreflang on this URL: " + language, child.line);
+            }
+        }
+    }
+    if (image_count > 1000) issue("error", "image.entry_limit", "Google supports up to 1,000 image entries per page.", node.line);
+    if (news_count > 1) issue("error", "news.multiple_entries", "A URL can contain one news:news element.", node.line);
+    if (!entry.alternates.empty() && std::ranges::none_of(entry.alternates, [&](const auto& item) {
+            return item.second == entry.url.absolute;
+        })) issue("warning", "hreflang.missing_self", "Alternate set has no self-reference.", node.line);
+    counts.images += image_count;
+    counts.videos += video_count;
+    counts.news_items += news_count;
+}
+
+class Audit {
+public:
+    Audit(Options options, Url root) : options(std::move(options)), root(std::move(root)) {
+        report.target = this->root.absolute;
+        report.page_limit = this->options.sitemap_only ? 0 : this->options.max_pages;
+        origins.insert(this->root.origin);
+        for (const auto& raw : this->options.allow_origins) {
+            auto url = parse_url(raw);
+            if (!url || url->path != "/" || !url->query.empty() || url->fragment)
+                throw std::runtime_error("--allow-origin expects an HTTP(S) origin: " + raw);
+            origins.insert(url->origin);
+        }
+    }
+
+    Report run() {
+        for (const auto& raw : options.sitemaps) {
+            auto url = parse_url(raw, root.absolute);
+            if (!url || url->fragment) throw std::runtime_error("Invalid --sitemap URL: " + raw);
+            queue.push_back({*url, {}});
+        }
+        if (queue.empty() && (root.path.ends_with(".xml") || root.path.ends_with(".xml.gz") ||
+                              (root.path.ends_with(".txt") && !root.path.ends_with("/robots.txt")))) {
+            queue.push_back({root, {}});
+        }
+        if (queue.empty()) discover();
+        while (!queue.empty()) {
+            auto next = std::move(queue.front());
+            queue.pop_front();
+            if (seen.contains(next.url.absolute) || (next.fallback && valid_sitemaps > 0)) continue;
+            if (sitemap_requests >= options.max_sitemaps) {
+                report.complete = false;
+                report.add("warning", "audit.sitemap_budget", root.absolute, "Sitemap traversal stopped at the configured budget.",
+                           {}, 0, "Raise --max-sitemaps to cover the remaining index entries.");
+                break;
+            }
+            seen.insert(next.url.absolute);
+            ++sitemap_requests;
+            sitemap(next);
+        }
+        if (!valid_sitemaps) report.complete = false;
+        if (!valid_sitemaps) report.add("error", "sitemap.none_valid", root.absolute,
+            "No supported sitemap could be parsed.", {}, 0, "Check robots.txt or supply --sitemap explicitly.");
+        report.discovered = static_cast<unsigned>(pages.size());
+        check_reciprocity();
+        if (!options.sitemap_only) check_pages();
+        if (!options.browser.empty()) {
+            std::vector<Url> urls;
+            if (options.browser_urls.empty()) {
+                urls.push_back(root);
+                for (const auto& item : report.sitemaps) {
+                    if (item["format"].asString() == "xml" && !item["gzip"].asBool()) {
+                        auto url = parse_url(item["final_url"].asString());
+                        if (url && origins.contains(url->origin) && url->absolute != root.absolute) {
+                            urls.push_back(*url);
+                            break;
+                        }
+                    }
+                }
+            }
+            for (const auto& raw : options.browser_urls) {
+                auto url = parse_url(raw, root.absolute);
+                if (!url || !origins.contains(url->origin)) throw std::runtime_error("Browser URL outside audit scope: " + raw);
+                if (std::ranges::none_of(urls, [&](const Url& item) { return item.absolute == url->absolute; }))
+                    urls.push_back(*url);
+            }
+            run_browser(options, urls, report);
+        }
+        return std::move(report);
+    }
+
+private:
+    Options options;
+    Url root;
+    Report report;
+    std::set<string> origins, seen, processed;
+    std::deque<Pending> queue;
+    std::map<string, Entry> pages;
+    std::vector<string> page_order;
+    unsigned valid_sitemaps = 0, sitemap_requests = 0;
+    std::map<string, Response> robots_responses;
+
+    const Response& robots_response(const string& origin) {
+        if (auto found = robots_responses.find(origin); found != robots_responses.end()) return found->second;
+        return robots_responses.emplace(origin, fetch(*parse_url(origin + "/robots.txt"),
+            origins, options.timeout, 500 * 1024)).first->second;
+    }
+    unsigned inspected_entries = 0;
+    bool entry_budget_reported = false;
+
+    bool within_entry_budget(const Url& source) {
+        if (inspected_entries < 250'000) {
+            ++inspected_entries;
+            return true;
+        }
+        if (!entry_budget_reported) {
+            entry_budget_reported = true;
+            report.complete = false;
+            report.add("warning", "audit.entry_budget", source.absolute, "The audit inspected its maximum of 250,000 entries.");
+        }
+        return false;
+    }
+
+    void discover() {
+        auto robots = *parse_url(root.origin + "/robots.txt");
+        auto response = robots_response(root.origin);
+        if (!response.error.empty() || (response.status != 200 && response.status != 404 && response.status != 410)) {
+            report.add("warning", "robots.fetch", robots.absolute, "robots.txt could not be read.",
+                       {}, 0, "Check the response from /robots.txt.", response_evidence(response));
+        } else if (response.status == 200) {
+            if (response.truncated) {
+                report.add("warning", "robots.truncated", robots.absolute, "robots.txt exceeds the audit read limit.");
+            }
+            if (response.body.starts_with("\xef\xbb\xbf")) response.body.erase(0, 3);
+            std::istringstream lines(response.body);
+            string raw;
+            unsigned line = 0;
+            while (std::getline(lines, raw)) {
+                ++line;
+                auto pos = raw.find(':');
+                if (pos == string::npos || lower(trim(std::string_view(raw).substr(0, pos))) != "sitemap") continue;
+                auto target = parse_url(trim(std::string_view(raw).substr(pos + 1)));
+                if (!target || target->fragment) {
+                    report.add("warning", "robots.invalid_sitemap", robots.absolute,
+                               "Sitemap directive needs an absolute HTTP(S) URL without a fragment.", robots.absolute, line);
+                } else {
+                    queue.push_back({*target, robots.absolute, line});
+                }
+            }
+        }
+        if (queue.empty()) {
+            report.add("info", "robots.no_sitemap", robots.absolute, "No usable Sitemap directive was found. Trying /sitemap.xml and /sitemap_index.xml.");
+            queue.push_back({*parse_url(root.origin + "/sitemap.xml"), {}, 0, true});
+            queue.push_back({*parse_url(root.origin + "/sitemap_index.xml"), {}, 0, true});
+        }
+    }
+
+    void register_page(Entry entry) {
+        auto key = entry.url.absolute;
+        auto found = pages.find(key);
+        if (found != pages.end()) {
+            Value evidence;
+            evidence["first_sitemap"] = found->second.sitemap;
+            evidence["first_line"] = found->second.line;
+            report.add("warning", "url.duplicate", key, "URL appears more than once in the audited sitemaps.",
+                       entry.sitemap, entry.line, "Keep one canonical entry for this URL.", evidence);
+            return;
+        }
+        page_order.push_back(key);
+        pages.emplace(std::move(key), std::move(entry));
+    }
+
+    void validate_scope(const Url& owner, const Url& url, unsigned line) {
+        if (owner.origin != url.origin) {
+            report.add("warning", "url.cross_origin", url.absolute, "Sitemap and entry use different origins.", owner.absolute, line,
+                       "Verify cross-site submission where applicable.");
+        } else if (!url.path.starts_with(directory(owner))) {
+            report.add("warning", "url.outside_directory", url.absolute, "Entry is outside the sitemap directory scope.",
+                       owner.absolute, line, "Place the sitemap at a common parent or verify Search Console submission rules.");
+        }
+    }
+
+    void check_date(const Xml& xml, const Element& node, const Url& source, const string& url, Counts& counts, bool index) {
+        auto dates = children(xml, node, sm, "lastmod");
+        if (dates.empty()) {
+            ++counts.missing_dates;
+            if (!index) report.add("info", "lastmod.missing", url, "Optional lastmod is missing.", source.absolute, node.line,
+                                  "Add a date only when it can track significant changes to this page.");
+            return;
+        }
+        if (dates.size() > 1) report.add("error", "lastmod.duplicate", url, "Entry contains multiple lastmod values.",
+                                         source.absolute, dates[1]->line);
+        auto date = trim(dates.front()->text);
+        auto validity = dates.front()->children.empty() ? date_state(date) : Date::invalid;
+        if (validity == Date::invalid) {
+            report.add("error", "lastmod.invalid", url, "Invalid lastmod date: " + date, source.absolute, dates.front()->line,
+                       "Use a real calendar date or an ISO timestamp with an explicit timezone.");
+        } else if (validity == Date::future) {
+            report.add("warning", "lastmod.future", url, "lastmod appears to be in the future: " + date,
+                       source.absolute, dates.front()->line, "Check the date source and timezone.");
+        } else {
+            ++counts.dated;
+            counts.dates.insert(date);
+        }
+    }
+
+    void validate_optional(const Xml& xml, const Element& node, const Url& source, const Url& url) {
+        for (const auto* name : {"priority", "changefreq"}) {
+            auto fields = children(xml, node, sm, name);
+            if (fields.empty()) continue;
+            auto value = trim(fields.front()->text);
+            bool valid = false;
+            if (string(name) == "priority") {
+                std::string_view decimal(value);
+                if (decimal.starts_with('+')) decimal.remove_prefix(1);
+                auto dot = decimal.find('.');
+                auto integer = decimal.substr(0, dot);
+                auto fraction = dot == decimal.npos ? std::string_view{} : decimal.substr(dot + 1);
+                if ((!integer.empty() || !fraction.empty()) && (integer.empty() || digits(integer)) &&
+                    (fraction.empty() || digits(fraction))) {
+                    auto nonzero = integer.find_first_not_of('0');
+                    valid = nonzero == integer.npos || (integer.substr(nonzero) == "1" &&
+                            fraction.find_first_not_of('0') == fraction.npos);
+                }
+            } else {
+                static const std::set<string> frequencies{"always", "hourly", "daily", "weekly", "monthly", "yearly", "never"};
+                valid = frequencies.contains(value);
+            }
+            if (!valid || fields.size() > 1 || !fields.front()->children.empty()) {
+                report.add("error", "sitemap.invalid_optional_field", url.absolute, string("Invalid or repeated ") + name + ".",
+                           source.absolute, fields.front()->line);
+            }
+        }
+    }
+
+    void xml_entries(const Pending& pending, const Url& source, const Xml& xml, Counts& counts, Value& item) {
+        if (!xml.error.empty()) {
+            report.add("error", "sitemap.invalid_xml", source.absolute, xml.error, source.absolute, xml.error_line,
+                       "Serve well-formed UTF-8 XML.");
+            return;
+        }
+        const auto& top = xml.elements.front();
+        if ((top.name != "urlset" && top.name != "sitemapindex") || top.ns != sm) {
+            report.add("error", "sitemap.invalid_root", source.absolute,
+                       "Expected urlset or sitemapindex in the sitemap protocol namespace.", source.absolute, top.line);
+            return;
+        }
+        ++valid_sitemaps;
+        bool index = top.name == "sitemapindex";
+        item["kind"] = index ? "index" : "urlset";
+        item["xml_stylesheet"] = xml.stylesheet;
+        if (index && pending.parent_index) {
+            report.add("error", "sitemap.nested_index", source.absolute, "Google does not support a sitemap index inside another index.",
+                       pending.parent, pending.line, "Reference the child sitemap files directly.");
+        }
+        if (!trim(top.text).empty()) report.add("error", "sitemap.unexpected_text", source.absolute, "Unexpected text in sitemap root.", source.absolute, top.line);
+        std::set<string> child_sitemaps;
+        for (auto id : top.children) {
+            const auto& node = xml.elements[id];
+            if (node.ns != sm || node.name != (index ? "sitemap" : "url")) {
+                if (node.ns == sm || node.ns.empty())
+                    report.add("error", "sitemap.unexpected_entry", source.absolute, "Unexpected root child: " + node.name, source.absolute, node.line);
+                continue;
+            }
+            if (++counts.entries > 50'000 || !within_entry_budget(source)) continue;
+            auto loc = children(xml, node, sm, "loc");
+            auto raw = loc.empty() ? string() : trim(loc.front()->text);
+            auto url = parse_url(raw);
+            if (!url || url->fragment || raw.size() >= 2048 || loc.size() != 1 || !loc.front()->children.empty()) {
+                report.add("error", "url.invalid_loc", raw.empty() ? source.absolute : raw,
+                           "Entry needs one absolute HTTP(S) loc under 2,048 bytes, without a fragment.", source.absolute, node.line);
+                continue;
+            }
+            validate_scope(source, *url, node.line);
+            check_date(xml, node, source, url->absolute, counts, index);
+            if (index) {
+                if (url->absolute == source.absolute) {
+                    report.add("error", "sitemap.self_reference", url->absolute, "Sitemap index references itself.", source.absolute, node.line);
+                } else if (!child_sitemaps.insert(url->absolute).second || seen.contains(url->absolute)) {
+                    report.add("warning", "sitemap.repeated_reference", url->absolute, "Sitemap was already visited.", source.absolute, node.line);
+                } else {
+                    queue.push_back({*url, source.absolute, node.line, false, true});
+                }
+            } else {
+                validate_optional(xml, node, source, *url);
+                Entry entry{*url, source.absolute, node.line, {}};
+                check_extensions(xml, node, entry, counts, report);
+                register_page(std::move(entry));
+            }
+        }
+    }
+
+    void text_entries(const Url& source, const string& body, Counts& counts, Value& item) {
+        item["kind"] = "urlset";
+        std::istringstream lines(body);
+        string raw;
+        unsigned line = 0, invalid = 0;
+        while (std::getline(lines, raw)) {
+            ++line;
+            raw = trim(raw);
+            if (raw.empty()) continue;
+            if (++counts.entries > 50'000 || !within_entry_budget(source)) continue;
+            auto url = parse_url(raw);
+            if (!url || url->fragment || raw.size() >= 2048) {
+                ++invalid;
+                if (invalid <= 20) report.add("error", "url.invalid_text_entry", source.absolute,
+                    "Expected one absolute HTTP(S) URL per line.", source.absolute, line);
+                continue;
+            }
+            validate_scope(source, *url, line);
+            ++counts.missing_dates;
+            register_page({*url, source.absolute, line, {}});
+        }
+        if (counts.entries > invalid) ++valid_sitemaps;
+        if (invalid > 20) report.add("error", "sitemap.invalid_text_count", source.absolute,
+                                      std::to_string(invalid) + " invalid URL lines. Showing the first 20.");
+    }
+
+    void sitemap(const Pending& pending) {
+        auto response = fetch(pending.url, origins, options.timeout, sitemap_limit);
+        if (pending.fallback && response.error.empty() && (response.status == 404 || response.status == 410)) return;
+        auto item = response_evidence(response);
+        item["url"] = pending.url.absolute;
+        item["discovered_from"] = pending.parent;
+        if (!response.error.empty() || response.status != 200 || response.truncated) {
+            report.complete = false;
+            report.add("error", response.truncated ? "sitemap.byte_limit" : "sitemap.fetch", pending.url.absolute,
+                       response.truncated ? "Sitemap exceeds 50 MiB." : "Sitemap fetch did not return HTTP 200.",
+                       pending.parent, pending.line, "Check the final URL, status and redirect scope.", item);
+            report.sitemaps.append(item);
+            return;
+        }
+        if (!response.redirects.empty()) report.add("warning", "sitemap.redirect", pending.url.absolute,
+            "Sitemap URL redirects.", pending.parent, pending.line, "Advertise the final sitemap URL.", item);
+        auto source = *parse_url(response.final_url);
+        if (!processed.insert(source.absolute).second) {
+            item["duplicate_final_url"] = true;
+            report.sitemaps.append(item);
+            return;
+        }
+        seen.insert(source.absolute);
+        const bool gzip = response.body.starts_with("\x1f\x8b");
+        item["gzip"] = gzip;
+        if (gzip) {
+            try {
+                response.body = gunzip(response.body, sitemap_limit);
+            } catch (const std::runtime_error& error) {
+                report.add("error", "sitemap.gzip", source.absolute, error.what());
+                report.complete = false;
+                report.sitemaps.append(item);
+                return;
+            }
+        }
+        if (response.body.starts_with("\xef\xbb\xbf")) response.body.erase(0, 3);
+        item["bytes"] = static_cast<Json::UInt64>(response.body.size());
+        const auto mime = lower(response.header("content-type"));
+        const auto first = response.body.find_first_not_of(" \t\r\n");
+        Counts counts;
+        if (first != string::npos && response.body[first] == '<') {
+            item["format"] = "xml";
+            if (!gzip && !mime.starts_with("application/xml") && !mime.starts_with("text/xml") &&
+                mime.find("+xml") == string::npos) {
+                report.add("warning", "sitemap.xml_mime", source.absolute, "XML payload has an unexpected Content-Type.",
+                           source.absolute, 0, "Serve XML as application/xml.", item);
+            }
+            auto before = valid_sitemaps;
+            xml_entries(pending, source, parse_xml(response.body), counts, item);
+            if (before == valid_sitemaps) report.complete = false;
+        } else {
+            item["format"] = "text";
+            text_entries(source, response.body, counts, item);
+        }
+        item["entries"] = counts.entries;
+        item["lastmod_valid"] = counts.dated;
+        item["lastmod_missing"] = counts.missing_dates;
+        item["lastmod_distinct"] = static_cast<unsigned>(counts.dates.size());
+        item["image_entries"] = counts.images;
+        item["video_entries"] = counts.videos;
+        item["news_entries"] = counts.news_items;
+        if (counts.entries == 0) report.add("warning", "sitemap.empty", source.absolute, "Sitemap has no usable entries.");
+        if (counts.entries > 50'000) {
+            report.complete = false;
+            report.add("error", "sitemap.entry_limit", source.absolute, "Sitemap exceeds 50,000 entries. Inspected the first 50,000.");
+        }
+        if (counts.news_items > 1000) report.add("error", "news.sitemap_limit", source.absolute, "Google supports up to 1,000 news entries in one sitemap.");
+        if (counts.dated >= 20 && counts.dates.size() == 1) report.add("info", "lastmod.uniform", source.absolute,
+            "At least 20 entries share the same lastmod. Verify that the dates track individual content updates.");
+        report.sitemaps.append(item);
+    }
+
+    void check_reciprocity() {
+        for (const auto& [key, page] : pages) {
+            for (const auto& [language, target] : page.alternates) {
+                auto found = pages.find(target);
+                if (target == key || found == pages.end() || found->second.alternates.empty()) continue;
+                if (std::ranges::none_of(found->second.alternates, [&](const auto& alternate) {
+                        return alternate.second == key;
+                    })) {
+                    Value evidence;
+                    evidence["alternate_url"] = target;
+                    evidence["hreflang"] = language;
+                    report.add("warning", "hreflang.missing_return", key,
+                               "Audited alternate does not link back in its sitemap set.", page.sitemap, page.line,
+                               "Make alternate relationships reciprocal across the localized URLs.", evidence);
+                }
+            }
+        }
+    }
+
+    void check_pages() {
+        std::vector<const Entry*> selected;
+        unsigned eligible = 0;
+        for (const auto& key : page_order) {
+            const auto& entry = pages.at(key);
+            if (!origins.contains(entry.url.origin)) continue;
+            ++eligible;
+            if (selected.size() < options.max_pages) selected.push_back(&entry);
+        }
+        if (eligible < pages.size()) {
+            report.complete = false;
+            report.add("info", "audit.page_scope", root.absolute, "Some listed URLs are outside the configured HTTP audit origins.");
+        }
+        if (eligible > selected.size()) {
+            report.complete = false;
+            report.add("info", "audit.page_budget", root.absolute, "HTTP checks sampled the first " +
+                       std::to_string(selected.size()) + " of " + std::to_string(eligible) + " in-scope URLs.");
+        }
+        std::map<string, std::vector<RobotsRule>> rules;
+        for (const auto* page : selected) {
+            if (rules.contains(page->url.origin)) continue;
+            const auto& robots = robots_response(page->url.origin);
+            rules[page->url.origin] = robots.error.empty() && !robots.truncated && robots.status == 200
+                ? googlebot_rules(robots.body) : std::vector<RobotsRule>{};
+        }
+        std::vector<Response> results(selected.size());
+        std::atomic_size_t position{0};
+        std::vector<std::jthread> workers;
+        for (size_t i = 0; i < std::min<size_t>(options.jobs, selected.size()); ++i) {
+            workers.emplace_back([&] {
+                for (size_t index = position++; index < selected.size(); index = position++) {
+                    try {
+                        results[index] = fetch(selected[index]->url, origins, options.timeout, 64 * 1024);
+                    string().swap(results[index].body);
+                    } catch (const std::exception& error) {
+                        results[index].error = error.what();
+                    }
+                }
+            });
+        }
+        workers.clear();
+        for (size_t i = 0; i < selected.size(); ++i) {
+            const auto& entry = *selected[i];
+            const auto& response = results[i];
+            auto evidence = response_evidence(response);
+            evidence["url"] = entry.url.absolute;
+            evidence["sitemap"] = entry.sitemap;
+            evidence["line"] = entry.line;
+            auto finding = [&](string severity, string code, string message, string fix) {
+                report.add(severity, code, entry.url.absolute, message, entry.sitemap, entry.line, fix, evidence);
+            };
+            auto path = entry.url.path + (entry.url.query.empty() ? "" : "?" + entry.url.query);
+            if (auto rule = blocking_rule(rules.at(entry.url.origin), path)) {
+                Value details;
+                details["robots_url"] = entry.url.origin + "/robots.txt";
+                details["robots_line"] = rule->line;
+                details["rule"] = rule->pattern;
+                report.add("warning", "page.robots_disallowed", entry.url.absolute,
+                           "A Googlebot robots.txt rule disallows crawling this sitemap URL.", entry.sitemap,
+                           entry.line, "Align robots.txt and sitemap inclusion for this URL.", details);
+            }
+            if (!response.redirects.empty()) finding("warning", "page.redirect", "Listed page redirects.", "List the final canonical URL.");
+            if (!response.error.empty() || response.status < 200 || response.status >= 300) {
+                finding("error", "page.fetch", "Listed URL did not return a successful HTTP response.",
+                        "Fix the URL or remove it from the sitemap.");
+            }
+            if (auto headers = response.headers.find("x-robots-tag"); headers != response.headers.end()) {
+                for (const auto& header : headers->second) {
+                    auto value = lower(header);
+                    std::istringstream directives(value);
+                    string word;
+                    bool noindex = false, applies = true;
+                    while (std::getline(directives, word, ',')) {
+                        if (auto colon = word.find(':'); colon != string::npos) {
+                            auto prefix = trim(std::string_view(word).substr(0, colon));
+                            if (prefix == "unavailable_after" || prefix.starts_with("max-")) continue;
+                            applies = prefix == "googlebot";
+                            word.erase(0, colon + 1);
+                        }
+                        word = trim(word);
+                        if (applies && (word == "noindex" || word == "none")) noindex = true;
+                    }
+                    if (noindex) {
+                        finding("warning", "page.header_noindex", "X-Robots-Tag asks Google or all crawlers to exclude this URL.",
+                                "Align the sitemap and indexing policy for this page.");
+                        break;
+                    }
+                }
+            }
+            report.pages.append(evidence);
+        }
+    }
+};
+}
+
+Report run_audit(const Options& options) {
+    auto root = parse_url(options.target);
+    if (!root || root->fragment) throw std::runtime_error("Expected an absolute HTTP(S) website URL without a fragment");
+    return Audit(options, *root).run();
+}

@@ -1,0 +1,134 @@
+#include "audit.hpp"
+
+#include <curl/curl.h>
+
+#include <charconv>
+#include <csignal>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+constexpr auto help = R"HELP(site-audit 0.1.0
+
+Usage: site-audit SITE [options]
+
+Options
+  --sitemap URL         Override discovery. Repeat for multiple sitemaps.
+  --allow-origin URL    Allow additional native HTTP origins and browser start URLs.
+  --sitemap-only        Skip HTTP checks for listed pages.
+  --max-sitemaps N      Maximum sitemap audit requests, excluding robots.txt (default 50).
+  --max-pages N         Maximum sitemap URLs to HTTP-check (default 100, 0 to skip).
+  --jobs N              Parallel listed-page HTTP checks (default 4, maximum 16).
+  --timeout N           HTTP request chain or browser phase timeout in seconds (default 15).
+  --browser EXECUTABLE  Enable Chrome/Chromium checks using this path or PATH command.
+  --browser-url URL     Browser start URL, repeatable. Defaults to SITE and first XML sitemap.
+  --browser-wait N      Milliseconds to collect events after load (default 750).
+  --json PATH           Save JSON. Use - for stdout with no text summary.
+  --html PATH           Save a self-contained HTML report.
+  --fail-on LEVEL       error (default), warning, or never.
+  --version             Print the version.
+  --help                Show this help.
+
+Exit 0 = below configured threshold, 1 = findings meet threshold,
+     2 = invalid invocation or execution/output failure.
+)HELP";
+
+unsigned integer(const string& raw, unsigned maximum, const string& flag, unsigned minimum = 0) {
+    unsigned result = 0;
+    auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != raw.data() + raw.size() ||
+        result < minimum || result > maximum) {
+        throw std::runtime_error(flag + " expects an integer from " + std::to_string(minimum) + " to " + std::to_string(maximum));
+    }
+    return result;
+}
+
+Options parse_args(int argc, char** argv) {
+    Options options;
+    for (int i = 1; i < argc; ++i) {
+        const string flag = argv[i];
+        auto take = [&]() -> string {
+            if (++i == argc || string(argv[i]).starts_with("--") || !*argv[i])
+                throw std::runtime_error("Missing value for " + flag);
+            return argv[i];
+        };
+        if (flag == "--sitemap") options.sitemaps.push_back(take());
+        else if (flag == "--allow-origin") options.allow_origins.push_back(take());
+        else if (flag == "--browser-url") options.browser_urls.push_back(take());
+        else if (flag == "--browser") options.browser = take();
+        else if (flag == "--json") options.json_path = take();
+        else if (flag == "--html") options.html_path = take();
+        else if (flag == "--fail-on") options.fail_on = take();
+        else if (flag == "--sitemap-only") options.sitemap_only = true;
+        else if (flag == "--max-pages") options.max_pages = integer(take(), 50'000, flag);
+        else if (flag == "--max-sitemaps") options.max_sitemaps = integer(take(), 1000, flag, 1);
+        else if (flag == "--jobs") options.jobs = integer(take(), 16, flag, 1);
+        else if (flag == "--timeout") options.timeout = integer(take(), 120, flag, 1);
+        else if (flag == "--browser-wait") options.browser_wait = integer(take(), 10'000, flag);
+        else if (!flag.starts_with('-') && options.target.empty()) options.target = flag;
+        else throw std::runtime_error("Unexpected argument: " + flag);
+    }
+    if (options.target.empty()) throw std::runtime_error("Provide a website URL. See --help.");
+    if (!options.browser_urls.empty() && options.browser.empty()) throw std::runtime_error("--browser-url requires --browser");
+    if (options.fail_on != "error" && options.fail_on != "warning" && options.fail_on != "never")
+        throw std::runtime_error("--fail-on expects error, warning or never");
+    if (!options.json_path.empty() && !options.html_path.empty() && options.json_path != "-" &&
+        (std::filesystem::weakly_canonical(options.json_path) == std::filesystem::weakly_canonical(options.html_path) ||
+         (std::filesystem::exists(options.json_path) && std::filesystem::exists(options.html_path) &&
+          std::filesystem::equivalent(options.json_path, options.html_path)))) {
+        throw std::runtime_error("JSON and HTML paths must identify different files");
+    }
+    return options;
+}
+
+void print_text(const Report& report) {
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    for (const auto& issue : report.findings) {
+        std::cout << issue.severity << " [" << issue.code << "] "
+                  << Json::writeString(writer, issue.url) << " " << Json::writeString(writer, issue.message) << '\n';
+    }
+    std::cout << report.sitemaps.size() << " sitemap responses, " << report.discovered << " unique URLs, "
+              << report.pages.size() << " HTTP checks, " << report.browsers.size() << " browser checks, "
+              << report.findings.size() << " findings\n";
+}
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && string(argv[1]) == "--help") {
+        std::cout << help;
+        return 0;
+    }
+    if (argc == 2 && string(argv[1]) == "--version") {
+        std::cout << "site-audit 0.1.0\n";
+        return 0;
+    }
+    std::signal(SIGPIPE, SIG_IGN);
+    try {
+        auto options = parse_args(argc, argv);
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
+        struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
+        auto report = run_audit(options);
+        if (!options.html_path.empty()) write_html(options.html_path, report);
+        if (!options.json_path.empty()) {
+            Json::StreamWriterBuilder writer;
+            writer["indentation"] = "  ";
+            auto data = Json::writeString(writer, report.json());
+            if (options.json_path == "-") {
+                std::cout << data << '\n' << std::flush;
+            } else {
+                std::ofstream output(options.json_path);
+                output.exceptions(std::ios::failbit | std::ios::badbit);
+                output << data << '\n';
+                output.close();
+            }
+        }
+        if (options.json_path != "-") print_text(report);
+        if (!std::cout) throw std::runtime_error("Cannot write stdout");
+        return report.failed(options.fail_on) ? 1 : 0;
+    } catch (const std::exception& error) {
+        std::cerr << "site-audit: " << error.what() << '\n';
+        return 2;
+    }
+}

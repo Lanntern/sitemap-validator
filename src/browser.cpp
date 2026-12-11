@@ -1,0 +1,410 @@
+#include "audit.hpp"
+
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <fcntl.h>
+#include <memory>
+#include <poll.h>
+#include <spawn.h>
+#include <stdexcept>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+class Fd {
+    int fd = -1;
+public:
+    explicit Fd(int value = -1) : fd(value) {}
+    Fd(const Fd&) = delete;
+    Fd& operator=(const Fd&) = delete;
+    Fd(Fd&& other) noexcept : fd(other.fd) { other.fd = -1; }
+    ~Fd() { reset(); }
+    void reset() { if (fd >= 0) close(fd); fd = -1; }
+    int get() const { return fd; }
+};
+
+std::pair<Fd, Fd> make_pipe() {
+    int pipe_ends[2];
+    if (pipe(pipe_ends) != 0) throw std::runtime_error("Cannot create Chromium pipe");
+    Fd read_end(pipe_ends[0]), write_end(pipe_ends[1]);
+    Fd read_high(fcntl(read_end.get(), F_DUPFD_CLOEXEC, 10));
+    Fd write_high(fcntl(write_end.get(), F_DUPFD_CLOEXEC, 10));
+    if (read_high.get() < 0 || write_high.get() < 0) throw std::runtime_error("Cannot reserve Chromium descriptors");
+    return {std::move(read_high), std::move(write_high)};
+}
+
+class Profile {
+public:
+    std::filesystem::path path;
+    Profile() {
+        string pattern = (std::filesystem::temp_directory_path() / "site-audit-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create disposable Chromium profile");
+        path = pattern;
+    }
+    ~Profile() { std::error_code error; std::filesystem::remove_all(path, error); }
+};
+
+struct Child {
+    pid_t pid = -1;
+    ~Child() {
+        if (pid < 0) return;
+        kill(-pid, SIGTERM);
+        for (int attempts = 0; attempts < 25; ++attempts) {
+            int status;
+            auto got = waitpid(pid, &status, WNOHANG);
+            if (got == pid || (got < 0 && errno != EINTR)) return;
+            usleep(10000);
+        }
+        kill(-pid, SIGKILL);
+        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+    }
+};
+
+bool ready(int fd, short events, Clock::time_point deadline) {
+    for (;;) {
+        auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (millis <= 0) return false;
+        pollfd state{fd, events, 0};
+        const auto count = poll(&state, 1, static_cast<int>(millis));
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) throw std::runtime_error("Chromium pipe polling failed");
+        return count != 0;
+    }
+}
+
+class DevTools {
+    Profile profile;
+    std::pair<Fd, Fd> inbound = make_pipe(), outbound = make_pipe();
+    Child child;
+    int id = 0;
+    string buffer;
+    Json::StreamWriterBuilder writer;
+    std::unique_ptr<Json::CharReader> reader;
+
+public:
+    explicit DevTools(const string& executable) {
+        Json::CharReaderBuilder builder;
+        builder["collectComments"] = false;
+        reader.reset(builder.newCharReader());
+        writer["indentation"] = "";
+        std::vector<string> args{executable, "--headless", "--no-first-run", "--no-default-browser-check",
+            "--disable-background-networking", "--disable-extensions", "--remote-debugging-pipe",
+            "--user-data-dir=" + profile.path.string(), "about:blank"};
+        std::vector<char*> argv;
+        for (auto& arg : args) argv.push_back(arg.data());
+        argv.push_back(nullptr);
+
+        posix_spawn_file_actions_t actions;
+        posix_spawnattr_t attrs;
+        auto check = [](int status) {
+            if (status != 0) throw std::runtime_error("Cannot set up or start Chromium (OS error " + std::to_string(status) + ")");
+        };
+        check(posix_spawn_file_actions_init(&actions));
+        struct ActionsGuard {
+            posix_spawn_file_actions_t& actions;
+            ~ActionsGuard() { posix_spawn_file_actions_destroy(&actions); }
+        } action_guard{actions};
+        check(posix_spawnattr_init(&attrs));
+        struct AttrGuard {
+            posix_spawnattr_t& attrs;
+            ~AttrGuard() { posix_spawnattr_destroy(&attrs); }
+        } attr_guard{attrs};
+        check(posix_spawn_file_actions_adddup2(&actions, outbound.first.get(), 3));
+        check(posix_spawn_file_actions_adddup2(&actions, inbound.second.get(), 4));
+        for (int descriptor : {0, 1, 2}) {
+            check(posix_spawn_file_actions_addopen(&actions, descriptor, "/dev/null",
+                  descriptor == 0 ? O_RDONLY : O_WRONLY, 0));
+        }
+        check(posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP));
+        check(posix_spawnattr_setpgroup(&attrs, 0));
+        pid_t pid = -1;
+        check(posix_spawnp(&pid, executable.c_str(), &actions, &attrs, argv.data(), environ));
+        child.pid = pid;
+        // Only the child should hold the peer ends.
+        close_peer();
+        if (fcntl(outbound.second.get(), F_SETFL, O_NONBLOCK) < 0) throw std::runtime_error("Cannot configure browser pipe");
+    }
+
+    int send(const string& method, Value params, const string& session, Clock::time_point deadline) {
+        Value message;
+        message["id"] = ++id;
+        message["method"] = method;
+        message["params"] = std::move(params);
+        if (!session.empty()) message["sessionId"] = session;
+        string data = Json::writeString(writer, message);
+        data.push_back('\0');
+        for (size_t offset = 0; offset < data.size();) {
+            if (!ready(outbound.second.get(), POLLOUT, deadline)) throw std::runtime_error("Chromium command timed out");
+            auto sent = write(outbound.second.get(), data.data() + offset, data.size() - offset);
+            if (sent < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (sent <= 0) throw std::runtime_error("Chromium closed the command pipe");
+            offset += static_cast<size_t>(sent);
+        }
+        return id;
+    }
+
+    std::optional<Value> receive(Clock::time_point deadline) {
+        for (;;) {
+            auto separator = buffer.find('\0');
+            if (separator != string::npos) {
+                Value message;
+                string errors;
+                if (!reader->parse(buffer.data(), buffer.data() + separator, &message, &errors))
+                    throw std::runtime_error("Invalid DevTools protocol response");
+                buffer.erase(0, separator + 1);
+                return message;
+            }
+            if (!ready(inbound.first.get(), POLLIN, deadline)) return std::nullopt;
+            char chunk[8192];
+            auto count = read(inbound.first.get(), chunk, sizeof(chunk));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) throw std::runtime_error("Chromium exited before completing the audit");
+            buffer.append(chunk, static_cast<size_t>(count));
+            if (buffer.size() > 8 * 1024 * 1024) throw std::runtime_error("DevTools message exceeded 8 MiB");
+        }
+    }
+
+    Value command(const string& method, Value params, const string& session, Clock::time_point deadline,
+                  auto&& handle_event) {
+        int wanted = send(method, std::move(params), session, deadline);
+        while (auto message = receive(deadline)) {
+            if ((*message)["id"].asInt() == wanted) {
+                if (message->isMember("error")) throw std::runtime_error(method + ": " + (*message)["error"]["message"].asString());
+                return (*message)["result"];
+            }
+            handle_event(*message);
+        }
+        throw std::runtime_error(method + " timed out");
+    }
+
+private:
+    void close_peer() {
+        inbound.second.reset();
+        outbound.first.reset();
+    }
+};
+
+constexpr auto inspection = R"JS((() => {
+  const d = document;
+  const html = d.contentType === 'text/html' || d.contentType === 'application/xhtml+xml';
+  const canonical = [...d.querySelectorAll('head link[rel]')]
+    .filter(x => x.rel.toLowerCase().split(/\s+/).includes('canonical')).map(x => x.getAttribute('href') ? x.href : '');
+  const robots = [...d.querySelectorAll('head meta[name]')]
+    .filter(x => ['robots','googlebot'].includes(x.name.toLowerCase())).map(x => x.content);
+  return {url: location.href, content_type: d.contentType, html, title: d.title,
+    canonical, robots, h1: d.querySelectorAll('h1').length, language: d.documentElement?.lang || '',
+    description: [...d.querySelectorAll('head meta[name]')].some(x => x.name.toLowerCase() === 'description' && x.content.trim())};
+})())JS";
+
+string field(const Value& object, const char* key) {
+    return object[key].isString() ? object[key].asString() : string();
+}
+
+class PageAudit {
+    const Url& url;
+    Report& report;
+    std::set<std::pair<string, string>> seen;
+    std::map<string, string> requests;
+    unsigned emitted = 0;
+    bool limited = false, started = false, loaded = false;
+    bool xml = false, inline_csp = false;
+    string frame_id;
+
+public:
+    PageAudit(const Url& url, Report& report) : url(url), report(report) {}
+    void finding(string severity, string code, string message, Value evidence = Value(Json::objectValue)) {
+        if (message.size() > 2000) {
+            message.resize(2000);
+            message += " [truncated]";
+        }
+        const auto key = std::make_pair(code, message);
+        if (seen.contains(key)) return;
+        if (emitted == 200) {
+            if (!limited) report.add("warning", "browser.event_budget", url.absolute, "Browser finding limit reached.");
+            limited = true;
+            report.complete = false;
+            return;
+        }
+        seen.insert(key);
+        ++emitted;
+        report.add(severity, code, url.absolute, message, {}, 0, {}, evidence);
+    }
+
+    void event(const Value& event) {
+        if (!started) return;
+        auto name = field(event, "method");
+        const auto& params = event["params"];
+        if (name == "Page.loadEventFired") {
+            loaded = true;
+        } else if (name == "Network.requestWillBeSent") {
+            if (requests.size() < 10'000) requests[field(params, "requestId")] = field(params["request"], "url");
+        } else if (name == "Network.loadingFailed" && !params["canceled"].asBool()) {
+            auto url = requests.find(field(params, "requestId"));
+            if (url == requests.end()) return;
+            Value evidence;
+            evidence["resource_url"] = url->second;
+            evidence["blocked_reason"] = field(params, "blockedReason");
+            finding("warning", "browser.request_failed", field(params, "errorText") + " " + url->second, evidence);
+        } else if (name == "Network.responseReceived") {
+            const auto& response = params["response"];
+            const int status = response["status"].asInt();
+            if (status >= 400) {
+                Value evidence;
+                evidence["resource_url"] = field(response, "url");
+                evidence["status"] = status;
+                finding("warning", "browser.http_error", "HTTP " + std::to_string(status) + " " + field(response, "url"), evidence);
+            }
+            if (field(params, "type") == "Document" && (frame_id.empty() || field(params, "frameId") == frame_id)) {
+                auto mime = lower(field(response, "mimeType"));
+                xml = mime == "application/xml" || mime == "text/xml";
+            }
+        } else if (name == "Runtime.exceptionThrown") {
+            const auto& details = params["exceptionDetails"];
+            auto description = field(details["exception"], "description");
+            Value evidence;
+            evidence["source_url"] = field(details, "url");
+            evidence["line"] = details["lineNumber"].asUInt() + 1;
+            finding("error", "browser.exception", description.empty() ? field(details, "text") : description, evidence);
+        } else if (name == "Runtime.consoleAPICalled") {
+            auto type = field(params, "type");
+            if (type != "error" && type != "warning" && type != "assert") return;
+            string message;
+            for (const auto& arg : params["args"]) {
+                if (!message.empty()) message += ' ';
+                const auto& value = arg["value"];
+                if (value.isConvertibleTo(Json::stringValue) && !value.isNull()) message += value.asString();
+                else message += field(arg, "description");
+            }
+            finding(type == "warning" ? "warning" : "error", "browser.console_" + type, message);
+        } else if (name == "Log.entryAdded") {
+            const auto& entry = params["entry"];
+            auto level = field(entry, "level");
+            auto source = field(entry, "source");
+            auto message = field(entry, "text");
+            if (level != "warning" && level != "error") return;
+            auto normalized = lower(message);
+            bool csp = source == "security" && (normalized.find("content security policy") != string::npos ||
+                                                normalized.find("content-security-policy") != string::npos);
+            if (csp && normalized.find("inline") != string::npos && normalized.find("style") != string::npos) inline_csp = true;
+            Value evidence;
+            evidence["source"] = source;
+            evidence["source_url"] = field(entry, "url");
+            finding("warning", csp ? "browser.csp" : "browser.log", message, evidence);
+        }
+    }
+
+    Value scan(DevTools& cdp, const string& session, const Options& options) {
+        auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
+        auto handle = [&](const Value& message) {
+            if (field(message, "sessionId") == session) event(message);
+        };
+        auto call = [&](const string& method, Value params = Value(Json::objectValue)) {
+            return cdp.command(method, std::move(params), session, deadline, handle);
+        };
+        for (const auto* domain : {"Page.enable", "Runtime.enable", "Log.enable", "Network.enable"}) call(domain);
+        frame_id = field(call("Page.getFrameTree")["frameTree"]["frame"], "id");
+        Value navigate;
+        navigate["url"] = url.absolute;
+        started = true;
+        auto nav = call("Page.navigate", navigate);
+        if (nav.isMember("errorText")) throw std::runtime_error(nav["errorText"].asString());
+        while (!loaded) {
+            auto message = cdp.receive(deadline);
+            if (!message) throw std::runtime_error("Timed out waiting for the page load event");
+            handle(*message);
+        }
+        auto settle = std::min(deadline, Clock::now() + std::chrono::milliseconds(options.browser_wait));
+        while (Clock::now() < settle) {
+            auto message = cdp.receive(settle);
+            if (!message) break;
+            handle(*message);
+        }
+        Value evaluation;
+        evaluation["expression"] = inspection;
+        evaluation["returnByValue"] = true;
+        auto state = call("Runtime.evaluate", evaluation);
+        if (state.isMember("exceptionDetails") || !state["result"]["value"].isObject())
+            throw std::runtime_error("Browser DOM inspection did not return a result");
+        auto metadata = state["result"]["value"];
+        if (inline_csp && xml) {
+            finding("warning", "browser.xml_viewer_csp",
+                    "An inline-style CSP violation occurred while displaying XML. Chromium’s built-in XML tree may be affected.");
+        }
+        if (metadata["html"].asBool()) check_html(metadata);
+        metadata["findings"] = emitted;
+        metadata["requested_url"] = url.absolute;
+        return metadata;
+    }
+
+    void check_html(const Value& metadata) {
+        if (trim(field(metadata, "title")).empty()) finding("warning", "html.missing_title", "Rendered HTML has no page title.");
+        if (!metadata["description"].asBool()) finding("info", "html.missing_description", "Rendered HTML has no meta description.");
+        if (field(metadata, "language").empty()) finding("info", "html.missing_lang", "Rendered HTML has no document language.");
+        if (metadata["h1"].asInt() == 0) finding("info", "html.missing_h1", "Rendered HTML has no H1.");
+        const auto& canonical = metadata["canonical"];
+        if (canonical.size() > 1) finding("warning", "html.multiple_canonicals", "Rendered HTML has multiple canonical links.");
+        else if (canonical.empty()) finding("info", "html.missing_canonical", "Rendered HTML has no canonical link.");
+        else {
+            auto target = parse_url(canonical[0].asString());
+            auto final_url = parse_url(field(metadata, "url"));
+            if (!target || target->fragment) finding("warning", "html.invalid_canonical", "Rendered canonical link is invalid.");
+            else if (final_url && target->absolute != final_url->absolute)
+                finding("warning", "html.canonical_mismatch", "Rendered canonical points to " + target->absolute);
+        }
+        for (const auto& robots : metadata["robots"]) {
+            auto raw = "," + lower(robots.asString()) + ",";
+            size_t start = 1;
+            for (size_t end = raw.find(',', start); end != string::npos; end = raw.find(',', start)) {
+                auto directive = trim(std::string_view(raw).substr(start, end - start));
+                if (directive == "noindex" || directive == "none") {
+                    finding("warning", "html.meta_noindex", "Rendered robots meta tag excludes this page from indexing.");
+                    break;
+                }
+                start = end + 1;
+            }
+        }
+    }
+};
+}
+
+void run_browser(const Options& options, const std::vector<Url>& urls, Report& report) {
+    try {
+        DevTools browser(options.browser);
+        auto ignore = [](const Value&) {};
+        auto call = [&](const string& method, Value params = Value(Json::objectValue)) {
+            return browser.command(method, std::move(params), {}, Clock::now() + std::chrono::seconds(options.timeout), ignore);
+        };
+        auto version = call("Browser.getVersion");
+        for (const auto& url : urls) {
+            Value close;
+            try {
+                Value target;
+                target["url"] = "about:blank";
+                target["targetId"] = call("Target.createTarget", target)["targetId"];
+                close["targetId"] = target["targetId"];
+                Value attach;
+                attach["targetId"] = target["targetId"];
+                attach["flatten"] = true;
+                string session = call("Target.attachToTarget", attach)["sessionId"].asString();
+                auto result = PageAudit(url, report).scan(browser, session, options);
+                result["browser"] = version["product"];
+                report.browsers.append(result);
+            } catch (const std::exception& error) {
+                report.complete = false;
+                report.add("error", "browser.scan_failed", url.absolute, error.what());
+            }
+            if (!close.isNull()) call("Target.closeTarget", close);
+        }
+    } catch (const std::exception& error) {
+        report.complete = false;
+        report.add("error", "browser.unavailable", report.target, error.what(), {}, 0,
+                   "Pass the Chrome or Chromium executable with --browser and check that headless mode works on this computer.");
+    }
+}

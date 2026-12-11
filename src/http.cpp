@@ -1,0 +1,174 @@
+#include "audit.hpp"
+
+#include <curl/curl.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+
+string trim(std::string_view text) {
+    constexpr std::string_view whitespace = " \t\r\n";
+    auto first = text.find_first_not_of(whitespace);
+    if (first == text.npos) return {};
+    return string(text.substr(first, text.find_last_not_of(whitespace) - first + 1));
+}
+
+string lower(string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return text;
+}
+
+std::optional<Url> parse_url(const string& raw, const string& base) {
+    if (raw.empty() || raw.find_first_of("\r\n\t \\") != string::npos ||
+        raw.find('\0') != string::npos) return std::nullopt;
+    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), curl_url_cleanup);
+    if (!url) throw std::runtime_error("Cannot allocate URL parser");
+    if (!base.empty() && curl_url_set(url.get(), CURLUPART_URL, base.c_str(), 0)) return std::nullopt;
+    if (curl_url_set(url.get(), CURLUPART_URL, raw.c_str(), CURLU_DISALLOW_USER)) return std::nullopt;
+    auto part = [&](CURLUPart key, unsigned flags = 0) {
+        char* value = nullptr;
+        curl_url_get(url.get(), key, &value, flags);
+        std::unique_ptr<char, decltype(&curl_free)> owned(value, curl_free);
+        return value ? string(value) : string();
+    };
+    const auto scheme = lower(part(CURLUPART_SCHEME));
+    const auto host = lower(part(CURLUPART_HOST));
+    if ((scheme != "http" && scheme != "https") || host.empty()) return std::nullopt;
+    const auto port = part(CURLUPART_PORT, CURLU_NO_DEFAULT_PORT);
+    string origin = scheme + "://" + host + (port.empty() ? "" : ":" + port);
+    auto path = part(CURLUPART_PATH);
+    auto query = part(CURLUPART_QUERY);
+    bool fragment = raw.find('#') != string::npos;
+    return Url{origin + path + (query.empty() ? "" : "?" + query), origin, path, query, fragment};
+}
+
+string Response::header(const string& key) const {
+    auto entry = headers.find(key);
+    return entry == headers.end() ? string() : entry->second.front();
+}
+
+namespace {
+struct Transfer {
+    Response& response;
+    size_t limit;
+};
+
+size_t body_callback(char* buffer, size_t size, size_t count, void* opaque) noexcept {
+    auto& transfer = *static_cast<Transfer*>(opaque);
+    const auto bytes = size * count;
+    auto& response = transfer.response;
+    try {
+        auto accepted = std::min(bytes, transfer.limit - response.body.size());
+        response.body.append(buffer, accepted);
+        response.truncated = accepted < bytes;
+        return response.truncated ? 0 : bytes;
+    } catch (...) {
+        return 0;
+    }
+}
+
+size_t header_callback(char* buffer, size_t size, size_t count, void* opaque) noexcept {
+    auto& response = *static_cast<Response*>(opaque);
+    const std::string_view line(buffer, size * count);
+    try {
+        if (line.starts_with("HTTP/")) response.headers.clear();
+        else if (auto pos = line.find(':'); pos != line.npos) {
+            response.headers[lower(trim(line.substr(0, pos)))].push_back(trim(line.substr(pos + 1)));
+        }
+        return line.size();
+    } catch (...) {
+        return 0;
+    }
+}
+}
+
+Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit) {
+    Response response;
+    std::set<string> visited;
+    Url next = url;
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+    if (!handle) throw std::runtime_error("Cannot allocate HTTP client");
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+
+    for (;;) {
+        response.final_url = next.absolute;
+        if (!origins.contains(next.origin)) {
+            response.error = "Origin outside audit scope";
+            return response;
+        }
+        if (!visited.insert(next.absolute).second || visited.size() > 10) {
+            response.error = "Redirect loop or hop limit reached";
+            return response;
+        }
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            end - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            response.error = "Request timed out";
+            return response;
+        }
+        response.status = 0;
+        response.headers.clear();
+        response.body.clear();
+        response.truncated = false;
+        Transfer transfer{response, limit};
+        curl_easy_setopt(handle.get(), CURLOPT_URL, next.absolute.c_str());
+        curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS_STR, "http,https");
+        curl_easy_setopt(handle.get(), CURLOPT_USERAGENT, "site-audit/0.1");
+        curl_easy_setopt(handle.get(), CURLOPT_ACCEPT_ENCODING, "");
+        curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT_MS, static_cast<long>(remaining));
+        curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(handle.get(), CURLOPT_WRITEFUNCTION, body_callback);
+        curl_easy_setopt(handle.get(), CURLOPT_WRITEDATA, &transfer);
+        curl_easy_setopt(handle.get(), CURLOPT_HEADERFUNCTION, header_callback);
+        curl_easy_setopt(handle.get(), CURLOPT_HEADERDATA, &response);
+        auto result = curl_easy_perform(handle.get());
+        curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &response.status);
+        if (result != CURLE_OK && !(result == CURLE_WRITE_ERROR && response.truncated)) {
+            response.error = curl_easy_strerror(result);
+            return response;
+        }
+        auto redirect = response.header("location");
+        if ((response.status != 301 && response.status != 302 && response.status != 303 &&
+             response.status != 307 && response.status != 308) || redirect.empty()) return response;
+        auto destination = parse_url(redirect, next.absolute);
+        if (!destination) {
+            response.error = "Invalid redirect Location";
+            return response;
+        }
+        response.redirects.push_back(destination->absolute);
+        next = *destination;
+    }
+}
+
+string gunzip(const string& input, size_t limit) {
+    z_stream stream{};
+    if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) throw std::runtime_error("Cannot initialize gzip");
+    struct Cleanup {
+        z_stream& stream;
+        ~Cleanup() { inflateEnd(&stream); }
+    } cleanup{stream};
+    stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    stream.avail_in = static_cast<uInt>(input.size());
+    std::array<char, 32768> buffer{};
+    string result;
+    for (;;) {
+        stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
+        stream.avail_out = static_cast<uInt>(buffer.size());
+        const int status = inflate(&stream, Z_NO_FLUSH);
+        const auto bytes = buffer.size() - stream.avail_out;
+        if (bytes > limit - result.size()) throw std::runtime_error("Uncompressed sitemap exceeds 50 MiB");
+        result.append(buffer.data(), bytes);
+        if (status == Z_STREAM_END) {
+            if (stream.avail_in == 0) return result;
+            if (inflateReset(&stream) != Z_OK) throw std::runtime_error("Invalid gzip member");
+        } else if (status != Z_OK) {
+            throw std::runtime_error("Invalid or truncated gzip");
+        }
+    }
+}

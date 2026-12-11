@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Exercise the native DevTools transport with reproducible protocol messages."""
+import json
+import os
+
+incoming = os.fdopen(3, "rb", buffering=0)
+outgoing = os.fdopen(4, "wb", buffering=0)
+
+
+def emit(message):
+    outgoing.write(json.dumps(message).encode() + b"\0")
+
+
+def event(method, params):
+    emit({"sessionId": "session", "method": method, "params": params})
+
+
+while packet := incoming.read(1):
+    while packet[-1:] != b"\0":
+        chunk = incoming.read(1)
+        if not chunk:
+            raise SystemExit
+        packet += chunk
+    command = json.loads(packet[:-1])
+    method = command["method"]
+    result = {
+        "Browser.getVersion": {"product": "Chrome/fixture"},
+        "Target.createTarget": {"targetId": "target"},
+        "Target.attachToTarget": {"sessionId": "session"},
+        "Page.getFrameTree": {"frameTree": {"frame": {"id": "frame"}}},
+    }.get(method, {})
+    if method == "Page.navigate":
+        address = command["params"]["url"]
+        xml = "/viewer-" in address
+        event("Network.responseReceived", {
+            "frameId": "frame", "type": "Document",
+            "response": {"status": 200, "mimeType": "application/xml" if xml else "text/html"},
+        })
+        if address.endswith("/viewer-blocked.xml"):
+            event("Log.entryAdded", {"entry": {
+                "level": "error", "source": "security",
+                "text": "Refused to apply inline style because it violates Content Security Policy",
+            }})
+        if not xml:
+            event("Runtime.consoleAPICalled", {
+                "type": "error", "args": [{"value": "fixture console error"}],
+            })
+            event("Runtime.exceptionThrown", {"exceptionDetails": {
+                "exception": {"description": "Uncaught fixture error"}, "lineNumber": 3,
+            }})
+            event("Network.requestWillBeSent", {
+                "requestId": "resource", "request": {"url": address + "failed"},
+            })
+            event("Network.loadingFailed", {"requestId": "resource", "errorText": "net::ERR_FAILED"})
+            event("Network.responseReceived", {
+                "type": "Script", "response": {"url": address + "missing.js", "status": 404},
+            })
+        event("Page.loadEventFired", {})
+    if method == "Runtime.evaluate":
+        result = {"result": {"value": {
+            "url": address, "html": not xml, "title": "Fixture", "description": True,
+            "language": "en", "h1": 1, "canonical": [address],
+            "robots": ["noindex"] if not xml else [],
+        }}}
+    emit({"id": command["id"], "result": result})
