@@ -389,8 +389,8 @@ class Window {
             column.fmt = i == 2 ? LVCFMT_RIGHT : LVCFMT_LEFT;
             ListView_InsertColumn(list, i, &column);
         }
-        add(open, L"BUTTON", L"Open report", WS_TABSTOP | BS_PUSHBUTTON);
-        add(compare, L"BUTTON", L"Compare previous", WS_TABSTOP | BS_PUSHBUTTON);
+        add(open, L"BUTTON", L"Open report", WS_TABSTOP | BS_PUSHBUTTON | WS_DISABLED);
+        add(compare, L"BUTTON", L"Compare previous", WS_TABSTOP | BS_PUSHBUTTON | WS_DISABLED);
         font_and_layout();
         load_history();
         refresh_controls();

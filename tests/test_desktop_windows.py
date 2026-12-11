@@ -24,8 +24,6 @@ find_window = function("FindWindowW", wintypes.HWND, wintypes.LPCWSTR, wintypes.
 item = function("GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
 post = function("PostMessageW", wintypes.BOOL, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 send = function("SendMessageW", wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-set_text = function("SetWindowTextW", wintypes.BOOL, wintypes.HWND, wintypes.LPCWSTR)
-get_text = function("GetWindowTextW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 enabled = function("IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
 
 
@@ -40,8 +38,13 @@ def until(test, message, seconds=45):
 
 def label(hwnd):
     text = ctypes.create_unicode_buffer(256)
-    get_text(hwnd, text, len(text))
+    send(hwnd, 0x000D, len(text), ctypes.addressof(text))  # WM_GETTEXT is marshaled cross-process.
     return text.value
+
+
+def set_text(hwnd, value):
+    text = ctypes.create_unicode_buffer(value)
+    assert send(hwnd, 0x000C, 0, ctypes.addressof(text)), "WM_SETTEXT failed"
 
 
 class Fixture(BaseHTTPRequestHandler):
