@@ -9,7 +9,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROJECT = Path(__file__).resolve().parents[1]
-BINARY = PROJECT / "build/site-audit"
+BINARY = Path(os.environ["SITE_AUDIT_BINARY"]) if "SITE_AUDIT_BINARY" in os.environ else PROJECT / "build/site-audit"
 NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 
 
@@ -113,6 +113,20 @@ A brief introduction.
 </head><body>Real content</body></html>"""
         elif self.path == "/canonical":
             body = f"""<head><base href="{base}/docs/"><link rel=canonical href="target?a=1&amp;b=2"></head><main>Content</main>"""
+        elif self.path == "/discovery.xml":
+            content_type = "application/xml"
+            body = f"""<urlset xmlns="{NS}">
+<url><loc>{base}/</loc></url><url><loc>{base}/unlinked</loc></url><url><loc>{base}/missing-shell</loc></url>
+</urlset>"""
+        elif self.path == "/":
+            body = '<html><body><a href="/reachable?q=1&amp;x=2">Doc</a><script>window.fake = "<a href=/fake>";</script></body></html>'
+        elif self.path.startswith("/site-audit-missing-497da971") or self.path in {"/missing-shell", "/landing.md"}:
+            body = "<html><title>Common fallback</title></html>"
+        elif self.path == "/migrate-old":
+            status = 308
+            extra["Location"] = "/reachable?q=1&x=2"
+        elif self.path == "/bad-mime.xml":
+            body = "<html><title>Route fallback</title></html>"
         elif self.path == "/broken.xml":
             content_type = "application/xml"
             body = f'<urlset xmlns="{NS}">\n<url><loc>{base}/good</loc></url]'
@@ -370,6 +384,52 @@ class AuditTest(unittest.TestCase):
         llms = self.audit("--only", "llms", status=1)
         self.assertIn("llms.link_soft_404", {x["code"] for x in llms["findings"]})
 
+    def test_advanced_audit_joins_discovery_and_google_observations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            gsc = directory / "gsc.json"
+            gsc.write_text(json.dumps({
+                "property": self.base + "/", "sitemaps": [{"path": self.base + "/discovery.xml", "errors": "2"}],
+                "inspections": [{"url": self.base + "/unlinked", "inspectionResult": {
+                    "indexStatusResult": {"verdict": "NEUTRAL", "googleCanonical": self.base + "/"},
+                }}],
+            }))
+            expected = directory / "expected.json"
+            expected.write_text(json.dumps(["/expected"]))
+            redirects = directory / "redirects.json"
+            redirects.write_text(json.dumps({"/migrate-old": "/reachable?q=1&x=2"}))
+            csv = directory / "findings.csv"
+            report = self.audit("--only", "sitemap", "--diagnose", "--crawl", "10",
+                                "--route-manifest", str(expected), "--gsc-export", str(gsc),
+                                "--redirect-map", str(redirects), "--csv", str(csv), "--rule",
+                                "discovery.listed_unreached", target="/discovery.xml")
+            findings = {item["code"]: item for item in report["findings"]}
+            self.assertTrue({"page.soft_404_candidate", "discovery.reachable_unlisted",
+                             "discovery.listed_unreached", "discovery.expected_missing_both",
+                             "search_console.fetch_disagreement", "search_console.canonical_mismatch"}
+                            <= set(findings))
+            self.assertEqual(self.base + "/reachable?q=1&x=2", findings["discovery.reachable_unlisted"]["url"])
+            self.assertTrue(report["diagnostics"]["search_console"]["matches_target"])
+            self.assertNotIn("migration.redirect_mismatch", findings)
+            self.assertNotIn(self.base + "/fake", str(report))
+            self.assertNotIn("page.soft_404_candidate", csv.read_text())
+            self.assertIn("discovery.listed_unreached", csv.read_text())
+            self.assertEqual(3, len(report["sitemap_inventory"]))
+            self.assertTrue(report["diagnostics"]["fetch_probes"])
+
+    def test_exact_changed_routes_and_xml_error_positions(self):
+        exact = self.audit("--only", "sitemap", "--changed-only", "--changed", "/good",
+                           target="/discovery.xml")
+        self.assertEqual([self.base + "/good"], [item["url"] for item in exact["pages"]])
+        self.assertFalse(exact["coverage_complete"])
+        html = self.audit("--sitemap-only", target="/bad-mime.xml", status=1)
+        self.assertIn("sitemap.html_fallback", {item["code"] for item in html["findings"]})
+        broken = self.audit("--sitemap-only", target="/broken.xml", status=1)
+        issue = next(item for item in broken["findings"] if item["code"] == "sitemap.invalid_xml")
+        self.assertGreater(issue["evidence"]["column"], 0)
+        self.assertIn("<url>", issue["evidence"]["excerpt"])
+
+    @unittest.skipIf(os.name == "nt", "The fake browser uses POSIX descriptors; Windows runs real Chrome below")
     def test_browser_transport_and_classification(self):
         report = self.browser_report(str(PROJECT / "tests/fake-chromium"))
         by_code = {item["code"] for item in report["findings"]}

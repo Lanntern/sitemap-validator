@@ -1,0 +1,142 @@
+"""A native-window smoke test against an isolated report directory and local site."""
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+user = ctypes.WinDLL("user32", use_last_error=True)
+
+
+def function(name, result, *args):
+    method = getattr(user, name)
+    method.restype = result
+    method.argtypes = args
+    return method
+
+
+find_window = function("FindWindowW", wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+item = function("GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
+post = function("PostMessageW", wintypes.BOOL, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+send = function("SendMessageW", wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+set_text = function("SetWindowTextW", wintypes.BOOL, wintypes.HWND, wintypes.LPCWSTR)
+get_text = function("GetWindowTextW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+enabled = function("IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
+
+
+def until(test, message, seconds=45):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if result := test():
+            return result
+        time.sleep(0.05)
+    raise AssertionError(message)
+
+
+def label(hwnd):
+    text = ctypes.create_unicode_buffer(256)
+    get_text(hwnd, text, len(text))
+    return text.value
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path == "/slow.xml":
+            self.server.slow_requested.set()
+            time.sleep(6)
+        root = f"http://127.0.0.1:{self.server.server_port}"
+        mime = "text/plain"
+        status = 200
+        if self.path in {"/sitemap.xml", "/slow.xml"}:
+            mime = "application/xml"
+            body = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{root}/</loc></url></urlset>'
+        elif self.path == "/robots.txt":
+            body = f"Sitemap: {root}/sitemap.xml"
+        elif self.path in {"/", "/slow.xml"}:
+            body = "<html><title>Fixture</title></html>"
+            mime = "text/html"
+        else:
+            body = ""
+            status = 404
+        payload = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        if payload:
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+
+def desktop_test(executable):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+    server.slow_requested = threading.Event()
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with tempfile.TemporaryDirectory() as temporary:
+            reports = Path(temporary) / "reports"
+            env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary)
+            def launch():
+                return subprocess.Popen([executable], env=env)
+            def window():
+                return until(lambda: find_window("SiteAuditWindow", None), "The application window never appeared")
+
+            process = launch()
+            try:
+                hwnd = window()
+                edit = until(lambda: item(hwnd, 200), "URL control never appeared")
+                scan = until(lambda: item(hwnd, 201), "Scan control never appeared")
+                compare = until(lambda: item(hwnd, 206), "Compare control never appeared")
+                history = until(lambda: item(hwnd, 204), "History control never appeared")
+                stopped = item(hwnd, 203)
+                assert not enabled(compare)
+                set_text(edit, base)
+                post(hwnd, 0x0111, 201, 0)
+                until(lambda: len(list(reports.glob("*/report.json"))) == 1 and label(scan) == "Scan", "First report was not committed")
+                assert not enabled(compare)
+                post(hwnd, 0x0111, 201, 0)
+                until(lambda: len(list(reports.glob("*/report.json"))) == 2 and enabled(compare), "Second report did not enable comparison")
+                assert send(history, 0x1004, 0, 0) == 2
+                set_text(edit, base + "/slow.xml")
+                post(hwnd, 0x0111, 201, 0)
+                until(lambda: label(scan) == "Cancel", "Scan did not enter the running state")
+                post(hwnd, 0x0111, 201, 0)
+                until(lambda: label(scan) == "Scan" and label(stopped) == "Scan cancelled.", "Cancellation did not settle")
+                assert len(list(reports.glob("*/report.json"))) == 2
+                post(hwnd, 0x0010, 0, 0)
+                assert process.wait(timeout=10) == 0
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            process = launch()
+            try:
+                hwnd = window()
+                compare = until(lambda: item(hwnd, 206), "Compare control missing after reopening")
+                until(lambda: enabled(compare), "Previous reports were not restored")
+                post(hwnd, 0x0010, 0, 0)
+                assert process.wait(timeout=10) == 0
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+if __name__ == "__main__":
+    desktop_test(str(Path(sys.argv[1]).resolve()))

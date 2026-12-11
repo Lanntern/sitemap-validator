@@ -21,6 +21,9 @@ struct Url {
 std::optional<Url> parse_url(const string& raw, const string& base = {});
 string trim(std::string_view text);
 string lower(string text);
+inline std::filesystem::path utf8_path(const string& value) {
+    return std::filesystem::path(std::u8string(value.begin(), value.end()));
+}
 
 struct Finding {
     string severity, code, url, message, sitemap, fix;
@@ -35,7 +38,8 @@ struct Report {
     std::vector<Finding> findings;
     Value sitemaps{Json::arrayValue}, pages{Json::arrayValue}, browsers{Json::arrayValue};
     Value crawl_files{Json::arrayValue};
-    Value profile, baseline, source_history;
+    Value profile, baseline, source_history, diagnostics;
+    Value inventory{Json::arrayValue};
     std::set<string> incomplete_urls, checked_source_urls;
     unsigned discovered = 0, page_limit = 0;
     bool complete = true;
@@ -55,6 +59,10 @@ struct Options {
     string baseline_path, cache_dir, source_map, source_repo = ".", changed_since;
     std::vector<string> changed_routes, preview_origins;
     bool new_only = false, full = false, expect_indexable = false;
+    bool diagnose = false, changed_only = false, extension_fetches = false, inventory_requested = false;
+    unsigned crawl_limit = 0, gsc_inspect = 0;
+    string gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
+    std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool sitemap_only = false;
 };
@@ -64,7 +72,10 @@ struct Response {
     string final_url, error, body;
     std::map<string, std::vector<string>> headers;
     std::vector<string> redirects;
+    std::vector<long> redirect_statuses;
     bool truncated = false, revalidated = false;
+    long transport_code = 0;
+    string peer_ip;
     string header(const string& key) const;
 };
 
@@ -74,7 +85,7 @@ struct HttpCache {
     bool refresh = false;
 };
 Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
-               const HttpCache& cache = {});
+               const HttpCache& cache = {}, long ip_family = 0, const string& user_agent = {});
 std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
                                   unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache = {});
 string gunzip(const string& input, size_t limit);
@@ -98,12 +109,16 @@ struct Element {
 struct Xml {
     std::vector<Element> elements;
     string error;
-    unsigned error_line = 0;
+    unsigned error_line = 0, error_column = 0;
+    size_t error_offset = 0;
     bool stylesheet = false;
+    string stylesheet_href, error_excerpt;
 };
 Xml parse_xml(const string& body);
 
 Value read_json(const std::filesystem::path& path);
+void write_json_atomic(const std::filesystem::path& path, const Value& value);
+string body_fingerprint(std::string_view input);
 Value audit_profile(const Options& options);
 struct SourceHistory {
     std::map<string, std::vector<string>> routes;
@@ -112,7 +127,14 @@ struct SourceHistory {
 };
 SourceHistory load_sources(const Options& options, const Url& root);
 void check_indexing(const Url& url, const Response& response, const Options& options,
-                    const string& sitemap, unsigned line, Value& page, Report& report);
+                    const string& sitemap, unsigned line, const std::map<string, string>& alternates, Value& page, Report& report);
+std::vector<string> document_links(const Response& response);
+bool html_response(const Response& response);
+string classify_payload(const Response& response);
+void reconcile_search_evidence(const Options& options, const Url& root, Report& report);
+void advanced_audit(const Options& options, const Url& root, const std::set<string>& origins, Report& report);
+void audit_extensions(const Options& options, const std::set<string>& origins, const Value& media, Report& report);
+void write_csv(const std::filesystem::path& path, const Report& report, const string& rule);
 Report run_audit(const Options& options);
 void run_browser(const Options& options, const std::vector<Url>& urls, Report& report);
 void write_html(const std::filesystem::path& path, const Report& report);

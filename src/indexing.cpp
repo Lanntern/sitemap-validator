@@ -47,10 +47,10 @@ string decode_attribute(std::string_view input) {
     return output;
 }
 
-bool rel_canonical(string rel) {
+bool has_rel(string rel, const string& wanted) {
     std::istringstream input(lower(std::move(rel)));
     string name;
-    while (input >> name) if (name == "canonical") return true;
+    while (input >> name) if (name == wanted) return true;
     return false;
 }
 
@@ -76,6 +76,7 @@ bool noindex(const string& content, bool agent_prefix) {
 struct HtmlHead {
     string base;
     std::vector<string> canonicals;
+    std::vector<std::pair<string, string>> alternates;
     bool noindex = false, complete = false;
 };
 
@@ -162,7 +163,11 @@ HtmlHead read_head(const Response& response) {
         }
         if (templates) continue;
         if (name == "base" && result.base.empty() && attrs.contains("href")) result.base = attrs["href"];
-        else if (name == "link" && rel_canonical(attrs["rel"])) result.canonicals.push_back(attrs["href"]);
+        else if (name == "link") {
+            if (has_rel(attrs["rel"], "canonical")) result.canonicals.push_back(attrs["href"]);
+            if (has_rel(attrs["rel"], "alternate") && !attrs["hreflang"].empty())
+                result.alternates.emplace_back(lower(attrs["hreflang"]), attrs["href"]);
+        }
         else if (name == "meta") {
             auto scope = lower(trim(attrs["name"]));
             if ((scope == "robots" || scope == "googlebot") && noindex(attrs["content"], false)) result.noindex = true;
@@ -172,7 +177,7 @@ HtmlHead read_head(const Response& response) {
     return result;
 }
 
-std::vector<string> header_canonicals(const Response& response) {
+std::vector<string> header_canonicals(const Response& response, std::vector<std::pair<string, string>>& alternates) {
     std::vector<string> result;
     auto values = response.headers.find("link");
     if (values == response.headers.end()) return result;
@@ -184,7 +189,8 @@ std::vector<string> header_canonicals(const Response& response) {
             if (end == raw.npos) break;
             auto uri = raw.substr(start + 1, end - start - 1);
             raw.remove_prefix(end + 1);
-            bool canonical = false, anchor = false;
+            bool canonical = false, alternate = false, anchor = false;
+            string language;
             while (!raw.empty() && raw.front() != ',') {
                 if (raw.front() != ';') {
                     raw.remove_prefix(1);
@@ -215,10 +221,15 @@ std::vector<string> header_canonicals(const Response& response) {
                     parameter = trim(raw.substr(0, stop));
                     raw.remove_prefix(stop == raw.npos ? raw.size() : stop);
                 }
-                if (name == "rel") canonical = rel_canonical(parameter);
+                if (name == "rel") {
+                    canonical = has_rel(parameter, "canonical");
+                    alternate = has_rel(parameter, "alternate");
+                }
+                if (name == "hreflang") language = lower(parameter);
                 if (name == "anchor") anchor = true;
             }
             if (canonical && !anchor) result.emplace_back(uri);
+            if (alternate && !anchor && !language.empty()) alternates.emplace_back(language, string(uri));
             if (!raw.empty()) raw.remove_prefix(1);
         }
     }
@@ -227,7 +238,7 @@ std::vector<string> header_canonicals(const Response& response) {
 }
 
 void check_indexing(const Url& url, const Response& response, const Options& options,
-                    const string& sitemap, unsigned line, Value& page, Report& report) {
+                    const string& sitemap, unsigned line, const std::map<string, string>& alternates, Value& page, Report& report) {
     if (!response.error.empty() || response.status < 200 || response.status >= 300) return;
     auto finding = [&](string severity, string code, string message, string fix, const Value& evidence) {
         report.add(severity, code, url.absolute, message, sitemap, line, fix, evidence);
@@ -267,7 +278,24 @@ void check_indexing(const Url& url, const Response& response, const Options& opt
             indexing["canonicals"].append(candidate);
         }
     };
-    inspect(header_canonicals(response), "http_link", response.final_url);
+    std::vector<std::pair<string, string>> http_alternates;
+    inspect(header_canonicals(response, http_alternates), "http_link", response.final_url);
+    auto check_alternates = [&](const auto& signals, const string& location, const string& relative_to) {
+        for (const auto& [language, raw] : signals) {
+            auto expected = alternates.find(language);
+            auto target = parse_url(raw, relative_to);
+            if (expected == alternates.end() || !target || target->absolute == expected->second) continue;
+            Value evidence;
+            evidence["hreflang"] = language;
+            evidence["surface"] = location;
+            evidence["alternate_url"] = target->absolute;
+            evidence["sitemap_alternate"] = expected->second;
+            finding("warning", "hreflang.surface_conflict", "Sitemap and page metadata disagree on an alternate URL.",
+                    "Use the same alternate URL for this language in both places.", evidence);
+        }
+    };
+    check_alternates(http_alternates, "http_link", response.final_url);
+    check_alternates(head.alternates, "html_head", base ? base->absolute : response.final_url);
     inspect(head.canonicals, "html_head", base ? base->absolute : response.final_url);
     if (targets.size() > 1)
         finding("warning", "page.canonical_conflict", "This page declares conflicting canonical URLs.",
@@ -285,4 +313,64 @@ void check_indexing(const Url& url, const Response& response, const Options& opt
         finding("error", "policy.noindex", "An expected public URL carries a noindex directive.",
                 "Check whether preview indexing settings reached production.", indexing);
     page["indexing"] = std::move(indexing);
+}
+
+bool html_response(const Response& response) {
+    auto mime = lower(response.header("content-type"));
+    auto head = lower(trim(std::string_view(response.body).substr(0, 256)));
+    return mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml") ||
+           head.starts_with("<!doctype html") || head.starts_with("<html");
+}
+
+string classify_payload(const Response& response) {
+    if (response.header("cf-mitigated") == "challenge") return "edge_challenge";
+    if (!response.error.empty()) return "transport_error";
+    if (response.status < 200 || response.status >= 300) return "http_error";
+    if (response.body.starts_with("\x1f\x8b")) return "gzip";
+    if (html_response(response)) {
+        auto body = lower(response.body.substr(0, 16384));
+        if (body.find("cf-chl-") != string::npos || body.find("/cdn-cgi/challenge-platform") != string::npos)
+            return "edge_challenge";
+        return "html";
+    }
+    auto content = trim(response.body.substr(0, 512));
+    if (content.starts_with("\xef\xbb\xbf")) content.erase(0, 3);
+    return content.starts_with('<') ? "xml" : content.empty() ? "empty" : "text";
+}
+
+std::vector<string> document_links(const Response& response) {
+    std::vector<string> targets;
+    if (!html_response(response)) return targets;
+    auto folded = lower(response.body);
+    std::string_view body(response.body);
+    auto base = response.final_url;
+    bool base_seen = false;
+    std::vector<string> hrefs;
+    for (size_t pos = 0; (pos = body.find('<', pos)) != body.npos;) {
+        if (body.substr(pos).starts_with("<!--")) {
+            auto end = body.find("-->", pos + 4);
+            if (end == body.npos) break;
+            pos = end + 3;
+            continue;
+        }
+        auto start = ++pos;
+        while (pos < body.size() && std::isalnum(static_cast<unsigned char>(body[pos]))) ++pos;
+        if (pos == start || (pos < body.size() && !space(body[pos]) && body[pos] != '>' && body[pos] != '/')) continue;
+        auto name = folded.substr(start, pos - start);
+        auto attrs = scan_attributes(body, pos);
+        if (pos < body.size() && body[pos] == '>') ++pos;
+        if (name == "script" || name == "style" || name == "template" || name == "textarea") {
+            auto end = folded.find("</" + name, pos);
+            if (end == body.npos) break;
+            pos = end + 2 + name.size();
+        } else if (name == "base" && !base_seen && attrs.contains("href")) {
+            if (auto parsed = parse_url(attrs["href"], base)) base = parsed->absolute;
+            base_seen = true;
+        } else if (name == "a" && attrs.contains("href") && !attrs["href"].starts_with('#')) {
+            hrefs.push_back(trim(attrs["href"]));
+        }
+    }
+    for (const auto& href : hrefs)
+        if (auto target = parse_url(href, base)) targets.push_back(target->absolute);
+    return targets;
 }

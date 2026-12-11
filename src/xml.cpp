@@ -3,7 +3,6 @@
 #include <expat.h>
 
 #include <memory>
-#include <strings.h>
 
 namespace {
 struct Parser {
@@ -67,7 +66,11 @@ void XMLCALL characters(void* data, const XML_Char* text, int length) noexcept {
 Xml parse_xml(const string& body) {
     std::unique_ptr<std::remove_pointer_t<XML_Parser>, decltype(&XML_ParserFree)> parser(
         XML_ParserCreateNS("UTF-8", '\x1f'), XML_ParserFree);
-    if (!parser) return {{}, "Cannot initialize XML parser", 0};
+    if (!parser) {
+        Xml result;
+        result.error = "Cannot initialize XML parser";
+        return result;
+    }
     Parser state{parser.get(), {}, {}};
     XML_SetUserData(parser.get(), &state);
     XML_SetElementHandler(parser.get(), start, finish);
@@ -77,16 +80,53 @@ Xml parse_xml(const string& body) {
         static_cast<Parser*>(data)->stop("DOCTYPE is forbidden in sitemap input");
     });
     XML_SetXmlDeclHandler(parser.get(), [](void* data, const XML_Char*, const XML_Char* encoding, int) {
-        if (encoding && strcasecmp(encoding, "utf-8") != 0) {
+        constexpr std::string_view utf8 = "utf-8";
+        const std::string_view specified(encoding ? encoding : "");
+        bool matches = specified.size() == utf8.size();
+        for (size_t i = 0; matches && i < utf8.size(); ++i) {
+            char ch = specified[i];
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            matches = ch == utf8[i];
+        }
+        if (encoding && !matches) {
             static_cast<Parser*>(data)->stop("Sitemaps must declare UTF-8 encoding");
         }
     });
-    XML_SetProcessingInstructionHandler(parser.get(), [](void* data, const XML_Char* target, const XML_Char*) {
-        if (std::string_view(target) == "xml-stylesheet") static_cast<Parser*>(data)->document.stylesheet = true;
+    XML_SetProcessingInstructionHandler(parser.get(), [](void* data, const XML_Char* target, const XML_Char* content) {
+        auto& self = *static_cast<Parser*>(data);
+        if (std::string_view(target) != "xml-stylesheet") return;
+        self.document.stylesheet = true;
+        try {
+            std::string_view text(content);
+            auto key = text.find("href");
+            if (key == text.npos) return;
+            auto rest = trim(text.substr(key + 4));
+            if (!rest.starts_with('=')) return;
+            rest = trim(std::string_view(rest).substr(1));
+            if (rest.size() < 2 || (rest.front() != '\'' && rest.front() != '"')) return;
+            auto end = rest.find(rest.front(), 1);
+            if (end != rest.npos) self.document.stylesheet_href = rest.substr(1, end - 1);
+        } catch (...) {
+            self.stop("Cannot inspect XML processing instruction");
+        }
     });
     if (XML_Parse(parser.get(), body.data(), static_cast<int>(body.size()), XML_TRUE) != XML_STATUS_OK) {
         state.document.error = state.stop_reason ? state.stop_reason : XML_ErrorString(XML_GetErrorCode(parser.get()));
         state.document.error_line = line_number(parser.get());
+#if XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 9)
+        state.document.error_column = static_cast<unsigned>(XML_GetCurrentColumnNumber64(parser.get())) + 1;
+        auto offset = XML_GetCurrentByteIndex64(parser.get());
+#else
+        state.document.error_column = static_cast<unsigned>(XML_GetCurrentColumnNumber(parser.get())) + 1;
+        auto offset = XML_GetCurrentByteIndex(parser.get());
+#endif
+        if (offset >= 0) {
+            state.document.error_offset = static_cast<size_t>(offset);
+            const auto start = state.document.error_offset > 48 ? state.document.error_offset - 48 : 0;
+            state.document.error_excerpt = body.substr(start, 144);
+            for (auto& ch : state.document.error_excerpt)
+                if (static_cast<unsigned char>(ch) > 126 || (ch < 32 && ch != '\n' && ch != '\t')) ch = '?';
+        }
     }
     return std::move(state.document);
 }

@@ -45,3 +45,40 @@ jobs:
       - run: |
           export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
           make -j2 test
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - name: Match the repository Git object format
+        shell: bash
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.head_ref || github.ref }}
+          persist-credentials: false
+      - name: Build native executables
+        shell: pwsh
+        run: |
+          cmake -S . -B build-windows -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-windows --config Release --parallel
+      - name: Test native build and window
+        shell: pwsh
+        run: |
+          ctest --test-dir build-windows -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:SITE_AUDIT_BINARY = (Resolve-Path build-windows/Release/site-audit.exe).Path
+          $env:SITE_AUDIT_CHROME = "$env:ProgramFiles/Google/Chrome/Application/chrome.exe"
+          python tests/test_audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/test_desktop_windows.py build-windows/Release/site-audit-desktop.exe
+      - name: Stage portable Windows app
+        run: cmake --install build-windows --config Release --prefix site-audit-windows
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: site-audit-windows-x64
+          path: site-audit-windows/
+          if-no-files-found: error

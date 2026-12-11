@@ -19,6 +19,7 @@ struct Entry {
     string sitemap;
     unsigned line;
     std::map<string, string> alternates;
+    string lastmod;
 };
 struct Pending {
     Url url;
@@ -105,10 +106,22 @@ string directory(const Url& url) {
     return url.path.substr(0, url.path.rfind('/') + 1);
 }
 
-void check_extensions(const Xml& xml, const Element& node, Entry& entry, Counts& counts, Report& report) {
+void check_extensions(const Xml& xml, const Element& node, Entry& entry, Counts& counts, Report& report, Value& assets) {
     unsigned image_count = 0, video_count = 0, news_count = 0;
     auto issue = [&](string severity, string code, string message, unsigned line, string fix = {}) {
         report.add(severity, code, entry.url.absolute, message, entry.sitemap, line, fix);
+    };
+    auto asset = [&](const string& url, const string& type, unsigned line) {
+        if (assets.isNull() || assets.size() >= 10'000) return;
+        auto parsed = parse_url(url);
+        if (!parsed) return;
+        Value item;
+        item["url"] = parsed->absolute;
+        item["type"] = type;
+        item["page"] = entry.url.absolute;
+        item["sitemap"] = entry.sitemap;
+        item["line"] = line;
+        assets.append(item);
     };
     for (auto index : node.children) {
         const auto& child = xml.elements[index];
@@ -117,7 +130,7 @@ void check_extensions(const Xml& xml, const Element& node, Entry& entry, Counts&
             auto locations = children(xml, child, image, "loc");
             if (locations.size() != 1 || !parse_url(trim(locations.front()->text))) {
                 issue("error", "image.invalid_location", "An image entry needs exactly one absolute image URL.", child.line);
-            }
+            } else asset(trim(locations.front()->text), "image", child.line);
         } else if (child.ns == video && child.name == "video") {
             ++video_count;
             for (const auto* tag : {"title", "description", "thumbnail_loc"}) {
@@ -125,10 +138,11 @@ void check_extensions(const Xml& xml, const Element& node, Entry& entry, Counts&
                 if (fields.size() != 1 || trim(fields.front()->text).empty() ||
                     (string(tag) == "thumbnail_loc" && !parse_url(trim(fields.front()->text)))) {
                     issue("error", "video.required_field", string("Missing or invalid video:") + tag, child.line);
-                }
+                } else if (string(tag) == "thumbnail_loc") asset(trim(fields.front()->text), "image", child.line);
             }
             auto content = children(xml, child, video, "content_loc");
             auto player = children(xml, child, video, "player_loc");
+            if (!content.empty()) asset(trim(content.front()->text), "video", child.line);
             if ((content.empty() || !parse_url(trim(content.front()->text))) &&
                 (player.empty() || !parse_url(trim(player.front()->text)))) {
                 issue("error", "video.missing_source", "Supply a valid video content or player URL.", child.line);
@@ -146,6 +160,10 @@ void check_extensions(const Xml& xml, const Element& node, Entry& entry, Counts&
             if (!has("name") || !has("language") || title.size() != 1 || trim(title.front()->text).empty() ||
                 date.size() != 1 || date_state(trim(date.front()->text)) != Date::valid) {
                 issue("error", "news.required_fields", "News entry needs publication name and language, title, and a valid publication date.", child.line);
+            } else if (auto timestamp = parse_date(trim(date.front()->text)); timestamp &&
+                       *timestamp < std::chrono::system_clock::now() - std::chrono::days(2)) {
+                issue("warning", "news.expired_metadata", "News publication date is older than two days.", date.front()->line,
+                      "Remove News metadata for older articles while retaining the ordinary sitemap entry if needed.");
             }
         } else if (child.ns == xhtml && child.name == "link" && lower(attr(child, "rel")) == "alternate") {
             auto language = lower(attr(child, "hreflang"));
@@ -171,7 +189,8 @@ class Audit {
 public:
     Audit(Options options, Url root) : options(std::move(options)), root(std::move(root)) {
         report.target = this->root.absolute;
-        cache = {this->options.cache_dir, this->options.full};
+        if (this->options.extension_fetches) assets = Value(Json::arrayValue);
+        cache = {utf8_path(this->options.cache_dir), this->options.full};
         for (auto& raw : this->options.preview_origins) {
             auto preview = parse_url(raw);
             if (!preview || preview->path != "/" || !preview->query.empty() || preview->fragment ||
@@ -250,17 +269,29 @@ public:
         if (!valid_sitemaps) report.add("error", "sitemap.none_valid", root.absolute,
             "No supported sitemap could be parsed.", {}, 0, "Check robots.txt or supply --sitemap explicitly.");
         report.discovered = static_cast<unsigned>(pages.size());
+        if (options.inventory_requested || options.diagnose || options.crawl_limit || !options.compare_site.empty() ||
+            !options.crawl_manifest.empty() || !options.gsc_file.empty() || !options.gsc_property.empty()) {
+            for (const auto& key : page_order) {
+                const auto& entry = pages.at(key);
+                Value item;
+                item["url"] = key;
+                item["sitemap"] = entry.sitemap;
+                item["line"] = entry.line;
+                if (!entry.lastmod.empty()) item["lastmod"] = entry.lastmod;
+                report.inventory.append(item);
+            }
+        }
         check_reciprocity();
         if (!options.sitemap_only) check_pages();
         if (!options.browser.empty()) {
             std::vector<Url> urls;
             if (options.browser_urls.empty()) {
-                urls.push_back(root);
+                if (!options.changed_only) urls.push_back(root);
                 for (const auto& changed : sources.changed_routes) {
                     if (urls.size() >= 6) break;
-                    if (changed != root.absolute) urls.push_back(*parse_url(changed));
+                    if (options.changed_only || changed != root.absolute) urls.push_back(*parse_url(changed));
                 }
-                for (const auto& item : report.sitemaps) {
+                if (!options.changed_only) for (const auto& item : report.sitemaps) {
                     if (item["format"].asString() == "xml" && !item["gzip"].asBool()) {
                         auto url = parse_url(item["final_url"].asString());
                         if (url && origins.contains(url->origin) && std::ranges::none_of(urls, [&](const auto& existing) { return existing.absolute == url->absolute; })) {
@@ -278,6 +309,8 @@ public:
             }
             run_browser(options, urls, report);
         }
+        advanced_audit(options, root, origins, report);
+        if (!assets.isNull()) audit_extensions(options, origins, assets, report);
         if (!sources.changed_routes.empty() || !options.changed_since.empty()) {
             report.source_history["changed_routes"] = Value(Json::arrayValue);
             for (const auto& changed : sources.changed_routes) report.source_history["changed_routes"].append(changed);
@@ -290,6 +323,8 @@ private:
     Url root;
     HttpCache cache;
     SourceHistory sources;
+    Value assets;
+    std::map<string, Response> missing_probes;
     Report report;
     std::set<string> origins, seen, processed;
     std::deque<Pending> queue;
@@ -473,8 +508,12 @@ private:
 
     void xml_entries(const Pending& pending, const Url& source, const Xml& xml, Counts& counts, Value& item) {
         if (!xml.error.empty()) {
+            Value evidence;
+            evidence["column"] = xml.error_column;
+            evidence["byte_offset"] = static_cast<Json::UInt64>(xml.error_offset);
+            if (!xml.error_excerpt.empty()) evidence["excerpt"] = xml.error_excerpt;
             report.add("error", "sitemap.invalid_xml", source.absolute, xml.error, source.absolute, xml.error_line,
-                       "Serve well-formed UTF-8 XML.");
+                       "Serve well-formed UTF-8 XML.", evidence);
             return;
         }
         const auto& top = xml.elements.front();
@@ -487,6 +526,19 @@ private:
         bool index = top.name == "sitemapindex";
         item["kind"] = index ? "index" : "urlset";
         item["xml_stylesheet"] = xml.stylesheet;
+        if (xml.stylesheet && options.diagnose) {
+            report.add("info", "sitemap.stylesheet_presentation", source.absolute,
+                       "An XML stylesheet controls browser presentation independently of sitemap validity.");
+            if (auto stylesheet = parse_url(xml.stylesheet_href, source.absolute); stylesheet &&
+                origins.contains(stylesheet->origin)) {
+                auto response = fetch(*stylesheet, origins, std::min(options.timeout, 5u), 8192, cache);
+                item["stylesheet_response"] = response_evidence(response);
+                if (!response.error.empty() || response.status < 200 || response.status >= 300 || html_response(response))
+                    report.add("warning", "sitemap.stylesheet_fetch", stylesheet->absolute,
+                               "The sitemap's browser stylesheet did not return a usable response.",
+                               source.absolute, 0, "Fix the optional stylesheet separately from the sitemap payload.", item["stylesheet_response"]);
+            }
+        }
         if (index && pending.parent_index) {
             report.add("error", "sitemap.nested_index", source.absolute, "Google does not support a sitemap index inside another index.",
                        pending.parent, pending.line, "Reference the child sitemap files directly.");
@@ -521,8 +573,10 @@ private:
                 }
             } else {
                 validate_optional(xml, node, source, *url);
-                Entry entry{*url, source.absolute, node.line, {}};
-                check_extensions(xml, node, entry, counts, report);
+                Entry entry{*url, source.absolute, node.line, {}, {}};
+                auto dates = children(xml, node, sm, "lastmod");
+                if (!dates.empty()) entry.lastmod = trim(dates.front()->text);
+                check_extensions(xml, node, entry, counts, report, assets);
                 register_page(std::move(entry));
             }
         }
@@ -547,7 +601,7 @@ private:
             }
             validate_scope(source, *url, line);
             ++counts.missing_dates;
-            register_page({*url, source.absolute, line, {}});
+            register_page({*url, source.absolute, line, {}, {}});
         }
         if (counts.entries > invalid) ++valid_sitemaps;
         if (invalid > 20) report.add("error", "sitemap.invalid_text_count", source.absolute,
@@ -577,6 +631,17 @@ private:
             return;
         }
         seen.insert(source.absolute);
+        const auto payload = classify_payload(response);
+        if (payload == "html" || payload == "edge_challenge") {
+            report.complete = false;
+            item["payload"] = payload;
+            item["prefix"] = trim(response.body.substr(0, 200));
+            report.add("error", payload == "html" ? "sitemap.html_fallback" : "sitemap.edge_challenge",
+                       source.absolute, "The sitemap URL served an HTML page or edge challenge.", source.absolute, 0,
+                       "Check routing, authentication and the submitted sitemap address.", item);
+            report.sitemaps.append(item);
+            return;
+        }
         const bool gzip = response.body.starts_with("\x1f\x8b");
         item["gzip"] = gzip;
         if (gzip) {
@@ -645,6 +710,31 @@ private:
         }
     }
 
+    void check_soft_404(const Entry& entry, const Response& response) {
+        if (entry.sitemap.empty() || response.status != 200 || !response.error.empty() ||
+            response.truncated || !html_response(response) || response.body.empty()) return;
+        auto final = parse_url(response.final_url);
+        if (!final) return;
+        auto directory = final->path.substr(0, final->path.rfind('/') + 1);
+        auto probe = final->origin + directory + "site-audit-missing-497da971";
+        if (probe == final->absolute || pages.contains(probe)) return;
+        auto found = missing_probes.find(probe);
+        if (found == missing_probes.end()) {
+            if (missing_probes.size() >= 12) return;
+            found = missing_probes.emplace(probe, fetch(*parse_url(probe), origins, std::min(options.timeout, 5u),
+                                                         96 * 1024, cache)).first;
+        }
+        const auto& missing = found->second;
+        if (missing.status != 200 || !missing.error.empty() || missing.truncated ||
+            (missing.final_url != response.final_url && missing.body != response.body)) return;
+        Value evidence;
+        evidence["control_url"] = probe;
+        evidence["control"] = response_evidence(missing);
+        report.add("warning", "page.soft_404_candidate", entry.url.absolute,
+                   "The listed URL matches the HTML returned for a deliberately missing route.",
+                   entry.sitemap, entry.line, "Check the deployed route and compare rendered content if the site uses a shared shell.", evidence);
+    }
+
     void check_pages() {
         std::vector<const Entry*> selected;
         unsigned eligible = 0;
@@ -658,14 +748,18 @@ private:
         for (const auto& changed : sources.changed_routes) {
             if (auto found = pages.find(changed); found != pages.end()) add(found->second);
             else {
-                unlisted.push_back({*parse_url(changed), {}, 0, {}});
+                unlisted.push_back({*parse_url(changed), {}, 0, {}, {}});
                 add(unlisted.back());
             }
         }
-        for (const auto& key : page_order) {
+        if (!options.changed_only) for (const auto& key : page_order) {
             if (!sources.changed_routes.contains(key)) add(pages.at(key));
         }
-        if (eligible < pages.size() + unlisted.size()) {
+        if (options.changed_only) {
+            report.complete = false;
+            report.add("info", "audit.changed_only", root.absolute, "HTTP coverage is limited to the requested changed routes.");
+        }
+        if (!options.changed_only && eligible < pages.size() + unlisted.size()) {
             report.complete = false;
             report.add("info", "audit.page_scope", root.absolute, "Some listed URLs are outside the configured HTTP audit origins.");
         }
@@ -680,7 +774,7 @@ private:
             if (root.path.ends_with(".xml") || root.path.ends_with(".xml.gz") || root.path.ends_with(".txt"))
                 public_url = *parse_url(root.origin + "/");
             if (std::ranges::none_of(selected, [&](const auto* entry) { return entry->url.absolute == public_url.absolute; })) {
-                public_entry = Entry{public_url, {}, 0, {}};
+                public_entry = Entry{public_url, {}, 0, {}, {}};
                 selected.push_back(&*public_entry);
             }
         }
@@ -713,6 +807,8 @@ private:
                 evidence["sitemap"] = entry.sitemap;
                 evidence["line"] = entry.line;
                 evidence["changed_route"] = sources.changed_routes.contains(entry.url.absolute);
+                if (response.status == 200 && !response.truncated && response.error.empty())
+                    evidence["body_fingerprint"] = body_fingerprint(response.body);
                 auto finding = [&](string severity, string code, string message, string fix) {
                     report.add(severity, code, entry.url.absolute, message, entry.sitemap, entry.line, fix, evidence);
                 };
@@ -732,7 +828,8 @@ private:
                     finding("error", "page.fetch", "Listed URL did not return a successful HTTP response.",
                             "Fix the URL or remove it from the sitemap.");
                 }
-                check_indexing(entry.url, response, options, entry.sitemap, entry.line, evidence, report);
+                check_indexing(entry.url, response, options, entry.sitemap, entry.line, entry.alternates, evidence, report);
+                if (options.diagnose) check_soft_404(entry, response);
                 if (!response.error.empty() || response.status < 200 || response.status >= 300 ||
                     (evidence["indexing"].isObject() && evidence["indexing"]["html_head_complete"].isBool() &&
                      !evidence["indexing"]["html_head_complete"].asBool()))

@@ -7,7 +7,12 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include "win_process.hpp"
+#ifdef _WIN32
+#include <fstream>
+#else
 #include <unistd.h>
+#endif
 
 namespace {
 constexpr size_t metadata_limit = 128 * 1024;
@@ -133,6 +138,24 @@ void save_cache(const Url& url, size_t limit, const CachedResponse& entry, const
     auto metadata = Json::writeString(writer, value);
     if (metadata.size() >= metadata_limit) return;
     metadata += '\n';
+#ifdef _WIN32
+    try {
+        auto temporary = win::temporary_directory(entry.path.parent_path());
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+        } cleanup{temporary};
+        auto staging = temporary / L"response";
+        std::ofstream output(staging, std::ios::binary);
+        output.exceptions(std::ios::badbit | std::ios::failbit);
+        output.write(metadata.data(), metadata.size());
+        output.write(response.body.data(), response.body.size());
+        output.close();
+        MoveFileExW(staging.c_str(), entry.path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    } catch (const std::exception&) {
+        // A cache write failure must not change the audit result.
+    }
+#else
     string temporary = entry.path.string() + ".XXXXXX";
     int descriptor = mkstemp(temporary.data());
     if (descriptor < 0) return;
@@ -146,6 +169,7 @@ void save_cache(const Url& url, size_t limit, const CachedResponse& entry, const
                    fwrite(response.body.data(), 1, response.body.size(), output) == response.body.size();
     if (fclose(output) != 0) written = false;
     if (!written || rename(temporary.c_str(), entry.path.c_str()) != 0) unlink(temporary.c_str());
+#endif
 }
 
 bool update_cached_headers(Response& stored, const Response& conditional) {

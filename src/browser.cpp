@@ -6,21 +6,25 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
-#include <fcntl.h>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
+#include <thread>
+#include "win_process.hpp"
+#ifndef _WIN32
+#include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
-#include <stdexcept>
 #include <sys/wait.h>
 #include <unistd.h>
-
 extern char** environ;
+#endif
 
 namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
+#ifndef _WIN32
 class Fd {
     int fd = -1;
 public:
@@ -43,17 +47,24 @@ std::pair<Fd, Fd> make_pipe() {
     return {std::move(read_high), std::move(write_high)};
 }
 
+#endif
+
 class Profile {
 public:
     std::filesystem::path path;
     Profile() {
+#ifdef _WIN32
+        path = win::temporary_directory(std::filesystem::temp_directory_path());
+#else
         string pattern = (std::filesystem::temp_directory_path() / "site-audit-XXXXXX").string();
         if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create disposable Chromium profile");
         path = pattern;
+#endif
     }
     ~Profile() { std::error_code error; std::filesystem::remove_all(path, error); }
 };
 
+#ifndef _WIN32
 struct Child {
     pid_t pid = -1;
     ~Child() {
@@ -82,10 +93,17 @@ bool ready(int fd, short events, Clock::time_point deadline) {
     }
 }
 
+#endif
+
 class DevTools {
     Profile profile;
+#ifdef _WIN32
+    std::pair<win::Handle, win::Handle> inbound = win::pipe(false), outbound = win::pipe(true);
+    win::Process child;
+#else
     std::pair<Fd, Fd> inbound = make_pipe(), outbound = make_pipe();
     Child child;
+#endif
     int id = 0;
     string buffer;
     Json::StreamWriterBuilder writer;
@@ -97,6 +115,20 @@ public:
         builder["collectComments"] = false;
         reader.reset(builder.newCharReader());
         writer["indentation"] = "";
+#ifdef _WIN32
+        auto handle_text = [](HANDLE handle) {
+            return std::to_wstring(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(handle)));
+        };
+        std::vector<std::wstring> args{win::wide(executable), L"--headless", L"--no-first-run",
+            L"--no-default-browser-check", L"--disable-background-networking", L"--disable-extensions",
+            L"--enable-automation", L"--remote-debugging-pipe",
+            L"--remote-debugging-io-pipes=" + handle_text(outbound.first.get()) + L"," + handle_text(inbound.second.get()),
+            L"--user-data-dir=" + profile.path.wstring(), L"about:blank"};
+        auto nil = win::file(L"NUL", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+        auto log = win::file(profile.path / L"stderr.log", GENERIC_WRITE, CREATE_NEW);
+        child = win::Process::launch(args, nil, nil, log, {outbound.first.get(), inbound.second.get()});
+        close_peer();
+#else
         std::vector<string> args{executable, "--headless", "--no-first-run", "--no-default-browser-check",
             "--disable-background-networking", "--disable-extensions", "--disable-dev-shm-usage",
             "--enable-automation", "--remote-debugging-pipe",
@@ -134,6 +166,7 @@ public:
         // Only the child should hold the peer ends.
         close_peer();
         if (fcntl(outbound.second.get(), F_SETFL, O_NONBLOCK) < 0) throw std::runtime_error("Cannot configure browser pipe");
+#endif
     }
 
     string startup_log() const {
@@ -156,6 +189,12 @@ public:
         if (!session.empty()) message["sessionId"] = session;
         string data = Json::writeString(writer, message);
         data.push_back('\0');
+#ifdef _WIN32
+        if (Clock::now() >= deadline || data.size() > 32768) throw std::runtime_error("Chromium command exceeds its budget");
+        DWORD written;
+        if (!WriteFile(outbound.second.get(), data.data(), static_cast<DWORD>(data.size()), &written, nullptr) ||
+            written != data.size()) win::fail("Cannot write Chromium command");
+#else
         for (size_t offset = 0; offset < data.size();) {
             if (!ready(outbound.second.get(), POLLOUT, deadline)) throw std::runtime_error("Chromium command timed out");
             auto sent = write(outbound.second.get(), data.data() + offset, data.size() - offset);
@@ -163,6 +202,7 @@ public:
             if (sent <= 0) throw std::runtime_error("Chromium closed the command pipe");
             offset += static_cast<size_t>(sent);
         }
+#endif
         return id;
     }
 
@@ -177,11 +217,25 @@ public:
                 buffer.erase(0, separator + 1);
                 return message;
             }
-            if (!ready(inbound.first.get(), POLLIN, deadline)) return std::nullopt;
             char chunk[8192];
+#ifdef _WIN32
+            DWORD available = 0;
+            if (Clock::now() >= deadline) return std::nullopt;
+            if (!PeekNamedPipe(inbound.first.get(), nullptr, 0, nullptr, &available, nullptr))
+                win::fail("Chromium closed the response pipe");
+            if (!available) {
+                std::this_thread::sleep_for(8ms);
+                continue;
+            }
+            DWORD count = 0;
+            if (!ReadFile(inbound.first.get(), chunk, std::min<DWORD>(sizeof(chunk), available), &count, nullptr) || !count)
+                win::fail("Cannot read Chromium response");
+#else
+            if (!ready(inbound.first.get(), POLLIN, deadline)) return std::nullopt;
             auto count = read(inbound.first.get(), chunk, sizeof(chunk));
             if (count < 0 && errno == EINTR) continue;
             if (count <= 0) throw std::runtime_error("Chromium exited before completing the audit");
+#endif
             buffer.append(chunk, static_cast<size_t>(count));
             if (buffer.size() > 8 * 1024 * 1024) throw std::runtime_error("DevTools message exceeded 8 MiB");
         }

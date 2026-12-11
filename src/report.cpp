@@ -1,4 +1,10 @@
 #include "audit.hpp"
+#include "win_process.hpp"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+#include <cstdint>
+#include <cstdlib>
 
 #include <fstream>
 #include <stdexcept>
@@ -34,6 +40,12 @@ Value Report::json() const {
     result["pages"] = pages;
     result["browser_pages"] = browsers;
     result["crawl_files"] = crawl_files;
+    if (!diagnostics.isNull()) result["diagnostics"] = diagnostics;
+    if (!inventory.empty()) result["sitemap_inventory"] = inventory;
+    if (!incomplete_urls.empty()) {
+        result["unverified_urls"] = Value(Json::arrayValue);
+        for (const auto& url : incomplete_urls) result["unverified_urls"].append(url);
+    }
     result["findings"] = Value(Json::arrayValue);
     auto& summary = result["summary"];
     summary["unique_page_urls"] = discovered;
@@ -84,6 +96,14 @@ body{max-width:76rem;margin:3rem auto;padding:0 1.25rem}
 h1{font-size:2.8rem;letter-spacing:-.05em;margin-bottom:0}
 h2{margin-top:2rem} code,td,summary{overflow-wrap:anywhere}
 table{width:100%;border-collapse:collapse;text-align:left}
+.table-scroll{overflow:auto}
+.filters{display:flex;flex-wrap:wrap;gap:.45rem;align-items:end}
+.filters label{min-width:0}
+.filters input,.filters select{box-sizing:border-box;max-width:min(100%,36rem)}
+.rule-list{display:flex;flex-wrap:wrap;gap:.4rem;padding:0;list-style:none}
+.rule-list button{font:inherit;text-align:left;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media (max-width:38rem){body{margin:1rem auto;padding:0 .8rem}h1{font-size:2rem}th,td{padding:.45rem}}
 th,td{padding:.75rem;border-bottom:1px solid GrayText;vertical-align:top}
 th:not(:first-child),td:not(:first-child){text-align:right}
 details{padding:.6rem 0;border-bottom:1px solid GrayText}
@@ -99,25 +119,38 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         << " browser checks</p><p class=muted>"
         << (report.complete ? "Configured checks completed." : "Coverage was limited. See findings for details.")
         << "</p></header>";
-    out << "<h2>Sitemaps</h2><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
-           "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th></tr></thead><tbody>";
+    out << "<h2>Sitemaps</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
+           "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th><th scope=col>Parent</th></tr></thead><tbody>";
     for (const auto& sitemap : report.sitemaps) {
         out << "<tr><td><code>" << escape(sitemap["url"].asString()) << "</code></td>";
         for (const auto* key : {"entries", "lastmod_valid", "lastmod_missing", "status"}) {
             out << "<td>" << (sitemap.isMember(key) ? sitemap[key].asString() : "—") << "</td>";
         }
-        out << "</tr>";
+        out << "<td><code>" << escape(sitemap["discovered_from"].asString()) << "</code></td></tr>";
     }
-    out << "</tbody></table>";
+    out << "</tbody></table></div>";
     if (!report.crawl_files.empty()) {
-        out << "<h2>Crawler and agent files</h2><table><thead><tr><th scope=col>URL</th>"
+        out << "<h2>Crawler and agent files</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th>"
                "<th scope=col>HTTP</th><th scope=col>Bytes</th><th scope=col>Links checked</th></tr></thead><tbody>";
         for (const auto& file : report.crawl_files) {
             out << "<tr><td><code>" << escape(file["url"].asString()) << "</code></td><td>"
                 << file["status"].asString() << "</td><td>" << file["bytes"].asString() << "</td><td>"
                 << (file.isMember("checked_links") ? file["checked_links"].asString() : "—") << "</td></tr>";
         }
-        out << "</tbody></table>";
+        out << "</tbody></table></div>";
+    }
+    if (!report.diagnostics.isNull()) {
+        Json::StreamWriterBuilder readable;
+        readable["indentation"] = "  ";
+        out << "<h2>Diagnostics</h2>";
+        const std::map<string, string> labels{{"fetch_probes", "Fetch observations"}, {"discovery", "Link crawl"},
+            {"migration", "Site comparison"}, {"search_console", "Search Console"}, {"crawler_log", "Crawler logs"},
+            {"extension_assets", "Media checks"}};
+        for (const auto& [key, label] : labels) {
+            if (!report.diagnostics.isMember(key)) continue;
+            out << "<details><summary>" << label << "</summary><pre>"
+                << escape(Json::writeString(readable, report.diagnostics[key])) << "</pre></details>";
+        }
     }
     if (!report.baseline.isNull()) {
         out << "<h2>Baseline comparison</h2><p>" << report.baseline["new"].size() << " new · "
@@ -133,17 +166,40 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             }
             out << "</ul></details>";
         }
+        if (report.baseline["inventory"].isObject()) {
+            const auto& delta = report.baseline["inventory"];
+            out << "<details><summary>Sitemap URL changes</summary><p>" << delta["added"].size()
+                << " added · " << delta["absent"].size() << " absent from current inventory · "
+                << delta["date_changes"].asUInt() << " changed dates</p><ul>";
+            for (const auto* status : {"added", "absent"}) for (const auto& row : delta[status])
+                out << "<li>" << status << " <code>" << escape(row["url"].asString()) << "</code></li>";
+            out << "</ul></details>";
+        }
     }
-    out << "<h2>Findings</h2>"
+    std::map<string, unsigned> counts;
+    for (const auto& issue : report.findings) ++counts[issue.code];
+    out << "<h2>Findings</h2><div class=filters>"
            "<label>Search <input id=search type=search></label>"
            "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
            "<option>warning</option><option>info</option></select></label>"
-           "<p role=status id=count>" << report.findings.size() << " findings</p><section id=findings>";
+           "<label>Rule <select id=rule><option value=''>All</option>";
+    for (const auto& [code, total] : counts)
+        out << "<option value=\"" << escape(code) << "\">" << escape(code) << " (" << total << ")</option>";
+    out << "</select></label></div>";
+    if (!counts.empty()) {
+        out << "<details><summary>Counts by rule</summary><ul class=rule-list id=rule-counts>";
+        for (const auto& [code, total] : counts)
+            out << "<li><button type=button data-rule=\"" << escape(code) << "\">" << escape(code)
+                << " · " << total << "</button></li>";
+        out << "</ul></details>";
+    }
+    out << "<p role=status id=count>" << report.findings.size() << " findings</p><section id=findings>";
     Json::StreamWriterBuilder writer;
     writer["indentation"] = "  ";
     for (size_t i = 0; i < report.findings.size(); ++i) {
         const auto& issue = report.findings[i];
-        out << "<details data-severity=\"" << escape(issue.severity) << "\"><summary><span class=tag>"
+        out << "<details data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
+            << "\"><summary><span class=tag>"
             << escape(issue.severity) << "</span>";
         if (!report.baseline.isNull()) {
             out << "<span class=muted>" << escape(report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString())
@@ -161,22 +217,111 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 <script>
 const search = document.querySelector('#search');
 const severity = document.querySelector('#severity');
+const rule = document.querySelector('#rule');
 const rows = [...document.querySelectorAll('#findings details')].map(element => ({
-  element, text: element.textContent.toLowerCase(), severity: element.dataset.severity
+  element, text: element.textContent.toLowerCase(), severity: element.dataset.severity, rule: element.dataset.rule
 }));
-function filter() {
+function restore() {
+  const values = new URLSearchParams(location.hash.slice(1));
+  search.value = values.get('q') || '';
+  severity.value = values.get('severity') || '';
+  rule.value = values.get('rule') || '';
+  if (severity.selectedIndex < 0) severity.selectedIndex = 0;
+  if (rule.selectedIndex < 0) rule.selectedIndex = 0;
+}
+function filter(save = true) {
   const query = search.value.trim().toLowerCase();
   let visible = 0;
   for (const row of rows) {
-    row.element.hidden = !row.text.includes(query) || !!severity.value && row.severity !== severity.value;
+    row.element.hidden = !row.text.includes(query) || (!!severity.value && row.severity !== severity.value) ||
+      (!!rule.value && row.rule !== rule.value);
     if (!row.element.hidden) visible++;
   }
   document.querySelector('#count').textContent = visible + ' of ' + rows.length + ' findings';
+  if (save) {
+    const values = new URLSearchParams();
+    if (search.value) values.set('q', search.value);
+    if (severity.value) values.set('severity', severity.value);
+    if (rule.value) values.set('rule', rule.value);
+    try { history.replaceState(null, '', values.size ? '#' + values.toString() : location.pathname); }
+    catch { /* Local file URL policies vary. Filtering remains usable. */ }
+  }
 }
-search.addEventListener('input', filter);
-severity.addEventListener('change', filter);
+restore();
+filter(false);
+window.addEventListener('hashchange', () => { restore(); filter(false); });
+search.addEventListener('input', () => filter());
+severity.addEventListener('change', () => filter());
+rule.addEventListener('change', () => filter());
+document.querySelector('#rule-counts')?.addEventListener('click', event => {
+  const value = event.target.closest('button')?.dataset.rule;
+  if (value) { rule.value = value; filter(); }
+});
 </script>
 </html>
 )HTML";
     out.close();
+}
+
+void write_csv(const std::filesystem::path& path, const Report& report, const string& rule) {
+    std::ofstream out(path, std::ios::binary);
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out << "severity,code,url,source,line,message,fix\r\n";
+    auto cell = [&](std::string_view input) {
+        out << '"';
+        // Prevent spreadsheet formula evaluation on untrusted report strings.
+        const auto start = input.find_first_not_of(" \t\r\n");
+        if (start != input.npos && std::string_view("=+-@").find(input[start]) != input.npos) out << '\'';
+        for (char ch : input) {
+            if (ch == '"') out << '"';
+            out << ch;
+        }
+        out << '"';
+    };
+    for (const auto& issue : report.findings) {
+        if (!rule.empty() && issue.code != rule) continue;
+        cell(issue.severity); out << ','; cell(issue.code); out << ','; cell(issue.url); out << ',';
+        cell(issue.sitemap); out << ','; cell(issue.line ? std::to_string(issue.line) : ""); out << ',';
+        cell(issue.message); out << ','; cell(issue.fix); out << "\r\n";
+    }
+    out.close();
+}
+
+string body_fingerprint(std::string_view input) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (unsigned char ch : input) {
+        hash ^= ch;
+        hash *= 1099511628211ull;
+    }
+    return std::to_string(input.size()) + ":" + std::to_string(hash);
+}
+
+void write_json_atomic(const std::filesystem::path& path, const Value& value) {
+    auto parent = path.parent_path();
+    if (parent.empty()) parent = ".";
+#ifdef _WIN32
+    auto temporary = win::temporary_directory(parent);
+#else
+    auto pattern = (parent / ".site-audit-XXXXXX").string();
+    auto created = mkdtemp(pattern.data());
+    if (!created) throw std::runtime_error("Cannot create report staging directory");
+    auto temporary = std::filesystem::path(created);
+#endif
+    struct Remove {
+        std::filesystem::path path;
+        ~Remove() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } staging{temporary};
+    auto file = temporary / "data";
+    std::ofstream out(file, std::ios::binary);
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    out << Json::writeString(writer, value);
+    out.close();
+#ifdef _WIN32
+    if (!MoveFileExW(file.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        win::fail("Cannot publish checkpoint");
+#else
+    std::filesystem::rename(file, path);
+#endif
 }

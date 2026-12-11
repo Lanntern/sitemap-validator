@@ -17,8 +17,13 @@ build/%.o: src/%.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 -include $(OBJECTS:.o=.d)
 
-test: all
+test: all build/desktop-invariants
+	build/desktop-invariants
 	python3 tests/test_audit.py
+
+build/desktop-invariants: desktop/invariants_test.cpp desktop/model.hpp
+	@mkdir -p build
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/bin"

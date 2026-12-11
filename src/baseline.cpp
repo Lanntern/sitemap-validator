@@ -46,6 +46,16 @@ Value audit_profile(const Options& options) {
     profile["llms_link_checks"] = options.max_llms_links != 0;
     profile["page_checks"] = options.max_pages != 0;
     profile["expect_indexable"] = options.expect_indexable;
+    profile["diagnose"] = options.diagnose;
+    profile["extension_fetches"] = options.extension_fetches;
+    profile["crawl_enabled"] = options.crawl_limit > 0;
+    profile["crawl_manifest"] = options.crawl_manifest;
+    profile["gsc_export"] = options.gsc_file;
+    profile["gsc_property"] = options.gsc_property;
+    profile["gsc_inspection"] = options.gsc_inspect != 0;
+    profile["crawler_log"] = options.verified_log_file;
+    profile["compare_site"] = options.compare_site;
+    profile["redirect_maps"] = list(options.redirect_maps);
     profile["source_map"] = options.source_map;
     return profile;
 }
@@ -104,6 +114,43 @@ void Report::compare(const Value& previous) {
         !previous["target"].isString() || !previous["findings"].isArray())
         throw std::runtime_error("Expected a schema v1 site-audit report as the baseline");
     if (previous["target"].asString() != target) throw std::runtime_error("Baseline target differs from the current target");
+    if (previous["sitemap_inventory"].isArray() && !inventory.empty()) {
+        std::map<string, Value> before, after;
+        std::map<string, string> previous_bodies, current_bodies;
+        for (const auto& item : previous["sitemap_inventory"]) before[item["url"].asString()] = item;
+        for (const auto& item : inventory) after[item["url"].asString()] = item;
+        if (previous["pages"].isArray()) {
+            for (const auto& item : previous["pages"]) if (item["body_fingerprint"].isString())
+                previous_bodies[item["url"].asString()] = item["body_fingerprint"].asString();
+        }
+        for (const auto& item : pages) if (item["body_fingerprint"].isString())
+            current_bodies[item["url"].asString()] = item["body_fingerprint"].asString();
+        auto& changes = baseline["inventory"];
+        changes["added"] = Value(Json::arrayValue);
+        changes["absent"] = Value(Json::arrayValue);
+        changes["date_changes"] = 0;
+        for (const auto& [url, current] : after) {
+            auto former = before.find(url);
+            if (former == before.end()) {
+                changes["added"].append(current);
+                continue;
+            }
+            if (!current["lastmod"].isString() || !former->second["lastmod"].isString() ||
+                current["lastmod"] == former->second["lastmod"]) continue;
+            changes["date_changes"] = changes["date_changes"].asUInt() + 1;
+            if (!previous_bodies.contains(url) || !current_bodies.contains(url) ||
+                previous_bodies.at(url) != current_bodies.at(url)) continue;
+            Value evidence;
+            evidence["previous_lastmod"] = former->second["lastmod"];
+            evidence["current_lastmod"] = current["lastmod"];
+            add("info", "lastmod.changed_unchanged_response", url, "The sitemap date changed while the sampled HTTP response stayed identical.",
+                current["sitemap"].asString(), current["line"].asUInt(),
+                "Check whether a rebuild updates lastmod independently of page content.", evidence);
+        }
+        for (const auto& [url, item] : before) if (!after.contains(url)) changes["absent"].append(item);
+        changes["coverage_complete"] = complete && previous["coverage_complete"].isBool() &&
+                                       previous["coverage_complete"].asBool();
+    }
     const bool comparable = previous.isMember("audit_profile") && previous["audit_profile"] == profile;
     const bool can_resolve = comparable && complete;
     baseline["comparable_scope"] = comparable;

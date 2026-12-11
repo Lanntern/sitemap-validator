@@ -125,3 +125,40 @@ site-audit http://localhost:4321 --only sitemap --source-repo . \
 ```
 
 Paths are relative to the Git worktree root. The checker compares an XML sitemap date with the latest mapped file’s Git committer timestamp on the checked-out revision. Date-only values compare against the UTC day, and timestamp values compare at second precision after timezone conversion. Missing, later, and earlier values have separate findings. Uncommitted or unavailable mapped sources are reported as unverified. Map the files that represent meaningful page changes. For a deployed audit, use the same source revision as the deployment. `--changed-since` also prioritizes mapped routes with committed or working-tree changes relative to the supplied ref.
+
+## Windows desktop
+
+Download the `site-audit-windows-x64` artifact from a successful GitHub Actions run. Extract both executables to the same folder and open `site-audit-desktop.exe`. The app uses native Windows controls and needs no browser framework or runtime service. Optional browser checks use an installed Chrome or Edge.
+
+Enter a URL and select **Scan**. The report stays local in `%LOCALAPPDATA%\Site Audit\reports`. **Open report** displays the selected scan in your default browser. **Compare previous** appears enabled when the selected site has an earlier scan. The CLI in the same folder exposes advanced checks and automation flags.
+
+To build with Visual Studio and vcpkg on Windows x64, run:
+
+```powershell
+cmake -S . -B build-windows -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+cmake --build build-windows --config Release
+ctest --test-dir build-windows -C Release --output-on-failure
+cmake --install build-windows --config Release --prefix site-audit-windows
+```
+
+See [desktop invariants](desktop/invariants.md) for the state, layout and persistence guarantees tested by the build.
+
+## Advanced diagnostics
+
+| Task | CLI option |
+| --- | --- |
+| Compare an ordinary fetch, IPv4, IPv6, a crawler user-agent, and the trailing-slash sitemap URL | `--diagnose` |
+| Reconcile recorded sitemap status and Google’s indexed-version observations | `--gsc-export export.json` or `--gsc-property https://example.com/ --gsc-inspect 20` |
+| Match your logs to Google's published Googlebot address ranges | `--crawler-log events.json` |
+| Find reachable-but-unlisted, listed-but-unreached, and expected routes missing from discovery | `--crawl 500 --route-manifest routes.json` |
+| Resume a bounded crawl locally | `--crawl 500 --crawl-state crawl.json` |
+| Compare two deployed sites and verify permanent redirects | `--compare-site https://preview.example.com --redirect-map redirects.json` |
+| Probe image, video and thumbnail URLs on allowed origins | `--extension-fetches --allow-origin https://assets.example.com` |
+| Recheck exactly the changed URLs and export one rule | `--changed /docs --changed-only --csv findings.csv --rule page.fetch` |
+| Compare sitemap membership and date changes using two snapshots | `--inventory --baseline baseline.json` |
+
+`--diagnose` also checks optional XML stylesheets and compares suspected HTML fallback pages against a missing-route control. The local observation represents the current machine, even when the probe changes the user-agent. An absent IPv6 connection is recorded as an observation. A missing-route match is a candidate for review, including when a site uses shared HTML shells.
+
+For live Search Console, set `SITE_AUDIT_GSC_TOKEN` to an access token with Search Console read-only access. The export path expects `{"property":"https://example.com/","sitemaps":[...],"inspections":[...]}` where each inspection has a `url` and an `inspectionResult` from the official API. An optional `captured_at` records when the export was made. A crawler-log import accepts `{"events":[{"ip":"...","status":403,"url":"/sitemap.xml","timestamp":"..."}]}` from your own server. Matching uses the published address ranges at the time of the audit. Review historical addresses against their historical ranges if precision matters.
+
+A crawl checkpoint describes the current frontier. Reuse it to continue that crawl. Use `--full` with the same options to rebuild the frontier after deploying a changed site. The reports expose budgets and incomplete observations so an agent can distinguish a coverage gap from a regression.

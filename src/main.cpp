@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "win_process.hpp"
 
 #include <curl/curl.h>
 
@@ -41,6 +42,21 @@ Options
   --changed-since REF   Prioritize routes mapped to files changed since this Git ref.
   --expect-indexable    Treat Googlebot blocks and noindex on public routes as errors.
   --preview-origin URL  Flag sitemap, canonical and llms.txt links to this origin.
+  --diagnose             Compare crawler user-agent, IP families and sitemap URL variants.
+  --changed-only         HTTP-check only routes supplied with --changed or --changed-since.
+  --crawl N              Compare a bounded same-origin link crawl with the sitemap.
+  --crawl-state PATH     Resume that link crawl from a local checkpoint.
+  --inventory            Include the URL inventory for snapshot comparison.
+  --route-manifest PATH  Compare expected routes from a JSON array or route map.
+  --compare-site URL     Compare sitemap membership and page policy across two sites.
+  --redirect-map PATH    Verify old-to-new redirect pairs from a JSON object.
+  --extension-fetches    Probe sitemap image and video assets on audited origins.
+  --gsc-export PATH      Reconcile a local Search Console API data export.
+  --gsc-property NAME    Read Search Console for an owned property with SITE_AUDIT_GSC_TOKEN.
+  --gsc-inspect N        Inspect up to N listed URLs using the indexed-version API.
+  --crawler-log PATH     Reconcile normalized server events and Google crawler ranges.
+  --csv PATH             Export actionable findings as CSV.
+  --rule CODE            Filter the CSV to one exact finding code.
   --fail-on LEVEL       error (default), warning, or never.
   --version             Print the version.
   --help                Show this help.
@@ -78,6 +94,21 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--fail-on") options.fail_on = take();
         else if (flag == "--baseline") options.baseline_path = take();
         else if (flag == "--new-only") options.new_only = true;
+        else if (flag == "--diagnose") options.diagnose = true;
+        else if (flag == "--changed-only") options.changed_only = true;
+        else if (flag == "--extension-fetches") options.extension_fetches = true;
+        else if (flag == "--crawl") options.crawl_limit = integer(take(), 250'000, flag, 1);
+        else if (flag == "--inventory") options.inventory_requested = true;
+        else if (flag == "--crawl-state") options.crawl_state = take();
+        else if (flag == "--route-manifest") options.crawl_manifest = take();
+        else if (flag == "--compare-site") options.compare_site = take();
+        else if (flag == "--redirect-map") options.redirect_maps.push_back(take());
+        else if (flag == "--gsc-export") options.gsc_file = take();
+        else if (flag == "--gsc-property") options.gsc_property = take();
+        else if (flag == "--gsc-inspect") options.gsc_inspect = integer(take(), 200, flag);
+        else if (flag == "--crawler-log") options.verified_log_file = take();
+        else if (flag == "--csv") options.csv_path = take();
+        else if (flag == "--rule") options.only_rule = take();
         else if (flag == "--cache-dir") options.cache_dir = take();
         else if (flag == "--full") options.full = true;
         else if (flag == "--changed") options.changed_routes.push_back(take());
@@ -109,6 +140,19 @@ Options parse_args(int argc, char** argv) {
         else if (!flag.starts_with('-') && options.target.empty()) options.target = flag;
         else throw std::runtime_error("Unexpected argument: " + flag);
     }
+    if (!options.gsc_file.empty() && !options.gsc_property.empty()) throw std::runtime_error("Choose a Search Console export or a live property");
+    if (options.gsc_inspect && options.gsc_property.empty()) throw std::runtime_error("--gsc-inspect requires --gsc-property");
+    if (!options.crawl_state.empty() && !options.crawl_limit) throw std::runtime_error("--crawl-state requires --crawl");
+    if (options.changed_only && options.changed_routes.empty() && options.changed_since.empty())
+        throw std::runtime_error("--changed-only requires --changed or --changed-since");
+    if (options.changed_only && options.sitemap_only)
+        throw std::runtime_error("--changed-only requires page checks");
+    if (!options.only_rule.empty() && options.csv_path.empty()) throw std::runtime_error("--rule requires --csv");
+    if ((!options.compare_site.empty() || !options.crawl_manifest.empty() || options.crawl_limit ||
+         options.extension_fetches || !options.gsc_file.empty() || !options.gsc_property.empty() || !options.redirect_maps.empty() ||
+         !options.verified_log_file.empty() || options.diagnose) &&
+        (options.only == "robots" || options.only == "llms"))
+        throw std::runtime_error("Advanced diagnostics require the sitemap check");
     if (options.full) {
         if (!explicit_page_limit) options.max_pages = 250'000;
         if (!explicit_sitemap_limit) options.max_sitemaps = 1000;
@@ -136,9 +180,9 @@ Options parse_args(int argc, char** argv) {
     if (options.fail_on != "error" && options.fail_on != "warning" && options.fail_on != "never")
         throw std::runtime_error("--fail-on expects error, warning or never");
     if (!options.json_path.empty() && !options.html_path.empty() && options.json_path != "-" &&
-        (std::filesystem::weakly_canonical(options.json_path) == std::filesystem::weakly_canonical(options.html_path) ||
-         (std::filesystem::exists(options.json_path) && std::filesystem::exists(options.html_path) &&
-          std::filesystem::equivalent(options.json_path, options.html_path)))) {
+        (std::filesystem::weakly_canonical(utf8_path(options.json_path)) == std::filesystem::weakly_canonical(utf8_path(options.html_path)) ||
+         (std::filesystem::exists(utf8_path(options.json_path)) && std::filesystem::exists(utf8_path(options.html_path)) &&
+          std::filesystem::equivalent(utf8_path(options.json_path), utf8_path(options.html_path))))) {
         throw std::runtime_error("JSON and HTML paths must identify different files");
     }
     return options;
@@ -162,7 +206,7 @@ void print_text(const Report& report) {
 }
 }
 
-int main(int argc, char** argv) {
+int run_cli(int argc, char** argv) {
     if (argc == 2 && string(argv[1]) == "--help") {
         std::cout << help;
         return 0;
@@ -171,16 +215,19 @@ int main(int argc, char** argv) {
         std::cout << "site-audit 0.1.0\n";
         return 0;
     }
+#ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
+#endif
     try {
         auto options = parse_args(argc, argv);
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
-        auto previous = options.baseline_path.empty() ? Value() : read_json(options.baseline_path);
-        if (!options.cache_dir.empty()) std::filesystem::create_directories(options.cache_dir);
+        auto previous = options.baseline_path.empty() ? Value() : read_json(utf8_path(options.baseline_path));
+        if (!options.cache_dir.empty()) std::filesystem::create_directories(utf8_path(options.cache_dir));
         auto report = run_audit(options);
         if (!options.baseline_path.empty()) report.compare(previous);
-        if (!options.html_path.empty()) write_html(options.html_path, report);
+        if (!options.html_path.empty()) write_html(utf8_path(options.html_path), report);
+        if (!options.csv_path.empty()) write_csv(utf8_path(options.csv_path), report, options.only_rule);
         if (!options.json_path.empty()) {
             Json::StreamWriterBuilder writer;
             writer["indentation"] = "  ";
@@ -188,7 +235,7 @@ int main(int argc, char** argv) {
             if (options.json_path == "-") {
                 std::cout << data << '\n' << std::flush;
             } else {
-                std::ofstream output(options.json_path);
+                std::ofstream output(utf8_path(options.json_path));
                 output.exceptions(std::ios::failbit | std::ios::badbit);
                 output << data << '\n';
                 output.close();
@@ -202,3 +249,20 @@ int main(int argc, char** argv) {
         return 2;
     }
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) {
+    try {
+        std::vector<string> arguments;
+        for (int i = 0; i < argc; ++i) arguments.push_back(win::utf8(argv[i]));
+        std::vector<char*> values;
+        for (auto& argument : arguments) values.push_back(argument.data());
+        return run_cli(argc, values.data());
+    } catch (const std::exception& error) {
+        std::cerr << "site-audit: " << error.what() << '\n';
+        return 2;
+    }
+}
+#else
+int main(int argc, char** argv) { return run_cli(argc, argv); }
+#endif

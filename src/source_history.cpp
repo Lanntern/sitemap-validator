@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include "win_process.hpp"
+#include <stdexcept>
+#ifndef _WIN32
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdexcept>
@@ -10,10 +13,33 @@
 #include <unistd.h>
 
 extern char** environ;
+#endif
 
 namespace {
 string git(const string& repo, std::vector<string> args) {
     args.insert(args.begin(), {"git", "-C", repo, "--literal-pathspecs", "--no-pager"});
+#ifdef _WIN32
+    std::vector<std::wstring> command;
+    for (const auto& arg : args) command.push_back(win::wide(arg));
+    auto [read_end, write_end] = win::pipe(false);
+    auto nil = win::file(L"NUL", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
+    auto process = win::Process::launch(command, nil, write_end, nil);
+    write_end.reset();
+    string output;
+    char buffer[8192];
+    for (;;) {
+        DWORD count;
+        if (!ReadFile(read_end.get(), buffer, sizeof(buffer), &count, nullptr)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) break;
+            win::fail("Cannot read Git output");
+        }
+        if (!count) break;
+        if (output.size() + count > 64 * 1024 * 1024) throw std::runtime_error("Git output exceeded 64 MiB");
+        output.append(buffer, count);
+    }
+    if (process.wait() != 0) throw std::runtime_error("git " + args[5] + " failed in " + repo);
+    return output;
+#else
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
@@ -66,6 +92,7 @@ string git(const string& repo, std::vector<string> args) {
     }
     if (child.wait() != 0) throw std::runtime_error("git " + args[5] + " failed in " + repo);
     return output;
+#endif
 }
 
 void nul_fields(std::string_view input, auto&& use) {
@@ -86,7 +113,7 @@ SourceHistory load_sources(const Options& options, const Url& root) {
         result.changed_routes.insert(url->absolute);
     }
     if (options.source_map.empty()) return result;
-    auto manifest = read_json(options.source_map);
+    auto manifest = read_json(utf8_path(options.source_map));
     if (!manifest.isObject() || !manifest["routes"].isObject())
         throw std::runtime_error("Source map expects an object containing a routes object");
     std::set<string> paths;
@@ -101,8 +128,9 @@ SourceHistory load_sources(const Options& options, const Url& root) {
         for (const auto& entry : routes[name]) {
             if (!entry.isString()) throw std::runtime_error("Source map paths must be strings");
             auto raw = entry.asString();
-            auto path = std::filesystem::path(raw).lexically_normal();
-            auto normalized = path.generic_string();
+            auto path = utf8_path(raw).lexically_normal();
+            auto spelling = path.generic_u8string();
+            string normalized(spelling.begin(), spelling.end());
             if (raw.empty() || raw.find_first_of("\r\n") != string::npos || raw.find('\0') != string::npos ||
                 path.is_absolute() || normalized == "." || normalized == ".." ||
                 normalized.starts_with("../") || normalized.ends_with('/'))

@@ -92,7 +92,7 @@ size_t header_callback(char* buffer, size_t size, size_t count, void* opaque) no
 }
 
 Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
-               const HttpCache& cache) {
+               const HttpCache& cache, long ip_family, const string& user_agent) {
     Response response;
     std::set<string> visited;
     Url next = url;
@@ -138,7 +138,8 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
         Transfer transfer{response, limit};
         curl_easy_setopt(handle.get(), CURLOPT_URL, next.absolute.c_str());
         curl_easy_setopt(handle.get(), CURLOPT_PROTOCOLS_STR, "http,https");
-        curl_easy_setopt(handle.get(), CURLOPT_USERAGENT, "site-audit/0.1");
+        curl_easy_setopt(handle.get(), CURLOPT_USERAGENT, user_agent.empty() ? "site-audit/0.1" : user_agent.c_str());
+        curl_easy_setopt(handle.get(), CURLOPT_IPRESOLVE, ip_family);
         curl_easy_setopt(handle.get(), CURLOPT_ACCEPT_ENCODING, "");
         curl_easy_setopt(handle.get(), CURLOPT_TIMEOUT_MS, static_cast<long>(remaining));
         curl_easy_setopt(handle.get(), CURLOPT_NOSIGNAL, 1L);
@@ -148,6 +149,10 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
         curl_easy_setopt(handle.get(), CURLOPT_HEADERFUNCTION, header_callback);
         curl_easy_setopt(handle.get(), CURLOPT_HEADERDATA, &response);
         auto result = curl_easy_perform(handle.get());
+        response.transport_code = result;
+        char* peer = nullptr;
+        if (curl_easy_getinfo(handle.get(), CURLINFO_PRIMARY_IP, &peer) == CURLE_OK && peer)
+            response.peer_ip = peer;
         curl_easy_getinfo(handle.get(), CURLINFO_RESPONSE_CODE, &response.status);
         if (result != CURLE_OK && !(result == CURLE_WRITE_ERROR && response.truncated)) {
             response.error = curl_easy_strerror(result);
@@ -155,7 +160,9 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
         }
         if (response.status == 304 && response.redirects.empty() && validators && entry.stored) {
             const bool headers_changed = update_cached_headers(*entry.stored, response);
+            auto peer_ip = std::move(response.peer_ip);
             response = std::move(*entry.stored);
+            response.peer_ip = std::move(peer_ip);
             response.revalidated = true;
             if (headers_changed) save_cache(url, limit, entry, response);
             return response;
@@ -171,6 +178,7 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
             response.error = "Invalid redirect Location";
             return response;
         }
+        response.redirect_statuses.push_back(response.status);
         response.redirects.push_back(destination->absolute);
         if (!entry.path.empty()) {
             std::error_code ignored;
@@ -217,6 +225,8 @@ Value response_evidence(const Response& response) {
         value["revalidated"] = true;
     }
     value["content_type"] = response.header("content-type");
+    if (!response.peer_ip.empty()) value["peer_ip"] = response.peer_ip;
+    if (!response.error.empty() && response.transport_code) value["transport_code"] = response.transport_code;
     Value headers(Json::objectValue);
     for (const auto* key : {"last-modified", "etag", "content-encoding", "x-robots-tag", "link",
                             "content-security-policy", "cache-control"}) {
@@ -228,6 +238,10 @@ Value response_evidence(const Response& response) {
     value["headers"] = std::move(headers);
     value["redirects"] = Value(Json::arrayValue);
     for (const auto& hop : response.redirects) value["redirects"].append(hop);
+    if (!response.redirect_statuses.empty()) {
+        value["redirect_statuses"] = Value(Json::arrayValue);
+        for (auto status : response.redirect_statuses) value["redirect_statuses"].append(static_cast<Json::Int64>(status));
+    }
     if (!response.error.empty()) value["error"] = response.error;
     return value;
 }
