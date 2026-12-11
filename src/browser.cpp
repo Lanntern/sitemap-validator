@@ -5,6 +5,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <fcntl.h>
+#include <fstream>
 #include <memory>
 #include <poll.h>
 #include <spawn.h>
@@ -95,7 +96,8 @@ public:
         reader.reset(builder.newCharReader());
         writer["indentation"] = "";
         std::vector<string> args{executable, "--headless", "--no-first-run", "--no-default-browser-check",
-            "--disable-background-networking", "--disable-extensions", "--remote-debugging-pipe",
+            "--disable-background-networking", "--disable-extensions", "--disable-dev-shm-usage",
+            "--enable-automation", "--remote-debugging-pipe",
             "--user-data-dir=" + profile.path.string(), "about:blank"};
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());
@@ -118,10 +120,10 @@ public:
         } attr_guard{attrs};
         check(posix_spawn_file_actions_adddup2(&actions, outbound.first.get(), 3));
         check(posix_spawn_file_actions_adddup2(&actions, inbound.second.get(), 4));
-        for (int descriptor : {0, 1, 2}) {
-            check(posix_spawn_file_actions_addopen(&actions, descriptor, "/dev/null",
-                  descriptor == 0 ? O_RDONLY : O_WRONLY, 0));
-        }
+        check(posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0));
+        check(posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0));
+        auto log = profile.path / "stderr.log";
+        check(posix_spawn_file_actions_addopen(&actions, 2, log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
         check(posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP));
         check(posix_spawnattr_setpgroup(&attrs, 0));
         pid_t pid = -1;
@@ -130,6 +132,18 @@ public:
         // Only the child should hold the peer ends.
         close_peer();
         if (fcntl(outbound.second.get(), F_SETFL, O_NONBLOCK) < 0) throw std::runtime_error("Cannot configure browser pipe");
+    }
+
+    string startup_log() const {
+        std::ifstream log(profile.path / "stderr.log", std::ios::binary | std::ios::ate);
+        auto end = log.tellg();
+        if (end <= 0) return {};
+        auto length = std::min<std::streamoff>(end, 4096);
+        string tail(static_cast<size_t>(length), '\0');
+        log.seekg(-length, std::ios::end);
+        log.read(tail.data(), length);
+        tail.resize(static_cast<size_t>(log.gcount()));
+        return tail;
     }
 
     int send(const string& method, Value params, const string& session, Clock::time_point deadline) {
@@ -381,7 +395,18 @@ void run_browser(const Options& options, const std::vector<Url>& urls, Report& r
         auto call = [&](const string& method, Value params = Value(Json::objectValue)) {
             return browser.command(method, std::move(params), {}, Clock::now() + std::chrono::seconds(options.timeout), ignore);
         };
-        auto version = call("Browser.getVersion");
+        Value version;
+        try {
+            version = call("Browser.getVersion");
+        } catch (const std::exception& error) {
+            Value evidence;
+            auto log = browser.startup_log();
+            if (!log.empty()) evidence["stderr_tail"] = log;
+            report.complete = false;
+            report.add("error", "browser.unavailable", report.target, error.what(), {}, 0,
+                       "Check the selected Chromium executable and the browser startup evidence.", evidence);
+            return;
+        }
         for (const auto& url : urls) {
             Value close;
             try {

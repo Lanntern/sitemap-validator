@@ -10,5 +10,5 @@ struct RobotsRule {
     bool allow;
 };
 
-std::vector<RobotsRule> googlebot_rules(const std::string& body);
+std::vector<RobotsRule> crawler_rules(const std::string& body, const std::string& agent = "googlebot");
 std::optional<RobotsRule> blocking_rule(const std::vector<RobotsRule>& rules, const std::string& path);

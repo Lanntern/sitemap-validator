@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 string trim(std::string_view text) {
     constexpr std::string_view whitespace = " \t\r\n";
@@ -171,4 +173,53 @@ string gunzip(const string& input, size_t limit) {
             throw std::runtime_error("Invalid or truncated gzip");
         }
     }
+}
+
+Value response_evidence(const Response& response) {
+    Value value(Json::objectValue);
+    value["status"] = static_cast<Json::Int64>(response.status);
+    value["final_url"] = response.final_url;
+    value["content_type"] = response.header("content-type");
+    Value headers(Json::objectValue);
+    for (const auto* key : {"last-modified", "etag", "content-encoding", "x-robots-tag", "link",
+                            "content-security-policy", "cache-control"}) {
+        if (auto match = response.headers.find(key); match != response.headers.end()) {
+            headers[key] = Value(Json::arrayValue);
+            for (const auto& member : match->second) headers[key].append(member);
+        }
+    }
+    value["headers"] = std::move(headers);
+    value["redirects"] = Value(Json::arrayValue);
+    for (const auto& hop : response.redirects) value["redirects"].append(hop);
+    if (!response.error.empty()) value["error"] = response.error;
+    return value;
+}
+
+
+std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
+                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body) {
+    std::vector<Response> results(urls.size());
+    std::atomic_size_t position{0};
+    {
+        std::vector<std::thread> workers;
+        struct JoinWorkers {
+            std::vector<std::thread>& workers;
+            ~JoinWorkers() {
+                for (auto& worker : workers) worker.join();
+            }
+        } join{workers};
+        for (size_t i = 0; i < std::min<size_t>(jobs, urls.size()); ++i) {
+            workers.emplace_back([&] {
+                for (size_t index = position++; index < urls.size(); index = position++) {
+                    try {
+                        results[index] = fetch(urls[index], origins, timeout, limit);
+                        if (!retain_body) string().swap(results[index].body);
+                    } catch (const std::exception& error) {
+                        results[index].error = error.what();
+                    }
+                }
+            });
+        }
+    }
+    return results;
 }

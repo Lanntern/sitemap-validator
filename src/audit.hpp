@@ -32,6 +32,7 @@ struct Finding {
 struct Report {
     std::vector<Finding> findings;
     Value sitemaps{Json::arrayValue}, pages{Json::arrayValue}, browsers{Json::arrayValue};
+    Value crawl_files{Json::arrayValue};
     unsigned discovered = 0, page_limit = 0;
     bool complete = true;
     string target;
@@ -44,8 +45,9 @@ struct Report {
 
 struct Options {
     unsigned max_sitemaps = 50, max_pages = 100, jobs = 4, timeout = 15, browser_wait = 750;
-    string fail_on = "error", browser, target, json_path, html_path;
-    std::vector<string> sitemaps, browser_urls, allow_origins;
+    string fail_on = "error", browser, target, json_path, html_path, only;
+    unsigned max_llms_links = 30;
+    std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool sitemap_only = false;
 };
 
@@ -60,7 +62,19 @@ struct Response {
 
 constexpr size_t sitemap_limit = 52'428'800;
 Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit);
+std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
+                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body);
 string gunzip(const string& input, size_t limit);
+Value response_evidence(const Response& response);
+
+struct SitemapDirective {
+    Url url;
+    unsigned line;
+};
+std::vector<SitemapDirective> robots_sitemaps(const Response& response);
+void audit_robots(const Url& url, const Response& response, const Options& options, Report& report);
+void audit_llms(const Url& url, const Url& root, const Options& options, const std::set<string>& origins,
+                const Response& root_robots, Report& report);
 
 struct Element {
     string name, ns, text;

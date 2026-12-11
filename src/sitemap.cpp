@@ -2,12 +2,10 @@
 #include "robots.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <deque>
 #include <sstream>
-#include <thread>
 
 namespace {
 constexpr std::string_view sm = "http://www.sitemaps.org/schemas/sitemap/0.9";
@@ -99,26 +97,6 @@ string directory(const Url& url) {
     return url.path.substr(0, url.path.rfind('/') + 1);
 }
 
-Value response_evidence(const Response& response) {
-    Value value(Json::objectValue);
-    value["status"] = static_cast<Json::Int64>(response.status);
-    value["final_url"] = response.final_url;
-    value["content_type"] = response.header("content-type");
-    Value headers(Json::objectValue);
-    for (const auto* key : {"last-modified", "etag", "content-encoding", "x-robots-tag", "link",
-                            "content-security-policy", "cache-control"}) {
-        if (auto match = response.headers.find(key); match != response.headers.end()) {
-            headers[key] = Value(Json::arrayValue);
-            for (const auto& member : match->second) headers[key].append(member);
-        }
-    }
-    value["headers"] = std::move(headers);
-    value["redirects"] = Value(Json::arrayValue);
-    for (const auto& hop : response.redirects) value["redirects"].append(hop);
-    if (!response.error.empty()) value["error"] = response.error;
-    return value;
-}
-
 void check_extensions(const Xml& xml, const Element& node, Entry& entry, Counts& counts, Report& report) {
     unsigned image_count = 0, video_count = 0, news_count = 0;
     auto issue = [&](string severity, string code, string message, unsigned line, string fix = {}) {
@@ -185,7 +163,8 @@ class Audit {
 public:
     Audit(Options options, Url root) : options(std::move(options)), root(std::move(root)) {
         report.target = this->root.absolute;
-        report.page_limit = this->options.sitemap_only ? 0 : this->options.max_pages;
+        report.page_limit = this->options.sitemap_only || this->options.only == "robots" ||
+                            this->options.only == "llms" ? 0 : this->options.max_pages;
         origins.insert(this->root.origin);
         for (const auto& raw : this->options.allow_origins) {
             auto url = parse_url(raw);
@@ -196,6 +175,25 @@ public:
     }
 
     Report run() {
+        const bool crawl_files = !options.sitemap_only && options.only != "sitemap";
+        if (crawl_files && options.only != "llms") {
+            auto robots = *parse_url(root.origin + "/robots.txt");
+            audit_robots(robots, robots_response(root.origin), options, report);
+        }
+        if (crawl_files && options.only != "robots") {
+            auto urls = options.llms_urls;
+            if (urls.empty()) urls.push_back(root.path.ends_with("/llms.txt") && options.only == "llms" ?
+                                            root.absolute : root.origin + "/llms.txt");
+            std::set<string> checked_llms;
+            for (const auto& raw : urls) {
+                auto url = parse_url(raw, root.origin + "/");
+                if (!url || url->fragment || !origins.contains(url->origin))
+                    throw std::runtime_error("--llms expects a URL on an audited origin: " + raw);
+                if (checked_llms.insert(url->absolute).second)
+                    audit_llms(*url, root, options, origins, options.bots.empty() ? Response{} : robots_response(root.origin), report);
+            }
+        }
+        if (options.only == "robots" || options.only == "llms") return std::move(report);
         for (const auto& raw : options.sitemaps) {
             auto url = parse_url(raw, root.absolute);
             if (!url || url->fragment) throw std::runtime_error("Invalid --sitemap URL: " + raw);
@@ -285,31 +283,9 @@ private:
 
     void discover() {
         auto robots = *parse_url(root.origin + "/robots.txt");
-        auto response = robots_response(root.origin);
-        if (!response.error.empty() || (response.status != 200 && response.status != 404 && response.status != 410)) {
-            report.add("warning", "robots.fetch", robots.absolute, "robots.txt could not be read.",
-                       {}, 0, "Check the response from /robots.txt.", response_evidence(response));
-        } else if (response.status == 200) {
-            if (response.truncated) {
-                report.add("warning", "robots.truncated", robots.absolute, "robots.txt exceeds the audit read limit.");
-            }
-            if (response.body.starts_with("\xef\xbb\xbf")) response.body.erase(0, 3);
-            std::istringstream lines(response.body);
-            string raw;
-            unsigned line = 0;
-            while (std::getline(lines, raw)) {
-                ++line;
-                auto pos = raw.find(':');
-                if (pos == string::npos || lower(trim(std::string_view(raw).substr(0, pos))) != "sitemap") continue;
-                auto target = parse_url(trim(std::string_view(raw).substr(pos + 1)));
-                if (!target || target->fragment) {
-                    report.add("warning", "robots.invalid_sitemap", robots.absolute,
-                               "Sitemap directive needs an absolute HTTP(S) URL without a fragment.", robots.absolute, line);
-                } else {
-                    queue.push_back({*target, robots.absolute, line});
-                }
-            }
-        }
+        const auto& response = robots_response(root.origin);
+        for (const auto& entry : robots_sitemaps(response))
+            queue.push_back({entry.url, robots.absolute, entry.line});
         if (queue.empty()) {
             report.add("info", "robots.no_sitemap", robots.absolute, "No usable Sitemap directive was found. Trying /sitemap.xml and /sitemap_index.xml.");
             queue.push_back({*parse_url(root.origin + "/sitemap.xml"), {}, 0, true});
@@ -592,24 +568,12 @@ private:
             if (rules.contains(page->url.origin)) continue;
             const auto& robots = robots_response(page->url.origin);
             rules[page->url.origin] = robots.error.empty() && !robots.truncated && robots.status == 200
-                ? googlebot_rules(robots.body) : std::vector<RobotsRule>{};
+                ? crawler_rules(robots.body) : std::vector<RobotsRule>{};
         }
-        std::vector<Response> results(selected.size());
-        std::atomic_size_t position{0};
-        std::vector<std::jthread> workers;
-        for (size_t i = 0; i < std::min<size_t>(options.jobs, selected.size()); ++i) {
-            workers.emplace_back([&] {
-                for (size_t index = position++; index < selected.size(); index = position++) {
-                    try {
-                        results[index] = fetch(selected[index]->url, origins, options.timeout, 64 * 1024);
-                    string().swap(results[index].body);
-                    } catch (const std::exception& error) {
-                        results[index].error = error.what();
-                    }
-                }
-            });
-        }
-        workers.clear();
+        std::vector<Url> urls;
+        urls.reserve(selected.size());
+        for (const auto* page : selected) urls.push_back(page->url);
+        auto results = fetch_batch(urls, origins, options.timeout, 64 * 1024, options.jobs, false);
         for (size_t i = 0; i < selected.size(); ++i) {
             const auto& entry = *selected[i];
             const auto& response = results[i];

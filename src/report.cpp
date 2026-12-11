@@ -30,12 +30,14 @@ Value Report::json() const {
     result["sitemaps"] = sitemaps;
     result["pages"] = pages;
     result["browser_pages"] = browsers;
+    result["crawl_files"] = crawl_files;
     result["findings"] = Value(Json::arrayValue);
     auto& summary = result["summary"];
     summary["unique_page_urls"] = discovered;
     summary["page_check_limit"] = page_limit;
     summary["page_http_checks"] = pages.size();
     summary["browser_checks"] = browsers.size();
+    summary["crawl_file_checks"] = crawl_files.size();
     summary["severity_counts"]["info"] = 0;
     summary["severity_counts"]["warning"] = 0;
     summary["severity_counts"]["error"] = 0;
@@ -108,7 +110,18 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         out << "</tr>";
     }
-    out << "</tbody></table><h2>Findings</h2>"
+    out << "</tbody></table>";
+    if (!report.crawl_files.empty()) {
+        out << "<h2>Crawler and agent files</h2><table><thead><tr><th scope=col>URL</th>"
+               "<th scope=col>HTTP</th><th scope=col>Bytes</th><th scope=col>Links checked</th></tr></thead><tbody>";
+        for (const auto& file : report.crawl_files) {
+            out << "<tr><td><code>" << escape(file["url"].asString()) << "</code></td><td>"
+                << file["status"].asString() << "</td><td>" << file["bytes"].asString() << "</td><td>"
+                << (file.isMember("checked_links") ? file["checked_links"].asString() : "—") << "</td></tr>";
+        }
+        out << "</tbody></table>";
+    }
+    out << "<h2>Findings</h2>"
            "<label>Search <input id=search type=search></label>"
            "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
            "<option>warning</option><option>info</option></select></label>"

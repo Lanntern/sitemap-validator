@@ -66,16 +66,19 @@ bool matches(std::string_view path, std::string_view pattern) {
 }
 }
 
-std::vector<RobotsRule> googlebot_rules(const string& body) {
+std::vector<RobotsRule> crawler_rules(const string& body, const string& agent) {
     std::string_view raw(body);
     if (raw.starts_with("\xef\xbb\xbf")) raw.remove_prefix(3);
-    std::istringstream input{string(raw)};
+    const auto product = lower(agent);
     std::vector<RobotsRule> generic, exact;
     std::set<string> group;
     bool group_has_rules = false, found_exact = false;
-    string line;
     unsigned number = 0;
-    while (std::getline(input, line)) {
+    while (!raw.empty()) {
+        auto end = raw.find_first_of("\r\n");
+        string line(raw.substr(0, end));
+        if (end == raw.npos) raw = {};
+        else raw.remove_prefix(end + (raw.substr(end).starts_with("\r\n") ? 2 : 1));
         ++number;
         if (auto comment = line.find('#'); comment != line.npos) line.resize(comment);
         auto colon = line.find(':');
@@ -86,13 +89,13 @@ std::vector<RobotsRule> googlebot_rules(const string& body) {
             if (group_has_rules) group.clear();
             group_has_rules = false;
             group.insert(lower(value));
-            if (lower(value) == "googlebot") found_exact = true;
+            if (lower(value) == product) found_exact = true;
         } else if (key == "allow" || key == "disallow") {
             group_has_rules = true;
             if (!value.starts_with('/')) continue;
             RobotsRule rule{normalize(value), number, key == "allow"};
             if (group.contains("*")) generic.push_back(rule);
-            if (group.contains("googlebot")) exact.push_back(std::move(rule));
+            if (group.contains(product)) exact.push_back(std::move(rule));
         }
     }
     return found_exact ? exact : generic;

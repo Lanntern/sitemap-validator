@@ -2,8 +2,8 @@ CXX ?= c++
 PACKAGES = libcurl expat zlib jsoncpp
 CPPFLAGS += $(shell pkg-config --cflags $(PACKAGES))
 CXXFLAGS ?= -O2
-CXXFLAGS += -std=c++23 -Wall -Wextra -Wpedantic -MMD -MP
-LDLIBS += $(shell pkg-config --libs $(PACKAGES))
+CXXFLAGS += -std=c++23 -Wall -Wextra -Wpedantic -pthread -MMD -MP
+LDLIBS += -pthread $(shell pkg-config --libs $(PACKAGES))
 SOURCES := $(wildcard src/*.cpp)
 OBJECTS := $(SOURCES:src/%.cpp=build/%.o)
 PREFIX ?= /usr/local

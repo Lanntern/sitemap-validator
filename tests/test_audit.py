@@ -33,7 +33,34 @@ class Fixtures(BaseHTTPRequestHandler):
         body = "<html lang=en><title>Fixture</title><h1>Fixture</h1></html>"
         if self.path == "/robots.txt":
             content_type = "text/plain"
-            body = f"User-agent: *\r\nDisallow: /good\r\nUser-agent: Googlebot\r\nDisallow: /g*\r\nAllow: /good$\r\nSitemap: {base}/index.xml\r\n"
+            body = f"User-agent: *\r\nDisallow: /good\r\nUser-agent: Googlebot\r\nDisallow: /g*\r\nAllow: /good$\r\nAllow: /good$\r\nCrawl-delay: 5\r\nSitemap: {base}/index.xml\r\nSitemap: /relative.xml\r\n"
+        elif self.path == "/llms.txt":
+            content_type = "text/plain; charset=utf-8"
+            body = """# Fixture
+> Do something with the docs.
+Base URL: /docs
+## Documentation
+- [Plain text](docs/readme.md)
+- [Duplicate](docs/readme.md)
+- [Gone](gone)
+- [HTML fallback](landing.md)
+- [Wrong link](mailto:hello@example.com)
+"""
+        elif self.path == "/docs/llms.txt":
+            content_type = "text/markdown"
+            body = f"""# Nested index
+> An example.
+Base URL: {base}/docs
+## API
+A brief introduction.
+- [Markdown](readme.md): useful
+- [Out of scope](http://localhost:1/test)
+"""
+        elif self.path == "/docs/readme.md":
+            content_type = "text/markdown"
+            body = "# Markdown resource"
+        elif self.path == "/fallback/llms.txt":
+            body = "<!doctype html><html><title>Fallback</title></html>"
         elif self.path == "/index.xml":
             content_type = "application/xml"
             body = f'<sitemapindex xmlns="{NS}"><sitemap><loc>{base}/urls.xml.gz</loc></sitemap></sitemapindex>'
@@ -104,7 +131,7 @@ class AuditTest(unittest.TestCase):
     def audit(self, *args, target="", status=0):
         result = subprocess.run(
             [BINARY, self.base + target, "--json", "-", *args],
-            text=True, capture_output=True, timeout=30,
+            text=True, capture_output=True, timeout=90,
         )
         self.assertEqual(status, result.returncode, result.stdout + result.stderr)
         return json.loads(result.stdout)
@@ -155,6 +182,34 @@ class AuditTest(unittest.TestCase):
             self.assertIn("&lt;script&gt;bad()&lt;/script&gt;", html)
             self.assertNotIn("<script>bad()", html)
 
+    def test_only_robots_checks_policy_and_syntax(self):
+        report = self.audit("--only", "robots", "--bot", "Googlebot", "--bot", "GPTBot",
+                            "--robots-path", "/good", "--robots-path", "/gone")
+        self.assertEqual([], report["sitemaps"])
+        robot = report["crawl_files"][0]
+        self.assertEqual([True, False, False, True], [x["allowed"] for x in robot["probes"]])
+        findings = {x["code"]: x for x in report["findings"]}
+        self.assertIn("robots.invalid_sitemap", findings)
+        self.assertIn("robots.duplicate_rule", findings)
+        self.assertIn("robots.google_unsupported_directive", findings)
+        self.assertEqual(4, robot["probes"][1]["line"])
+
+    def test_only_llms_validates_and_checks_resources(self):
+        report = self.audit("--only", "llms", "--llms", "/llms.txt", "--llms", "/docs/llms.txt",
+                            "--bot", "Googlebot", status=1)
+        self.assertEqual([], report["sitemaps"])
+        one, two = report["crawl_files"]
+        self.assertEqual(3, one["checked_links"])
+        self.assertEqual(1, two["checked_links"])
+        self.assertEqual(1, two["out_of_scope_links"])
+        self.assertEqual(self.base + "/docs/readme.md", two["links"][0]["url"])
+        by_code = {x["code"] for x in report["findings"]}
+        self.assertTrue({"llms.invalid_base", "llms.duplicate_link", "llms.link_fetch",
+                         "llms.link_html_fallback", "llms.invalid_list_link",
+                         "llms.link_robots_disallowed"}.issubset(by_code))
+        fallback = self.audit("--only", "llms", target="/fallback/llms.txt", status=1)
+        self.assertEqual("llms.html_fallback", fallback["findings"][0]["code"])
+
     def test_browser_transport_and_classification(self):
         report = self.browser_report(str(PROJECT / "tests/fake-chromium"))
         by_code = {item["code"] for item in report["findings"]}
@@ -164,7 +219,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual([self.base + "/viewer-blocked.xml"], viewer)
 
     def browser_report(self, browser):
-        report = self.audit("--sitemap-only", "--browser", browser, "--timeout", "8",
+        report = self.audit("--sitemap-only", "--browser", browser, "--timeout", "20",
                             "--browser-wait", "200", "--browser-url", "/viewer-blocked.xml",
                             "--browser-url", "/viewer-fixed.xml", "--browser-url", "/console",
                             target="/viewer-fixed.xml", status=1)

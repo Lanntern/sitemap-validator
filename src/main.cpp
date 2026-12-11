@@ -16,7 +16,12 @@ Usage: site-audit SITE [options]
 Options
   --sitemap URL         Override discovery. Repeat for multiple sitemaps.
   --allow-origin URL    Allow additional native HTTP origins and browser start URLs.
-  --sitemap-only        Skip HTTP checks for listed pages.
+  --sitemap-only        Run sitemap validation without URL or crawler-file checks.
+  --only CHECK          Run only sitemap, robots, or llms. Sitemap mode still checks listed pages.
+  --robots-path URL     Check a URL against robots rules. Repeat for multiple URLs.
+  --bot NAME            Test these crawler policies. Repeat for multiple crawlers.
+  --llms URL            Check this llms.txt path, repeatable. Default /llms.txt.
+  --max-llms-links N    Maximum live link checks per llms.txt (default 30, 0 to skip).
   --max-sitemaps N      Maximum sitemap audit requests, excluding robots.txt (default 50).
   --max-pages N         Maximum sitemap URLs to HTTP-check (default 100, 0 to skip).
   --jobs N              Parallel listed-page HTTP checks (default 4, maximum 16).
@@ -60,6 +65,11 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--json") options.json_path = take();
         else if (flag == "--html") options.html_path = take();
         else if (flag == "--fail-on") options.fail_on = take();
+        else if (flag == "--only") options.only = take();
+        else if (flag == "--robots-path") options.robots_probes.push_back(take());
+        else if (flag == "--bot") options.bots.push_back(take());
+        else if (flag == "--llms") options.llms_urls.push_back(take());
+        else if (flag == "--max-llms-links") options.max_llms_links = integer(take(), 1000, flag);
         else if (flag == "--sitemap-only") options.sitemap_only = true;
         else if (flag == "--max-pages") options.max_pages = integer(take(), 50'000, flag);
         else if (flag == "--max-sitemaps") options.max_sitemaps = integer(take(), 1000, flag, 1);
@@ -70,6 +80,16 @@ Options parse_args(int argc, char** argv) {
         else throw std::runtime_error("Unexpected argument: " + flag);
     }
     if (options.target.empty()) throw std::runtime_error("Provide a website URL. See --help.");
+    if (!options.only.empty() && options.only != "robots" && options.only != "llms" && options.only != "sitemap")
+        throw std::runtime_error("--only expects robots, llms, or sitemap");
+    if (options.sitemap_only && !options.only.empty() && options.only != "sitemap")
+        throw std::runtime_error("--sitemap-only requires the sitemap check");
+    if ((options.only == "robots" || options.only == "llms") && (!options.sitemaps.empty() || !options.browser.empty()))
+        throw std::runtime_error("Sitemap and browser options require the sitemap check");
+    if (!options.llms_urls.empty() && (options.only == "robots" || options.only == "sitemap" || options.sitemap_only))
+        throw std::runtime_error("--llms requires the llms check");
+    if (!options.robots_probes.empty() && (options.only == "llms" || options.only == "sitemap" || options.sitemap_only))
+        throw std::runtime_error("--robots-path requires the robots check");
     if (!options.browser_urls.empty() && options.browser.empty()) throw std::runtime_error("--browser-url requires --browser");
     if (options.fail_on != "error" && options.fail_on != "warning" && options.fail_on != "never")
         throw std::runtime_error("--fail-on expects error, warning or never");
@@ -91,7 +111,7 @@ void print_text(const Report& report) {
     }
     std::cout << report.sitemaps.size() << " sitemap responses, " << report.discovered << " unique URLs, "
               << report.pages.size() << " HTTP checks, " << report.browsers.size() << " browser checks, "
-              << report.findings.size() << " findings\n";
+              << report.crawl_files.size() << " crawler-file checks, " << report.findings.size() << " findings\n";
 }
 }
 
