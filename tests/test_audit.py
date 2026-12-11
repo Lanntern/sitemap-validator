@@ -93,6 +93,10 @@ A brief introduction.
             content_type = "application/xml"
             extra["Last-Modified"] = "Fri, 01 Mar 2024 12:00:00 GMT"
             body = f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc></url></urlset>'
+        elif self.path == "/header-cache":
+            extra["ETag"] = '"header-cache"'
+            if self.headers.get("If-None-Match") == extra["ETag"]:
+                extra["X-Robots-Tag"] = "noindex"
         elif self.path == "/private-cache.xml":
             content_type = "application/xml"
             extra.update({"ETag": '"private"', "Cache-Control": "no-store"})
@@ -303,6 +307,16 @@ class AuditTest(unittest.TestCase):
                 self.assertNotIn("revalidated", changed["sitemaps"][0])
             finally:
                 self.server.audit_state = 0
+
+    def test_revalidation_keeps_new_indexing_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ("--only", "sitemap", "--cache-dir", tmp, "--changed", "/header-cache", "--max-pages", "1")
+            cold = self.audit(*args, target="/cache.xml")
+            self.assertFalse(cold["pages"][0]["indexing"]["header_noindex"])
+            warm = self.audit(*args, target="/cache.xml")
+            self.assertEqual(304, warm["pages"][0]["http_status"])
+            self.assertTrue(warm["pages"][0]["indexing"]["header_noindex"])
+            self.assertIn("page.header_noindex", {x["code"] for x in warm["findings"]})
 
     def test_git_source_history_and_changed_route_priority(self):
         with tempfile.TemporaryDirectory() as tmp:

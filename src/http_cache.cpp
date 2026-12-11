@@ -50,7 +50,7 @@ bool safe_header(const string& header) {
 }
 
 const std::set<string> relevant_headers{
-    "age", "cache-control", "content-encoding", "content-security-policy", "content-type", "etag",
+    "cache-control", "content-encoding", "content-security-policy", "content-type", "etag",
     "last-modified", "link", "set-cookie", "vary", "x-robots-tag"
 };
 }
@@ -146,4 +146,16 @@ void save_cache(const Url& url, size_t limit, const CachedResponse& entry, const
                    fwrite(response.body.data(), 1, response.body.size(), output) == response.body.size();
     if (fclose(output) != 0) written = false;
     if (!written || rename(temporary.c_str(), entry.path.c_str()) != 0) unlink(temporary.c_str());
+}
+
+bool update_cached_headers(Response& stored, const Response& conditional) {
+    bool changed = false;
+    for (const auto& [name, values] : conditional.headers) {
+        if (!relevant_headers.contains(name)) continue;
+        auto found = stored.headers.find(name);
+        if (found != stored.headers.end() && found->second == values) continue;
+        stored.headers[name] = values;
+        changed = true;
+    }
+    return changed;
 }

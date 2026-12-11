@@ -105,8 +105,14 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
     if (entry.stored) {
         auto tag = entry.stored->header("etag");
         auto last_modified = entry.stored->header("last-modified");
-        auto header = tag.empty() ? "If-Modified-Since: " + last_modified : "If-None-Match: " + tag;
-        validators.reset(curl_slist_append(nullptr, header.c_str()));
+        auto value = std::string_view(tag);
+        if (value.starts_with("W/")) value.remove_prefix(2);
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"' &&
+            value.substr(1, value.size() - 2).find('"') == value.npos) {
+            validators.reset(curl_slist_append(nullptr, ("If-None-Match: " + tag).c_str()));
+        } else if (!last_modified.empty() && curl_getdate(last_modified.c_str(), nullptr) != -1) {
+            validators.reset(curl_slist_append(nullptr, ("If-Modified-Since: " + last_modified).c_str()));
+        }
     }
 
     for (;;) {
@@ -148,13 +154,10 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
             return response;
         }
         if (response.status == 304 && response.redirects.empty() && validators && entry.stored) {
-            for (auto& [name, values] : response.headers) {
-                if (name != "content-length" && name != "content-range")
-                    entry.stored->headers[name] = std::move(values);
-            }
+            const bool headers_changed = update_cached_headers(*entry.stored, response);
             response = std::move(*entry.stored);
             response.revalidated = true;
-            save_cache(url, limit, entry, response);
+            if (headers_changed) save_cache(url, limit, entry, response);
             return response;
         }
         auto redirect = response.header("location");
