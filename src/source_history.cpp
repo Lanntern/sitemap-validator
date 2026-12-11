@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <csignal>
 #include "win_process.hpp"
 #include <stdexcept>
 #ifndef _WIN32

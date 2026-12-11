@@ -135,6 +135,7 @@ struct Running {
 };
 struct Stopping {
     Running scan;
+    bool close_window;
 };
 using State = std::variant<Idle, Running, Stopping>;
 static_assert(std::is_nothrow_move_constructible_v<Running>);
@@ -150,7 +151,6 @@ class Window {
     std::optional<fs::path> chromium = find_browser();
     std::wstring notice;
     bool updating_list = false;
-    bool close_after_scan = false;
 
     bool idle() const { return std::holds_alternative<Idle>(state); }
     HWND control(Control which) const { return controls[which]; }
@@ -295,12 +295,16 @@ class Window {
         refresh_controls();
     }
 
-    void cancel() {
+    void cancel(bool close_window = false) {
+        if (auto* stopped = std::get_if<Stopping>(&state)) {
+            stopped->close_window = stopped->close_window || close_window;
+            return;
+        }
         auto* scan = std::get_if<Running>(&state);
         if (!scan) return;
         scan->worker.cancel();
         Running stopping = std::move(*scan);
-        state.emplace<Stopping>(Stopping{std::move(stopping)});
+        state.emplace<Stopping>(Stopping{std::move(stopping), close_window});
         refresh_controls();
     }
 
@@ -339,9 +343,10 @@ class Window {
         } catch (const std::exception& error) {
             notice = win::wide(error.what());
         }
+        const bool close_window = stopped && stopped->close_window;
         state.emplace<Idle>();
-        refresh_controls();
-        if (close_after_scan) DestroyWindow(window);
+        if (close_window) DestroyWindow(window);
+        else refresh_controls();
     }
 
     void show_report(bool compare_previous) {
@@ -447,7 +452,7 @@ public:
                 case WM_TIMER: if (wparam == poll_scan) self->finish(); return 0;
                 case WM_CLOSE:
                     if (self->idle()) DestroyWindow(hwnd);
-                    else { self->cancel(); self->close_after_scan = true; }
+                    else self->cancel(true);
                     return 0;
                 case WM_DESTROY: PostQuitMessage(0); return 0;
             }
