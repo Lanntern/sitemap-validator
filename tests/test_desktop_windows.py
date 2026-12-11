@@ -60,7 +60,7 @@ class Fixture(BaseHTTPRequestHandler):
             body = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{root}/</loc></url></urlset>'
         elif self.path == "/robots.txt":
             body = f"Sitemap: {root}/sitemap.xml"
-        elif self.path in {"/", "/slow.xml"}:
+        elif self.path == "/":
             body = "<html><title>Fixture</title></html>"
             mime = "text/html"
         else:
@@ -109,6 +109,9 @@ def desktop_test(executable):
                 post(hwnd, 0x0111, 201, 0)
                 until(lambda: len(list(reports.glob("*/report.json"))) == 2 and enabled(compare), "Second report did not enable comparison")
                 assert send(history, 0x1004, 0, 0) == 2
+                post(hwnd, 0x0111, 206, 0)
+                comparisons = Path(temporary) / "comparisons"
+                until(lambda: list(comparisons.glob("*/comparison.html")), "Comparison report was not generated")
                 set_text(edit, base + "/slow.xml")
                 post(hwnd, 0x0111, 201, 0)
                 until(lambda: label(scan) == "Cancel", "Scan did not enter the running state")

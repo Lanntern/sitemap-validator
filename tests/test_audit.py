@@ -417,6 +417,16 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(3, len(report["sitemap_inventory"]))
             self.assertTrue(report["diagnostics"]["fetch_probes"])
 
+    def test_crawl_checkpoint_resumes_without_restarting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint = Path(tmp) / "crawl.json"
+            args = ("--only", "sitemap", "--crawl", "1", "--crawl-state", str(checkpoint))
+            one = self.audit(*args, target="/discovery.xml")
+            two = self.audit(*args, target="/discovery.xml")
+            self.assertFalse(one["diagnostics"]["discovery"]["crawl_complete"])
+            self.assertTrue(two["diagnostics"]["discovery"]["crawl_complete"])
+            self.assertEqual(2, two["diagnostics"]["discovery"]["reached_urls"])
+
     def test_exact_changed_routes_and_xml_error_positions(self):
         exact = self.audit("--only", "sitemap", "--changed-only", "--changed", "/good",
                            target="/discovery.xml")

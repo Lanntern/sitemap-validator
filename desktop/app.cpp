@@ -60,14 +60,21 @@ std::optional<fs::path> find_browser() {
     return std::nullopt;
 }
 
-std::wstring now_utc() {
+struct ScanStamp {
+    std::wstring display;
+    std::uint64_t ticks;
+};
+
+ScanStamp now_utc() {
+    FILETIME precise{};
+    GetSystemTimePreciseAsFileTime(&precise);
     SYSTEMTIME time{};
-    GetSystemTime(&time);
+    if (!FileTimeToSystemTime(&precise, &time)) win::fail("Cannot read the scan timestamp");
     wchar_t result[48] = {};
     swprintf_s(result, L"%04u-%02u-%02u %02u:%02u:%02u UTC", static_cast<unsigned>(time.wYear),
                static_cast<unsigned>(time.wMonth), static_cast<unsigned>(time.wDay),
                static_cast<unsigned>(time.wHour), static_cast<unsigned>(time.wMinute), static_cast<unsigned>(time.wSecond));
-    return result;
+    return {result, (static_cast<std::uint64_t>(precise.dwHighDateTime) << 32) | precise.dwLowDateTime};
 }
 
 void json_file(const fs::path& path, const Value& value) {
@@ -124,7 +131,7 @@ struct Idle {};
 struct Running {
     PendingDirectory files;
     win::Process worker;
-    std::wstring started;
+    ScanStamp started;
 };
 struct Stopping {
     Running scan;
@@ -215,14 +222,30 @@ class Window {
                 if (!meta["target"].isString() || !meta["created"].isString() || !meta["findings"].isUInt()) continue;
                 if (!fs::is_regular_file(folder.path() / L"report.json") || !fs::is_regular_file(folder.path() / L"report.html")) continue;
                 values.push_back({folder.path().filename().wstring(), meta["target"].asString(),
-                                  win::wide(meta["created"].asString()), std::to_wstring(meta["findings"].asUInt())});
+                                  win::wide(meta["created"].asString()), std::to_wstring(meta["findings"].asUInt()),
+                                  meta["started_ticks"].isUInt64() ? meta["started_ticks"].asUInt64() : 0});
             } catch (const std::exception&) {
                 // Incomplete or unreadable directories cannot become history rows.
             }
         }
         scans.replace(std::move(values), selected);
         updating_list = true;
-        ListView_DeleteAllItems(control(history));
+        const auto list = control(history);
+        const bool freeze = (GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE) != 0;
+        if (freeze) SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+        struct Refresh {
+            HWND list;
+            bool& updating;
+            bool frozen;
+            ~Refresh() {
+                updating = false;
+                if (frozen) {
+                    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+                    RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+                }
+            }
+        } refresh{list, updating_list, freeze};
+        ListView_DeleteAllItems(list);
         for (size_t i = 0; i < scans.rows().size(); ++i) {
             const auto& row = scans.rows()[i];
             auto target = win::wide(row.target);
@@ -238,7 +261,6 @@ class Window {
             ListView_SetItemState(control(history), static_cast<int>(*index), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             ListView_EnsureVisible(control(history), static_cast<int>(*index), FALSE);
         }
-        updating_list = false;
     }
 
     void start() {
@@ -301,7 +323,8 @@ class Window {
                 if (!report["target"].isString() || !report["findings"].isArray() ||
                     !fs::is_regular_file(directory / L"report.html")) throw std::runtime_error("The scan produced an incomplete report");
                 Value metadata;
-                metadata["created"] = win::utf8(current.started);
+                metadata["created"] = win::utf8(current.started.display);
+                metadata["started_ticks"] = static_cast<Json::UInt64>(current.started.ticks);
                 metadata["target"] = report["target"];
                 metadata["findings"] = report["findings"].size();
                 json_file(directory / L"scan.json", metadata);

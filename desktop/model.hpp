@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -36,6 +37,7 @@ struct StoredScan {
     std::string target;
     std::wstring time;
     std::wstring findings;
+    std::uint64_t started = 0;
 };
 
 // A selected scan can reference only an existing row. A comparison can only
@@ -46,6 +48,7 @@ class History {
 public:
     void replace(std::vector<StoredScan> values, const std::wstring& select = {}) {
         std::ranges::sort(values, [](const auto& a, const auto& b) {
+            if (a.started != b.started) return a.started > b.started;
             return a.time == b.time ? a.id > b.id : a.time > b.time;
         });
         entries = std::move(values);

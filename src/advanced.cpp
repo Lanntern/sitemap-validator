@@ -1,5 +1,11 @@
 #include "audit.hpp"
 #include "robots.hpp"
+#include "win_process.hpp"
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #include <utility>
 
 #include <curl/curl.h>
@@ -79,6 +85,40 @@ void diagnose_fetches(const Options& options, const Url& root, const std::set<st
     }
 }
 
+class CrawlLease {
+#ifdef _WIN32
+    win::Handle handle;
+#else
+    int descriptor = -1;
+#endif
+public:
+    explicit CrawlLease(const std::filesystem::path& checkpoint) {
+        if (checkpoint.empty()) return;
+        auto lock = checkpoint;
+        lock += ".lock";
+#ifdef _WIN32
+        handle = win::Handle(CreateFileW(lock.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
+                                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (!handle) win::fail("Cannot lock crawl checkpoint");
+#else
+        descriptor = open(lock.c_str(), O_CREAT | O_CLOEXEC | O_RDWR, 0600);
+        if (descriptor < 0) throw std::runtime_error("Cannot open crawl checkpoint lock");
+        if (flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+            close(descriptor);
+            descriptor = -1;
+            throw std::runtime_error("The crawl checkpoint is already in use");
+        }
+#endif
+    }
+    CrawlLease(const CrawlLease&) = delete;
+    CrawlLease& operator=(const CrawlLease&) = delete;
+    ~CrawlLease() {
+#ifndef _WIN32
+        if (descriptor >= 0) close(descriptor);
+#endif
+    }
+};
+
 void audit_reachability(const Options& options, const Url& root, const std::set<string>& origins, Report& report) {
     if (!options.crawl_limit && options.crawl_manifest.empty()) return;
     auto listed = inventory(report.inventory);
@@ -96,6 +136,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
     bool uncertain = robots.status != 0 && robots.status != 200 && robots.status != 404 && robots.status != 410;
     unsigned attempted = 0;
     auto checkpoint = utf8_path(options.crawl_state);
+    CrawlLease lease(checkpoint);
     auto seed = queue.empty() ? string() : queue.front().absolute;
     if (!checkpoint.empty() && !options.full && std::filesystem::exists(checkpoint)) {
         auto saved = read_json(checkpoint);
@@ -230,13 +271,22 @@ void audit_migration(const Options& options, const Url& root, const std::set<str
             const auto& current = now.at(route_key(*url));
             const auto& observed = std::as_const(current)["indexing"];
             const auto& other_indexing = page["indexing"];
+            auto canonical_targets = [](const Value& indexing, const string& site) {
+                std::set<string> result;
+                for (const auto& candidate : indexing["canonicals"]) {
+                    if (auto parsed = parse_url(candidate["target"].asString()))
+                        result.insert(parsed->origin == site ? route_key(*parsed) : parsed->absolute);
+                }
+                return result;
+            };
             if (current["status"] != page["status"] || observed["html_noindex"] != other_indexing["html_noindex"] ||
-                observed["header_noindex"] != other_indexing["header_noindex"]) {
+                observed["header_noindex"] != other_indexing["header_noindex"] ||
+                canonical_targets(observed, root.origin) != canonical_targets(other_indexing, alternate->origin)) {
                 Value evidence;
                 evidence["current"] = current;
                 evidence["other"] = page;
                 report.add("warning", "migration.page_difference", current["url"].asString(),
-                           "HTTP status or noindex policy differs between the two site routes.", {}, 0, {}, evidence);
+                           "HTTP status, canonical targets, or noindex policy differs between the two site routes.", {}, 0, {}, evidence);
             }
         }
     }
