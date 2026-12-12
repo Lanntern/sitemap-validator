@@ -25,7 +25,7 @@ def configure(plist):
     if len(base64.b64decode(key, validate=True)) != 32:
         raise SystemExit("Provide a 32-byte Ed25519 update public key")
     data = plistlib.loads(plist.read_bytes())
-    data.update(SUFeedURL=url, SUPublicEDKey=key, SUEnableAutomaticChecks=True,
+    data.update(SUFeedURL=url, SUPublicEDKey=key, SUEnableAutomaticChecks=True, SUAutomaticallyUpdate=True,
                 SUVerifyUpdateBeforeExtraction=True, SUAllowsKeyRotationBeforeExtraction=False)
     plist.write_bytes(plistlib.dumps(data))
 
@@ -43,7 +43,7 @@ def set_version(plist, version):
     plist.write_bytes(plistlib.dumps(data))
 
 
-def appcast(archive, feed, version):
+def appcast(archive, feed, version, patches=()):
     build = build_number(version)
     with ZipFile(archive) as package:
         info = plistlib.loads(package.read(BUNDLE))
@@ -58,7 +58,21 @@ def appcast(archive, feed, version):
         expected_der = bytes.fromhex("302a300506032b6570032100") + base64.b64decode(info["SUPublicEDKey"], validate=True)
         if public_der != expected_der:
             raise SystemExit("Signing key does not match the key embedded in the application")
-        signature = subprocess.check_output([openssl, "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", archive])
+        def sign(path):
+            raw = subprocess.check_output([openssl, "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", path])
+            return base64.b64encode(raw).decode("ascii")
+
+        signature = sign(archive)
+        deltas = []
+        for patch in patches:
+            match = re.fullmatch(r"Site-Audit-arm64-(\d+)-to-(\d+)\.delta", patch.name)
+            if not match or match[2] != build or int(match[1]) >= int(build):
+                raise SystemExit(f"Unexpected delta filename: {patch.name}")
+            if not 0 < patch.stat().st_size < archive.stat().st_size:
+                raise SystemExit(f"Delta is empty or no smaller than the full archive: {patch.name}")
+            deltas.append((match[1], patch, sign(patch)))
+        if len({old for old, _, _ in deltas}) != len(deltas):
+            raise SystemExit("More than one delta targets the same installed build")
 
     XML.register_namespace("sparkle", NAMESPACE)
     sparkle = "{" + NAMESPACE + "}"
@@ -76,8 +90,18 @@ def appcast(archive, feed, version):
         "url": f"{REPOSITORY}/releases/download/v{version}/{archive.name}",
         "length": str(archive.stat().st_size),
         "type": "application/octet-stream",
-        sparkle + "edSignature": base64.b64encode(signature).decode("ascii"),
+        sparkle + "edSignature": signature,
     })
+    if deltas:
+        parent = XML.SubElement(item, sparkle + "deltas")
+        for old, patch, signed in sorted(deltas, key=lambda row: int(row[0]), reverse=True):
+            XML.SubElement(parent, "enclosure", {
+                "url": f"{REPOSITORY}/releases/download/v{version}/{patch.name}",
+                "length": str(patch.stat().st_size),
+                "type": "application/octet-stream",
+                sparkle + "deltaFrom": old,
+                sparkle + "edSignature": signed,
+            })
     XML.ElementTree(root).write(feed, encoding="utf-8", xml_declaration=True)
 
 
@@ -87,7 +111,7 @@ if __name__ == "__main__":
             configure(Path(plist))
         case ["version", plist, version]:
             set_version(Path(plist), version)
-        case ["appcast", archive, feed, version]:
-            appcast(Path(archive), Path(feed), version)
+        case ["appcast", archive, feed, version, *patches]:
+            appcast(Path(archive), Path(feed), version, tuple(map(Path, patches)))
         case _:
             raise SystemExit("Expected configure PLIST, version PLIST VERSION, or appcast ARCHIVE FEED VERSION")

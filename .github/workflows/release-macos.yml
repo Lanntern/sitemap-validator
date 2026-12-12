@@ -38,10 +38,10 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "value=$version" >> "$GITHUB_OUTPUT"
       - name: Prepare native build
-        run: brew install pkgconf curl expat jsoncpp zlib
+        run: brew install pkgconf curl expat jsoncpp zlib openssl@3
       - name: Fetch and verify Sparkle
-        if: env.SITE_AUDIT_SPARKLE_PUBLIC_KEY != ''
         run: |
+          test -n "$SITE_AUDIT_SPARKLE_PUBLIC_KEY" || { echo "The Sparkle public key is missing." >&2; exit 1; }
           archive="$RUNNER_TEMP/sparkle.zip"
           curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
             -o "$archive" https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-for-Swift-Package-Manager.zip
@@ -59,10 +59,33 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
           bash macos/package.sh build/release
+      - name: Generate and verify delta updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=v2.10.1
+          name="Sparkle-${release#v}.tar.xz"
+          metadata="$RUNNER_TEMP/sparkle-release.json"
+          archive="$RUNNER_TEMP/$name"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+            -o "$metadata" "https://api.github.com/repos/sparkle-project/Sparkle/releases/tags/${release#v}"
+          digest=$(python3 -c 'import json, sys; a = [x["digest"] for x in json.load(open(sys.argv[1]))["assets"] if x["name"] == sys.argv[2]]; assert len(a) == 1; print(a[0].removeprefix("sha256:"))' "$metadata" "$name")
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+            -o "$archive" "https://github.com/sparkle-project/Sparkle/releases/download/${release#v}/$name"
+          echo "$digest  $archive" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/sparkle-tools"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/sparkle-tools"
+          delta=$(find "$RUNNER_TEMP/sparkle-tools" -type f -name BinaryDelta -print -quit)
+          test -x "$delta"
+          export OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          python3 macos/deltas.py build/release/Site-Audit-macOS-arm64.zip "$delta" build/release
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: macos-package
-          path: build/release/Site-Audit-macOS-arm64.zip
+          path: |
+            build/release/Site-Audit-macOS-arm64.zip
+            build/release/Site-Audit-arm64-*.delta
           if-no-files-found: error
           compression-level: 0
 
@@ -89,21 +112,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.package.outputs.version }}
-          SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$VERSION"
           archive=dist/Site-Audit-macOS-arm64.zip
-          assets=("$archive" dist/SHA256SUMS)
-          if [[ -n "$SITE_AUDIT_SPARKLE_PUBLIC_KEY" ]]; then
-            python3 macos/release.py appcast "$archive" dist/appcast-arm64.xml "$VERSION"
-            assets+=(dist/appcast-arm64.xml)
-          elif [[ -n "$SPARKLE_PRIVATE_KEY" ]]; then
-            echo 'The update public key is missing.' >&2
-            exit 1
-          fi
-          (cd dist && sha256sum Site-Audit-macOS-arm64.zip > SHA256SUMS)
+          test -n "$SPARKLE_PRIVATE_KEY" || { echo "The Sparkle signing secret is missing." >&2; exit 1; }
+          shopt -s nullglob
+          patches=(dist/Site-Audit-arm64-*.delta)
+          python3 macos/release.py appcast "$archive" dist/appcast-arm64.xml "$VERSION" "${patches[@]}"
+          (cd dist && sha256sum Site-Audit-macOS-arm64.zip *.delta appcast-arm64.xml > SHA256SUMS)
+          assets=("$archive" dist/SHA256SUMS dist/appcast-arm64.xml "${patches[@]}")
           if gh release view "$tag" --json isDraft --jq '.isDraft' >/dev/null 2>&1; then
             echo "Release $tag already exists. Inspect it before publishing again." >&2
             exit 1
