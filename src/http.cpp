@@ -91,15 +91,18 @@ size_t header_callback(char* buffer, size_t size, size_t count, void* opaque) no
         return 0;
     }
 }
-}
 
-Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
-               const HttpCache& cache, long ip_family, const string& user_agent, const Response* validate) {
+using CurlHandle = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+
+Response fetch_with_handle(const CurlHandle& handle, const Url& url, const std::set<string>& origins, unsigned timeout,
+                           size_t limit, const HttpCache& cache, long ip_family, const string& user_agent,
+                           const Response* validate) {
+    if (!handle) throw std::runtime_error("Cannot allocate HTTP client");
+    // Reset transfer callbacks, headers and request options while retaining libcurl's connection cache.
+    curl_easy_reset(handle.get());
     Response response;
     std::set<string> visited;
     Url next = url;
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
-    if (!handle) throw std::runtime_error("Cannot allocate HTTP client");
     configure_system_trust(handle.get());
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
 
@@ -196,6 +199,14 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
     }
 }
 
+}
+
+Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
+               const HttpCache& cache, long ip_family, const string& user_agent, const Response* validate) {
+    const CurlHandle handle(curl_easy_init(), curl_easy_cleanup);
+    return fetch_with_handle(handle, url, origins, timeout, limit, cache, ip_family, user_agent, validate);
+}
+
 string gunzip(const string& input, size_t limit) {
     z_stream stream{};
     if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) throw std::runtime_error("Cannot initialize gzip");
@@ -271,9 +282,10 @@ std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<s
         } join{workers};
         for (size_t i = 0; i < std::min<size_t>(jobs, urls.size()); ++i) {
             workers.emplace_back([&] {
+                const CurlHandle handle(curl_easy_init(), curl_easy_cleanup);
                 for (size_t index = position++; index < urls.size(); index = position++) {
                     try {
-                        results[index] = fetch(urls[index], origins, timeout, limit, cache);
+                        results[index] = fetch_with_handle(handle, urls[index], origins, timeout, limit, cache, 0, {}, nullptr);
                         if (!retain_body) string().swap(results[index].body);
                     } catch (const std::exception& error) {
                         results[index].error = error.what();
