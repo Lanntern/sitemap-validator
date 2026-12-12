@@ -688,6 +688,29 @@ class AuditTest(unittest.TestCase):
         self.assertTrue({"headers.csp_absent", "headers.csp_report_only_broad_scripts",
                          "headers.framing_policy"}.issubset(codes), codes)
 
+    def test_group_identical_304_findings_without_losing_urls_or_evidence(self):
+        report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
+        paths = ["/operators/", "/tiers/", "/base/", "/codes/"]
+        report["findings"] = [
+            {"severity": "warning", "code": "http.revalidation_headers_missing",
+             "url": self.base + path, "message": "Missing response headers.", "fix": "Preserve headers.",
+             "evidence": {"headers_missing_on_304": [header], "status": 304, "type": "ETag"}}
+            for path, header in [(p, "etag") for p in paths + [paths[0]]] + [("/other/", "vary")]]
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, html = Path(tmp) / "in.json", Path(tmp) / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("All findings <span class=badge>2</span>", view)
+            rows = view.split("<section id=findings>")[1]
+            self.assertEqual(rows.count("Missing response headers."), 2)
+            self.assertEqual(rows.count("Affected URLs"), 1)
+            self.assertIn(">4 URLs</span>", rows)
+            for path in paths:
+                self.assertEqual(rows.count(f'href="{self.base}{path}"'), 1)
+            self.assertIn(">vary<", rows)
+            self.assertIn(">etag<", rows)
+
     def test_agent_handoff_groups_findings_and_escapes_web_content(self):
         report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
         report["findings"] = [{

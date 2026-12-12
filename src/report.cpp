@@ -11,6 +11,7 @@
 #include <random>
 #include <stdexcept>
 #include <utility>
+#include <tuple>
 
 Value Finding::json() const {
     Value value;
@@ -301,7 +302,36 @@ void score_ring(std::ostream& out, const char* label, unsigned samples, unsigned
         << (target.empty() ? "</div>" : "</a>");
 }
 
-void audit_overview(std::ostream& out, const Report& report) {
+// Keep the raw findings intact for CI, exports and per-URL comparisons.
+// Group only records whose full diagnosis and source location are identical.
+struct FindingGroup {
+    size_t first;
+    std::map<string, std::set<string>> urls;
+    bool regression = false;
+};
+
+std::vector<FindingGroup> group_findings(const Report& report) {
+    auto key = [](const Finding& f) {
+        return std::tie(f.code, f.severity, f.message, f.fix, f.sitemap, f.line, f.evidence);
+    };
+    auto less = [&](size_t a, size_t b) { return key(report.findings[a]) < key(report.findings[b]); };
+    std::map<size_t, size_t, decltype(less)> index(less);
+    std::vector<FindingGroup> groups;
+    for (size_t i = 0; i < report.findings.size(); ++i) {
+        auto [position, inserted] = index.try_emplace(i, groups.size());
+        if (inserted) groups.push_back({i, {}, false});
+        auto& group = groups[position->second];
+        auto& statuses = group.urls[report.findings[i].url];
+        if (report.baseline["current_status"].isArray()) {
+            const auto status = report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString();
+            if (!status.empty()) statuses.insert(status);
+            if (status == "new" || status == "escalated") group.regression = true;
+        }
+    }
+    return groups;
+}
+
+void audit_overview(std::ostream& out, const Report& report, const std::vector<FindingGroup>& groups) {
     AuditRing performance{"Performance"}, cache{"Caching"}, accessibility{"Accessibility"}, style{"Visual style"};
     unsigned index = 0, stable = 0, layouts = 0, worst = 0;
     double peak = -1;
@@ -355,13 +385,14 @@ void audit_overview(std::ostream& out, const Report& report) {
     if (!report.findings.empty()) {
         std::map<string, unsigned> totals;
         size_t first = 0;
-        for (size_t i = 0; i < report.findings.size(); ++i) {
+        for (const auto& group : groups) {
+            const auto i = group.first;
             const auto& severity = report.findings[i].severity;
             ++totals[severity];
             if (severity == "error" && report.findings[first].severity != "error") first = i;
             else if (severity == "warning" && report.findings[first].severity == "info") first = i;
         }
-        out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(report.findings.size())) << "</a>";
+        out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(groups.size())) << "</a>";
         for (const auto* severity : {"error", "warning", "info"})
             if (totals.contains(severity))
                 out << "<a href='#all-findings' data-severity-link='" << severity << "'>"
@@ -409,6 +440,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 [data-severity=error] .tag{font-weight:bold;text-decoration:underline}
 .muted{color:GrayText}
 .finding-meta{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem .8rem}
+.affected{display:grid;gap:.3rem;grid-template-columns:minmax(0,1fr)}
 .finding-meta dt{font-weight:600}.finding-meta dd{margin:0;overflow-wrap:anywhere}
 .evidence{margin:.5rem 0 0;padding:.4rem 0;border:0}
 .evidence-fields{display:grid;grid-template-columns:fit-content(14rem) minmax(0,1fr);gap:.25rem .75rem;margin:.5rem 0}
@@ -506,17 +538,15 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
 });
 </script>)HTML";
     out << "</header>";
-    audit_overview(out, report);
+    const auto groups = group_findings(report);
+    audit_overview(out, report, groups);
     if (report.findings.empty() && report.baseline.isNull())
         out << "<p role=status>No findings in the checks that ran.</p>";
     if (!report.baseline.isNull()) {
         out << "<section aria-labelledby=changes><h2 id=changes>New and worsened findings</h2>";
-        const auto& statuses = report.baseline["current_status"];
         std::vector<size_t> actionable;
-        for (size_t i = 0; i < report.findings.size(); ++i) {
-            const auto& status = statuses[static_cast<Json::ArrayIndex>(i)];
-            if (status == "new" || status == "escalated") actionable.push_back(i);
-        }
+        for (const auto& group : groups)
+            if (group.regression) actionable.push_back(group.first);
         if (actionable.empty()) {
             const auto& delta = report.baseline["inventory"];
             const bool inventory_changed = delta.isObject() &&
@@ -534,8 +564,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             for (auto i : actionable) {
                 const auto& issue = report.findings[i];
                 out << "<li><a href=\"#finding-" << i << "\">" << escape(issue.message) << "</a>"
-                    << " <span class=muted>" << escape(issue.severity) << "</span>"
-                    << "<br><code>" << escape(visible_address(issue.url, origin)) << "</code></li>";
+                    << badge(issue.severity) << "</li>";
             }
             out << "</ul>";
         }
@@ -853,7 +882,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         return;
     }
     std::map<string, unsigned> counts;
-    for (const auto& issue : report.findings) ++counts[issue.code];
+    for (const auto& group : groups) ++counts[report.findings[group.first].code];
     out << "<h2 id=all-findings>Findings</h2><details><summary>What the severity labels mean</summary>"
            "<p><strong>Error</strong> usually needs a fix or investigation first. "
            "<strong>Warning</strong> needs review against the site's intended behavior. "
@@ -872,18 +901,26 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 << badge(std::to_string(total)) << "</button></li>";
         out << "</ul></details>";
     }
-    out << "<p role=status id=count>" << report.findings.size() << " findings</p><section id=findings>";
-    for (size_t i = 0; i < report.findings.size(); ++i) {
+    out << "<p role=status id=count>" << groups.size() << " findings</p><section id=findings>";
+    for (const auto& group : groups) {
+        const auto i = group.first;
         const auto& issue = report.findings[i];
         out << "<details id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
             << "\"><summary><span class=tag>"
             << escape(severity_label(issue.severity)) << "</span>";
-        if (!report.baseline.isNull()) {
-            out << "<span class=muted>" << escape(report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString())
-                << "</span> ";
+        const bool multiple = group.urls.size() > 1;
+        out << escape(issue.message);
+        if (multiple) out << badge(std::to_string(group.urls.size()) + " URLs");
+        if (multiple && group.regression) out << badge("Includes changes");
+        if (!multiple) for (const auto& status : group.urls.begin()->second) out << badge(status);
+        out << "</summary><dl class=finding-meta><dt>" << (multiple ? "Affected URLs" : "Affected URL")
+            << "</dt><dd class=affected>";
+        for (const auto& [address, statuses] : group.urls) {
+            out << "<div>";
+            report_url(out, address, origin);
+            if (multiple) for (const auto& status : statuses) out << badge(status);
+            out << "</div>";
         }
-        out << escape(issue.message) << "</summary><dl class=finding-meta><dt>Affected URL</dt><dd>";
-        report_url(out, issue.url, origin);
         out << "</dd><dt>Rule</dt><dd><code>" << escape(issue.code) << "</code></dd>";
         if (!issue.sitemap.empty()) {
             out << "<dt>Source</dt><dd>";
@@ -947,7 +984,7 @@ function filter(save = true) {
       (!!rule.value && row.rule !== rule.value);
     if (!row.element.hidden) visible++;
   }
-  document.querySelector('#count').textContent = visible + ' of ' + rows.length + ' findings';
+  document.querySelector('#count').textContent = visible + ' of ' + rows.length + (rows.length === 1 ? ' finding' : ' findings');
   document.querySelector('#reset').disabled = !(search.value || severity.value || rule.value);
   if (save) {
     const values = new URLSearchParams();

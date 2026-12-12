@@ -68,6 +68,11 @@ string agent_findings(const Report& report) {
             for (const auto* key : {"selector", "scenario", "header", "status", "theme", "expected", "value", "matched", "suggestion"})
                 if (row.evidence[key].isString() || row.evidence[key].isNumeric())
                     item << " | " << key << ' ' << clean(row.evidence[key].asString(), 120);
+            if (row.evidence["headers_missing_on_304"].isArray()) {
+                item << " | missing";
+                for (const auto& header : row.evidence["headers_missing_on_304"])
+                    if (header.isString()) item << ' ' << clean(header.asString(), 80);
+            }
             if (row.evidence["nodes"].isArray()) {
                 for (const auto& node : row.evidence["nodes"]) if (node["selector"].isArray()) {
                     item << " | element";
