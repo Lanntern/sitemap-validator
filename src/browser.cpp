@@ -133,6 +133,10 @@ public:
         std::vector<string> args{executable, "--headless", "--no-first-run", "--no-default-browser-check",
             "--disable-background-networking", "--disable-extensions", "--disable-dev-shm-usage",
             "--enable-automation", "--remote-debugging-pipe",
+#ifdef __APPLE__
+            // Branded builds can register or install an updater during an automated run.
+            "--disable-updater-scheduler", "--disable-component-update",
+#endif
             "--user-data-dir=" + profile.path.string(), "about:blank"};
         std::vector<char*> argv;
         for (auto& arg : args) argv.push_back(arg.data());

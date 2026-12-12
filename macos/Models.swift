@@ -114,17 +114,43 @@ struct ScanOptions: Codable, Equatable, Sendable {
     }
 }
 
+enum ScanFrequency: String, Codable, CaseIterable, Sendable {
+    case daily, weekly
+
+    var title: String { self == .daily ? "Daily" : "Weekly" }
+    private var days: Int { self == .daily ? 1 : 7 }
+
+    func next(after date: Date, calendar: Calendar = .autoupdatingCurrent) -> Date {
+        calendar.date(byAdding: .day, value: days, to: date) ?? date.addingTimeInterval(Double(days * 86400))
+    }
+
+    func advance(due: Date, past now: Date, calendar: Calendar = .autoupdatingCurrent) -> Date {
+        // Preserve the local time slot. Skip missed runs instead of queuing them.
+        let elapsed = max(0, calendar.dateComponents([.day], from: due, to: now).day ?? 0)
+        let periods = elapsed / days
+        let slot = calendar.date(byAdding: .day, value: periods * days, to: due) ?? due
+        let upcoming = next(after: slot, calendar: calendar)
+        return upcoming > now ? upcoming : next(after: now, calendar: calendar)
+    }
+}
+
+struct ScanSchedule: Codable, Equatable, Sendable {
+    var frequency: ScanFrequency
+    var nextRun: Date
+}
+
 struct SavedSite: Codable, Identifiable, Hashable, Sendable {
     let id: UUID
     var name: String
     var target: URL
     var options: ScanOptions
+    var schedule: ScanSchedule? = nil
     static func == (left: Self, right: Self) -> Bool { left.id == right.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
 
 enum SidebarSelection: Hashable {
-    case compose, site(UUID), report(UUID)
+    case compose, site(UUID), history(String), report(UUID)
 }
 
 struct ReportMetadata: Codable, Equatable, Sendable {
@@ -153,6 +179,7 @@ struct ReportSummary: Codable, Equatable, Sendable {
     var errors: Int { severityCounts["error", default: 0] }
     var warnings: Int { severityCounts["warning", default: 0] }
     var info: Int { severityCounts["info", default: 0] }
+    var isEmpty: Bool { errors == 0 && warnings == 0 && info == 0 }
 }
 
 struct ReportSnapshot: Codable, Equatable, Sendable {

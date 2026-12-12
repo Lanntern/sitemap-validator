@@ -2,18 +2,51 @@ import AppKit
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 extension UTType {
     static let siteAuditReport = UTType(exportedAs: "com.lanntern.site-audit.report", conformingTo: .json)
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     weak var workspace: Workspace?
+    private var revealWindow: (() -> Void)?
     private var waitingForQuit = false
+    private var scheduler: Task<Void, Never>?
+
+    func attach(_ workspace: Workspace, revealWindow: @escaping () -> Void) {
+        self.workspace = workspace
+        self.revealWindow = revealWindow
+        UNUserNotificationCenter.current().delegate = self
+        guard scheduler == nil else { return }
+        scheduler = Task { @MainActor in
+            await workspace.load()
+            await workspace.monitorSchedules()
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                           willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                           didReceive response: UNNotificationResponse) async {
+        let id = (response.notification.request.content.userInfo["reportID"] as? String).flatMap(UUID.init(uuidString:))
+        if let id {
+            await MainActor.run {
+                self.workspace?.showReport(id: id)
+                self.revealWindow?()
+            }
+        }
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if waitingForQuit { return .terminateLater }
+        scheduler?.cancel()
         guard let workspace, workspace.phase.isBusy else { return .terminateNow }
         waitingForQuit = true
         Task { @MainActor in
@@ -26,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main
 struct SiteAuditApplication: App {
+    @Environment(\.openWindow) private var openWindow
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var workspace = Workspace()
     @StateObject private var updates = AppUpdates()
@@ -34,8 +68,7 @@ struct SiteAuditApplication: App {
         Window("Site Audit", id: "workspace") {
             WorkspaceView(workspace: workspace)
                 .task {
-                    appDelegate.workspace = workspace
-                    await workspace.load()
+                    appDelegate.attach(workspace) { openWindow(id: "workspace") }
                 }
                 .task { await updates.scheduledChecks() }
                 .alert("Software Update", isPresented: Binding(
@@ -180,8 +213,11 @@ struct WorkspaceView: View {
         .frame(minWidth: 740, minHeight: 480)
         .onChange(of: workspace.selection) { _, selected in
             if selected == .compose { focusURL = true }
-            if let report = workspace.selectedReport { collapsedHistory.remove(report.siteKey) }
-            else { inspector = false }
+            if let report = workspace.selectedReport {
+                if case .report = selected { collapsedHistory.remove(report.siteKey) }
+            } else {
+                inspector = false
+            }
         }
         .quickLookPreview($workspace.previewURL)
         .onChange(of: workspace.exportCandidate) { _, candidate in
@@ -243,22 +279,33 @@ struct WorkspaceView: View {
             if !workspace.filteredRecords.isEmpty {
                 Section("History") {
                     ForEach(historyGroups) { group in
-                        DisclosureGroup(isExpanded: historyExpansion(group.id)) {
-                            ForEach(group.reports) { report in
-                                historyRow(report)
-                            }
-                        } label: {
+                        HStack(spacing: 6) {
                             Label {
-                                HStack {
-                                    Text(group.name).lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Text(group.reports.count, format: .number)
-                                        .monospacedDigit().foregroundStyle(.secondary)
-                                }
+                                Text(group.name).lineLimit(1)
                             } icon: {
                                 SiteBadge(store: workspace.favicons, target: URL(string: group.id))
                             }
-                            .accessibilityElement(children: .combine)
+                            Spacer(minLength: 4)
+                            Text(group.reports.count, format: .number)
+                                .monospacedDigit().foregroundStyle(.secondary)
+                            let expanded = historyExpansion(group.id)
+                            Button {
+                                expanded.wrappedValue.toggle()
+                            } label: {
+                                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .frame(width: 19, height: 22)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(expanded.wrappedValue ? "Collapse scans" : "Expand scans")
+                            .disabled(!workspace.search.isEmpty)
+                        }
+                        .contentShape(Rectangle())
+                        .tag(SidebarSelection.history(group.id))
+                        if historyExpansion(group.id).wrappedValue {
+                            ForEach(group.reports) { report in
+                                historyRow(report).padding(.leading, 17)
+                            }
                         }
                     }
                 }
@@ -324,10 +371,16 @@ struct WorkspaceView: View {
                 Section {
                     Text(site.target.absoluteString).textSelection(.enabled).font(.title3)
                     LabeledContent("Scope", value: site.options.mode.title)
-                    Button("Scan", systemImage: "play.fill") { workspace.startSelectedSite() }
+                    Button("Run Scan", systemImage: "play.fill") { workspace.startSelectedSite() }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .disabled(workspace.phase.isBusy || !workspace.loaded)
                     Button("Edit Scan Options") { workspace.edit(site) }
+                }
+                Section("Scheduled Scans") {
+                    ScheduleMenu(schedule: site.schedule, denied: workspace.scheduledNotificationDenied) {
+                        workspace.setSchedule($0, for: site)
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -461,11 +514,11 @@ struct ReportDetail: View {
                 HStack(alignment: .center) {
                     overview
                     Spacer(minLength: 10)
-                    compareButton
+                    scanActions
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     overview
-                    compareButton
+                    scanActions
                 }
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
@@ -511,12 +564,33 @@ struct ReportDetail: View {
         }
     }
 
+    private var scanActions: some View {
+        HStack(spacing: 8) {
+            compareButton
+            ScheduleMenu(schedule: workspace.savedSite(for: report)?.schedule,
+                         denied: workspace.scheduledNotificationDenied) {
+                workspace.setSchedule($0, for: report)
+            }
+            Button("Run Again", systemImage: "arrow.clockwise") {
+                if let site = workspace.selectedSite { workspace.startSavedSite(site) }
+                else { workspace.rescan(report) }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(workspace.phase.isBusy)
+            .accessibilityIdentifier("rerun-scan")
+        }
+    }
+
     private var overview: some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(report.snapshot.target).font(.callout).textSelection(.enabled).lineLimit(1)
-            HStack(spacing: 12) {
-                Label("\(report.snapshot.summary.errors) errors", systemImage: "xmark.octagon")
-                Label("\(report.snapshot.summary.warnings) warnings", systemImage: "exclamationmark.triangle")
+            HStack(spacing: 10) {
+                let summary = report.snapshot.summary
+                if summary.isEmpty { Text("No findings") }
+                if summary.errors > 0 { Label("\(summary.errors) errors", systemImage: "xmark.octagon") }
+                if summary.warnings > 0 { Label("\(summary.warnings) warnings", systemImage: "exclamationmark.triangle") }
+                if summary.info > 0 { Label("\(summary.info) info", systemImage: "info.circle") }
                 if !report.snapshot.coverageComplete { Text("Limited coverage") }
             }
             .font(.caption)
@@ -537,6 +611,35 @@ struct ReportDetail: View {
                 .help("Compare with an earlier scan of this address.")
             }
         }
+    }
+}
+
+private struct ScheduleMenu: View {
+    let schedule: ScanSchedule?
+    let denied: Bool
+    let choose: (ScanFrequency?) -> Void
+
+    var body: some View {
+        Menu {
+            Button("Off") { choose(nil) }
+            ForEach(ScanFrequency.allCases, id: \.self) { frequency in
+                Button {
+                    choose(frequency)
+                } label: {
+                    if schedule?.frequency == frequency { Label(frequency.title, systemImage: "checkmark") }
+                    else { Text(frequency.title) }
+                }
+            }
+            Divider()
+            if let schedule {
+                Text("Next: \(schedule.nextRun.formatted(date: .abbreviated, time: .shortened))")
+            }
+            Text("Runs while Site Audit is open.")
+            if denied { Text("Allow notifications in System Settings to receive alerts.") }
+        } label: {
+            Label(schedule?.frequency.title ?? "Schedule", systemImage: "calendar")
+        }
+        .help("Run daily or weekly while Site Audit is open. Alerts flag errors, warnings, and failed scans.")
     }
 }
 

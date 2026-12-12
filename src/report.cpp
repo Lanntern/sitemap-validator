@@ -82,6 +82,41 @@ string escape(std::string_view input) {
     }
     return output;
 }
+std::string_view severity_label(std::string_view severity) {
+    if (severity == "error") return "Error";
+    if (severity == "warning") return "Warning";
+    return severity == "info" ? "Info" : severity;
+}
+
+std::string_view next_step(const Finding& issue) {
+    if (!issue.fix.empty()) return issue.fix;
+    std::string_view code = issue.code;
+    if (code == "browser.exception" || code.starts_with("browser.console_"))
+        return "Open the page with DevTools, reproduce the message, then inspect the first application frame in the stack trace.";
+    if (code.starts_with("browser."))
+        return "Reopen the affected URL and inspect the Console and Network tabs. Check the failed request or browser output below before changing the site.";
+    if (code.starts_with("sitemap.") || code.starts_with("url."))
+        return "Open the sitemap or its generator, check the source entry below, then regenerate the file and rerun the sitemap check.";
+    if (code.starts_with("robots.") || code.starts_with("policy."))
+        return "Confirm whether this URL should be crawlable and indexable. Check robots.txt, the page's robots meta tag, and the X-Robots-Tag response header.";
+    if (code.starts_with("llms."))
+        return "Open the published llms.txt and check the matching link or heading. Correct the source file and rerun the llms.txt scan.";
+    if (code.starts_with("lastmod."))
+        return "Check the page's last meaningful content change and compare it with the date emitted by the sitemap generator.";
+    if (code.starts_with("page.") || code.starts_with("fetch."))
+        return "Check the HTTP status, redirect destination, and response headers for the affected URL. Fix the route or update the sitemap to point to its final URL.";
+    if (code.starts_with("audit."))
+        return "Review the scan scope and limits. Increase coverage and rerun if you need to verify more URLs.";
+    if (issue.severity == "info") return "Review this observation if it affects the scan you intended to run.";
+    return "Check the affected URL and the available evidence, then rerun the same scan after making a change.";
+}
+
+void report_url(std::ostream& out, std::string_view url) {
+    if (url.starts_with("https://") || url.starts_with("http://"))
+        out << "<a rel=noreferrer href=\"" << escape(url) << "\"><code>" << escape(url) << "</code></a>";
+    else out << "<code>" << escape(url) << "</code>";
+}
+
 }
 
 void write_html(const std::filesystem::path& path, const Report& report) {
@@ -112,6 +147,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .tag{font-family:monospace;text-transform:uppercase;margin-right:.6rem}
 [data-severity=error] .tag{font-weight:bold;text-decoration:underline}
 .muted{color:GrayText}
+.finding-meta{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem .8rem}
+.finding-meta dt{font-weight:600}.finding-meta dd{margin:0;overflow-wrap:anywhere}
+.evidence{margin:.5rem 0 0;padding:.4rem 0;border:0}
+:target{scroll-margin-block:1rem}
+
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
         << escape(report.target) << "</code></p><p>" << report.discovered << " unique URLs · "
@@ -119,6 +159,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         << " browser checks</p><p class=muted>"
         << (report.complete ? "Configured checks completed." : "Coverage was limited. See findings for details.")
         << "</p></header>";
+    if (report.findings.empty() && report.baseline.isNull())
+        out << "<p role=status>No findings in the checks that ran.</p>";
     if (!report.baseline.isNull()) {
         out << "<section aria-labelledby=changes><h2 id=changes>New and worsened findings</h2>";
         const auto& statuses = report.baseline["current_status"];
@@ -128,7 +170,17 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             if (status == "new" || status == "escalated") actionable.push_back(i);
         }
         if (actionable.empty()) {
-            out << "<p>No new or worsened findings in the checks that ran.</p>";
+            const auto& delta = report.baseline["inventory"];
+            const bool inventory_changed = delta.isObject() &&
+                (!delta["added"].empty() || !delta["absent"].empty() || delta["date_changes"].asUInt() != 0);
+            if (report.baseline["comparable_scope"].asBool() && report.baseline["fixed"].empty() &&
+                report.baseline["unverified"].empty() && !inventory_changed) {
+                out << "<p>No changes in the findings checked.";
+                if (report.findings.empty()) out << " No findings.";
+                out << "</p>";
+            } else {
+                out << "<p>No new or worsened findings in the checks that ran.</p>";
+            }
         } else {
             out << "<p>" << actionable.size() << " findings</p><ul>";
             for (auto i : actionable) {
@@ -139,7 +191,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             }
             out << "</ul>";
         }
-        out << "<p><a href=\"#all-findings\">All findings</a></p></section>";
+        if (!report.findings.empty()) out << "<p><a href=\"#all-findings\">All findings</a></p>";
+        out << "</section>";
     }
     out << "<h2>Sitemaps</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
            "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th><th scope=col>Parent</th></tr></thead><tbody>";
@@ -198,9 +251,16 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             out << "</ul></details>";
         }
     }
+    if (report.findings.empty()) {
+        out << "</main></html>";
+        return;
+    }
     std::map<string, unsigned> counts;
     for (const auto& issue : report.findings) ++counts[issue.code];
-    out << "<h2 id=all-findings>Findings</h2><div class=filters>"
+    out << "<h2 id=all-findings>Findings</h2><details><summary>What the severity labels mean</summary>"
+           "<p><strong>Error</strong> usually needs a fix or investigation first. "
+           "<strong>Warning</strong> needs review against the site's intended behavior. "
+           "<strong>Info</strong> records an observation or scan limit.</p></details><div class=filters>"
            "<label>Search <input id=search type=search></label>"
            "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
            "<option>warning</option><option>info</option></select></label>"
@@ -222,17 +282,23 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         const auto& issue = report.findings[i];
         out << "<details id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
             << "\"><summary><span class=tag>"
-            << escape(issue.severity) << "</span>";
+            << escape(severity_label(issue.severity)) << "</span>";
         if (!report.baseline.isNull()) {
             out << "<span class=muted>" << escape(report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString())
                 << "</span> ";
         }
-        out << escape(issue.message) << "</summary>"
-            << "<p><code>" << escape(issue.code) << "</code><br><code>" << escape(issue.url) << "</code></p>";
-        if (!issue.sitemap.empty()) out << "<p>Source <code>" << escape(issue.sitemap)
-                                        << (issue.line ? ":" + std::to_string(issue.line) : "") << "</code></p>";
-        if (!issue.fix.empty()) out << "<p>" << escape(issue.fix) << "</p>";
-        if (!issue.evidence.empty()) out << "<pre>" << escape(Json::writeString(writer, issue.evidence)) << "</pre>";
+        out << escape(issue.message) << "</summary><dl class=finding-meta><dt>Affected URL</dt><dd>";
+        report_url(out, issue.url);
+        out << "</dd><dt>Rule</dt><dd><code>" << escape(issue.code) << "</code></dd>";
+        if (!issue.sitemap.empty()) {
+            out << "<dt>Source</dt><dd>";
+            report_url(out, issue.sitemap);
+            if (issue.line) out << " · Line " << issue.line;
+            out << "</dd>";
+        }
+        out << "</dl><p><strong>What to do</strong><br>" << escape(next_step(issue)) << "</p>";
+        if (!issue.evidence.empty()) out << "<details class=evidence><summary>Technical evidence</summary><pre>"
+                                         << escape(Json::writeString(writer, issue.evidence)) << "</pre></details>";
         out << "</details>";
     }
     out << R"HTML(</section></main>
@@ -240,7 +306,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 const search = document.querySelector('#search');
 const severity = document.querySelector('#severity');
 const rule = document.querySelector('#rule');
-const rows = [...document.querySelectorAll('#findings details')].map(element => ({
+const rows = [...document.querySelectorAll('#findings > details')].map(element => ({
   element, text: element.textContent.toLowerCase(), severity: element.dataset.severity, rule: element.dataset.rule
 }));
 function restore() {
@@ -278,6 +344,8 @@ function reveal() {
   if (!target) return;
   if (target.tagName === 'DETAILS') {
     target.open = true;
+    const evidence = target.querySelector('.evidence');
+    if (evidence) evidence.open = true;
     target.querySelector('summary').focus();
   }
   target.scrollIntoView();
