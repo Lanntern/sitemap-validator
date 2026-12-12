@@ -104,7 +104,7 @@ final class Engine {
     var executableOverride: URL?
 
     func run(_ arguments: [String], in directory: URL, findingsAreSuccess: Bool,
-             searchConsoleToken: String? = nil, cruxKey: String? = nil, progress: ((ScanProgress) -> Void)? = nil) async throws {
+             searchConsoleToken: String? = nil, cruxKey: String? = nil, pageSpeedKey: String? = nil, progress: ((ScanProgress) -> Void)? = nil) async throws {
         try Task.checkCancellation()
         guard child == nil else { throw AppError.launchFailed }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/site-audit")
@@ -122,6 +122,8 @@ final class Engine {
         var environment = ProcessInfo.processInfo.environment
         environment["SITE_AUDIT_GSC_TOKEN"] = searchConsoleToken
         environment["SITE_AUDIT_CRUX_KEY"] = cruxKey
+        if let pageSpeedKey { environment["SITE_AUDIT_PAGESPEED_KEY"] = pageSpeedKey }
+        if !arguments.contains("--pagespeed") { environment.removeValue(forKey: "SITE_AUDIT_PAGESPEED_KEY") }
         environment["SITE_AUDIT_MAC_SYSTEM_CA"] = "1"
         process.environment = environment
         process.standardOutput = FileHandle.nullDevice
@@ -236,6 +238,7 @@ final class Workspace: ObservableObject {
 
     @Published var selection: SidebarSelection? = .compose
     @Published var address = ""
+    @Published var restartingForUpdate = false
     @Published var options = ScanOptions()
     @Published private(set) var presets: [String: ScanOptions] = [:]
     @Published var search = ""
@@ -449,7 +452,7 @@ final class Workspace: ObservableObject {
     }
 
     func runDueScan(now: Date = Date()) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         let due = sites.indices.filter { (sites[$0].schedule?.nextRun ?? .distantFuture) <= now }
         guard let index = due.min(by: { (sites[$0].schedule?.nextRun ?? .distantFuture) <
                                         (sites[$1].schedule?.nextRun ?? .distantFuture) }),
@@ -478,7 +481,7 @@ final class Workspace: ObservableObject {
     }
 
     private func start(_ text: String, options: ScanOptions, title: String?, scheduled: Bool = false) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             let target = try ScanTarget.parse(text)
             var audit = try options.arguments(browserPath: configuredBrowser())
@@ -493,6 +496,7 @@ final class Workspace: ObservableObject {
             } else {
                 searchConsoleToken = nil
             }
+            let pageSpeedKey = audit.contains("--pagespeed") ? try AuditKeychain.token(.pageSpeed) : nil
             let cruxKey = audit.contains("--crux") ? try AuditKeychain.token(.crux) : nil
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
@@ -515,7 +519,7 @@ final class Workspace: ObservableObject {
                 let json = stage.appendingPathComponent("report.json")
                 try await engine.run([target.absoluteString, "--progress", "--json", json.path,
                                       "--cache-dir", disk.cache.path] + audit, in: stage, findingsAreSuccess: true,
-                                     searchConsoleToken: searchConsoleToken, cruxKey: cruxKey) { [weak self] event in
+                                     searchConsoleToken: searchConsoleToken, cruxKey: cruxKey, pageSpeedKey: pageSpeedKey) { [weak self] event in
                     guard let self, self.phase.isScan else { return }
                     self.updateProgress(event)
                 }
@@ -593,7 +597,7 @@ final class Workspace: ObservableObject {
     }
 
     private func run(_ kind: Kind, onFailure: ((Error) -> Void)? = nil, operation: @escaping @MainActor () async throws -> Void) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         let id = UUID()
         let task = Task { @MainActor [self] in
             defer { finish(id) }
@@ -691,7 +695,7 @@ final class Workspace: ObservableObject {
     }
 
     func moveToTrash(_ record: ReportRecord) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             try FileManager.default.trashItem(at: record.directory, resultingItemURL: nil)
             if completedInBackground == record.id { completedInBackground = nil }

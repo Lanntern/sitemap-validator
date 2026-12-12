@@ -1,3 +1,4 @@
+import Security
 import Foundation
 
 struct SmokeFailure: LocalizedError {
@@ -25,6 +26,14 @@ struct MacSmoke {
             _ = try ScanTarget.parse("https://user@example.com")
             throw SmokeFailure("Unexpected credentialed URL")
         } catch AppError.invalidAddress {}
+        var remote = ScanOptions()
+        remote.pageSpeed = "both"
+        try check(Array(try remote.arguments(browserPath: nil).suffix(2)) == ["--pagespeed-pages", "1"],
+                  "Bulk PageSpeed queries must be opt-in")
+        remote.pageSpeedPages = 8
+        try check(try remote.arguments(browserPath: nil).last == "8", "PageSpeed limit was ignored")
+        try check(AuditKeychain.Credential.pageSpeed.query[kSecAttrService as String] as? String !=
+                  AuditKeychain.Credential.crux.query[kSecAttrService as String] as? String, "API keys must be separate")
         var robots = ScanOptions()
         robots.mode = .robots
         robots.browser = true

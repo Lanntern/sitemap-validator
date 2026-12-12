@@ -30,7 +30,7 @@ struct ReportReader: View {
             HStack(spacing: 12) {
                 Button("Overview", systemImage: "arrow.up.to.line") { navigation.jump(toSearch: false) }
                     .keyboardShortcut(.upArrow, modifiers: .command)
-                Button("Find in Findings", systemImage: "magnifyingglass") { navigation.jump(toSearch: true) }
+                Button("Find Issues", systemImage: "magnifyingglass") { navigation.jump(toSearch: true) }
                     .keyboardShortcut("f")
                     .disabled(!navigation.searchable)
                 Spacer()
@@ -43,6 +43,7 @@ struct ReportReader: View {
                         .keyboardShortcut("=").disabled(zoom >= 175)
                 }
                 .labelStyle(.iconOnly)
+                .fixedSize()
             }
             .disabled(!navigation.ready)
             .controlSize(.small)

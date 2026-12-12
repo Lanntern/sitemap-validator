@@ -11,6 +11,7 @@
 #include <random>
 #include <stdexcept>
 #include <utility>
+#include <tuple>
 
 Value Finding::json() const {
     Value value;
@@ -150,6 +151,8 @@ std::string_view next_step(const Finding& issue) {
     std::string_view code = issue.code;
     if (code == "browser.exception" || code.starts_with("browser.console_"))
         return "Open the page with DevTools, reproduce the message, then inspect the first application frame in the stack trace.";
+    if (code == "browser.scan_failed" && issue.message.find("load event") != string::npos)
+        return "Reload with the Network tab open. Check which scripts, images or frames are still pending. Increase the timeout if the page needs longer.";
     if (code.starts_with("browser."))
         return "Reopen the affected URL and inspect the Console and Network tabs. Check the failed request or browser output below before changing the site.";
     if (code.starts_with("sitemap.") || code.starts_with("url."))
@@ -164,8 +167,7 @@ std::string_view next_step(const Finding& issue) {
         return "Check the HTTP status, redirect destination, and response headers for the affected URL. Fix the route or update the sitemap to point to its final URL.";
     if (code.starts_with("audit."))
         return "Review the scan scope and limits. Increase coverage and rerun if you need to verify more URLs.";
-    if (issue.severity == "info") return "Review this observation if it affects the scan you intended to run.";
-    return "Check the affected URL and the available evidence, then rerun the same scan after making a change.";
+    return {};
 }
 
 string visible_address(std::string_view url, const string& origin) {
@@ -224,7 +226,7 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
         out << "<dl class=evidence-fields>";
         for (const auto& name : value.getMemberNames()) {
             const auto& child = value[name];
-            if (name == "status" && child == "measured") continue;
+            if (name == "status" && (child == "measured" || child == "parsed" || child == "verified" || child == "complete")) continue;
             if (child.isNull() || ((child.isArray() || child.isObject()) && child.empty()) ||
                 (child.isString() && child.asString().empty())) continue;
             out << "<dt>" << escape(evidence_label(name)) << "</dt><dd>";
@@ -281,7 +283,8 @@ struct AuditRing {
 };
 
 string badge(const string& label) {
-    if (label.empty() || label == "measured") return {};
+    if (label.empty() || label == "measured" || label == "inspected" || label == "parsed" ||
+        label == "verified" || label == "complete") return {};
     return " <span class=badge>" + escape(label) + "</span>";
 }
 
@@ -301,7 +304,36 @@ void score_ring(std::ostream& out, const char* label, unsigned samples, unsigned
         << (target.empty() ? "</div>" : "</a>");
 }
 
-void audit_overview(std::ostream& out, const Report& report) {
+// Keep the raw findings intact for CI, exports and per-URL comparisons.
+// Group only records whose full diagnosis and source location are identical.
+struct FindingGroup {
+    size_t first;
+    std::map<string, std::set<string>> urls;
+    bool regression = false;
+};
+
+std::vector<FindingGroup> group_findings(const Report& report) {
+    auto key = [](const Finding& f) {
+        return std::tie(f.code, f.severity, f.message, f.fix, f.sitemap, f.line, f.evidence);
+    };
+    auto less = [&](size_t a, size_t b) { return key(report.findings[a]) < key(report.findings[b]); };
+    std::map<size_t, size_t, decltype(less)> index(less);
+    std::vector<FindingGroup> groups;
+    for (size_t i = 0; i < report.findings.size(); ++i) {
+        auto [position, inserted] = index.try_emplace(i, groups.size());
+        if (inserted) groups.push_back({i, {}, false});
+        auto& group = groups[position->second];
+        auto& statuses = group.urls[report.findings[i].url];
+        if (report.baseline["current_status"].isArray()) {
+            const auto status = report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString();
+            if (!status.empty()) statuses.insert(status);
+            if (status == "new" || status == "escalated") group.regression = true;
+        }
+    }
+    return groups;
+}
+
+void audit_overview(std::ostream& out, const Report& report, const std::vector<FindingGroup>& groups) {
     AuditRing performance{"Performance"}, cache{"Caching"}, accessibility{"Accessibility"}, style{"Visual style"};
     unsigned index = 0, stable = 0, layouts = 0, worst = 0;
     double peak = -1;
@@ -355,13 +387,14 @@ void audit_overview(std::ostream& out, const Report& report) {
     if (!report.findings.empty()) {
         std::map<string, unsigned> totals;
         size_t first = 0;
-        for (size_t i = 0; i < report.findings.size(); ++i) {
+        for (const auto& group : groups) {
+            const auto i = group.first;
             const auto& severity = report.findings[i].severity;
             ++totals[severity];
             if (severity == "error" && report.findings[first].severity != "error") first = i;
             else if (severity == "warning" && report.findings[first].severity == "info") first = i;
         }
-        out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(report.findings.size())) << "</a>";
+        out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(groups.size())) << "</a>";
         for (const auto* severity : {"error", "warning", "info"})
             if (totals.contains(severity))
                 out << "<a href='#all-findings' data-severity-link='" << severity << "'>"
@@ -402,13 +435,14 @@ table{width:100%;border-collapse:collapse;text-align:left}
 @media (max-width:38rem){body{margin:1rem auto;padding:0 .8rem}h1{font-size:2rem}th,td{padding:.45rem}}
 th,td{padding:.75rem;border-bottom:1px solid GrayText;vertical-align:top}
 th:not(:first-child),td:not(:first-child){text-align:right}
-details{padding:.6rem 0;border-bottom:1px solid GrayText}
+details{border-bottom:1px solid GrayText}
 summary{cursor:pointer} input,select{font:inherit;padding:.45rem;margin:.5rem .5rem .5rem 0;max-width:100%}
 pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .tag{font-family:monospace;text-transform:uppercase;margin-right:.6rem}
 [data-severity=error] .tag{font-weight:bold;text-decoration:underline}
 .muted{color:GrayText}
 .finding-meta{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem .8rem}
+.affected{display:grid;gap:.3rem;grid-template-columns:minmax(0,1fr)}
 .finding-meta dt{font-weight:600}.finding-meta dd{margin:0;overflow-wrap:anywhere}
 .evidence{margin:.5rem 0 0;padding:.4rem 0;border:0}
 .evidence-fields{display:grid;grid-template-columns:fit-content(14rem) minmax(0,1fr);gap:.25rem .75rem;margin:.5rem 0}
@@ -425,11 +459,23 @@ body{font:normal .94rem/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-seri
 a{color:var(--link);text-underline-offset:.18em}
 h2{font-size:1.26rem;letter-spacing:-.025em}
 details,td,th{border-color:var(--line)}
-summary{font-weight:550;padding:.2rem 0}
-summary::marker{color:var(--link)}
+summary{display:block;position:relative;box-sizing:border-box;width:100%;list-style:none;padding:.75rem .65rem .75rem 1.8rem;min-height:44px;font-weight:550;border-radius:.5rem}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"";position:absolute;left:.6rem;top:1.04rem;width:.4rem;height:.4rem;border:solid var(--link);border-width:0 2px 2px 0;transform:rotate(-45deg)}
+details[open]>summary::before{transform:rotate(45deg)}
+summary:hover,summary:focus-visible{background:var(--wash)}
+details[open]>summary{color:var(--link)}
+details[open]>:not(summary){margin-inline:1.8rem .75rem;margin-bottom:.8rem}
+details[open]>.table-scroll{margin-inline:0}
+details[open]>summary .tag{background:none}
+@media(prefers-reduced-motion:no-preference){summary::before{transition:transform .18s ease}summary{transition:background .16s ease}}
 button,input,select,.jump a{background:var(--wash);border:1px solid var(--line);border-radius:.6rem;color:inherit;padding:.45rem .7rem;font:inherit}
 button{cursor:pointer}
-.rings{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,7.6rem),1fr));gap:.35rem;padding-top:1rem}
+.rings{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:.35rem;padding-top:.7rem}
+@media(max-width:53rem){.rings{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:28rem){.rings{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:18rem){.rings{grid-template-columns:1fr}}
+.dial{overflow-wrap:anywhere}
 .dial{display:flex;flex-direction:column;align-items:center;text-align:center;padding:.85rem 0;border-radius:1rem;color:inherit;font-weight:600;text-decoration:none;font-size:.86rem}
 .dial b{position:relative;display:grid;place-items:center;width:5rem;height:5rem;margin-bottom:.5rem;font:650 1.65rem system-ui;font-variant-numeric:tabular-nums;color:var(--tone,GrayText);background:var(--wash);border-radius:50%}
 .dial svg{position:absolute;inset:0;width:100%;stroke:currentColor;fill:none;stroke-width:6}
@@ -442,14 +488,20 @@ summary .badge{margin-inline-start:.3rem}
 .badge.attention{color:var(--review);border-color:currentColor}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .jump{display:flex;flex-wrap:wrap;gap:.45rem;margin:1rem 0}
-.jump a{text-decoration:none;font-weight:550}
+.jump a{text-decoration:none;font-weight:550;display:flex;align-items:center;gap:.45rem}
+.jump a .badge{border:0;background:transparent;padding:0;color:inherit;font-weight:650}
+.jump [data-severity-link=error]{color:var(--fail)}
+.jump [data-severity-link=warning]{color:var(--review)}
+.jump [data-severity-link=info]{color:var(--link)}
+.jump a[aria-current=true]{border-color:currentColor}
 .priority{display:block;padding:1rem;background:var(--wash);border-radius:.8rem;text-decoration:none;overflow-wrap:anywhere}
+.service-note{border-left:3px solid var(--review);padding:.5rem .85rem}
 .priority strong{color:CanvasText;margin-right:.65rem}
 a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in srgb,var(--link) 10%,transparent)}
 [data-severity=error] .tag{color:var(--fail);text-decoration:none}
 [data-severity=warning] .tag{color:var(--review)}
 .tag{font:600 .76rem system-ui}
-#findings>details[open]{background:var(--wash);padding-inline:.85rem;border-radius:.75rem}
+#findings>details[open]{background:var(--wash);border-radius:.75rem}
 .filters label{display:grid;flex:1 1 9rem}
 .filters input,.filters select{width:100%;margin:.3rem 0 0}
 :focus-visible{outline:3px solid var(--link);outline-offset:2px}
@@ -468,19 +520,72 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
  }
 }
 @media print{.filters,.jump,#copy-agent,.priority{display:none}.dial b{color:inherit}}
+.asset-link{display:flex;align-items:center;gap:.65rem}
+.asset-link a{min-width:0;overflow-wrap:anywhere}
+.asset-link img,.asset-popover{border-radius:.6rem;background-color:Canvas;background-image:repeating-conic-gradient(var(--line) 0 25%,transparent 0 50%);background-size:16px 16px}
+.asset-link img{width:40px;height:40px;flex:none;object-fit:contain;cursor:zoom-in}
+.asset-popover{position:fixed;z-index:10;pointer-events:none;padding:8px;box-shadow:0 6px 32px #0004;border:1px solid var(--line);width:min(20rem,80vw);height:min(15rem,36vh);box-sizing:border-box}
+.asset-popover img{display:block;width:100%;height:100%;object-fit:contain}
+@media(prefers-reduced-motion:no-preference){.asset-popover{animation:enter .14s ease-out}}
+@media print{.asset-popover{display:none}}
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
         << escape(report.target) << "</code></p><p><span class=badge>" << report.discovered << " unique URLs</span> <span class=badge>"
         << report.pages.size() << " HTTP checks</span> <span class=badge>" << report.browsers.size()
-        << " browser checks</span></p><p class=muted>"
-        << (report.complete ? "Configured checks completed." : "Coverage was limited. See findings for details.")
-        << "</p>";
+        << " browser checks</span></p>";
+    if (!report.complete) out << "<p class=muted>Limited coverage</p>";
     out << R"HTML(<p><button id=copy-agent type=button><svg aria-hidden=true width=16 height=16 viewBox="0 0 24 24"
 fill=none stroke=currentColor stroke-width=2><rect x=8 y=8 width=12 height=13 rx=2></rect>
 <path d="M16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h1"></path></svg>
 Copy Findings for Agent</button> <span id=copy-status role=status></span></p><textarea id=agent-findings hidden readonly
 aria-label="Findings for an agent">)HTML" << escape(agent_findings(report)) << R"HTML(</textarea>
 <script nonce=")HTML" << nonce << R"HTML(">
+document.addEventListener('DOMContentLoaded', () => {
+    const panel = document.createElement('div');
+    panel.className = 'asset-popover';
+    panel.hidden = true;
+    panel.setAttribute('aria-hidden', 'true');
+    const image = document.createElement('img');
+    image.alt = '';
+    panel.append(image);
+    document.body.append(panel);
+    let current;
+    function hide() {
+        panel.hidden = true;
+        current = null;
+        image.removeAttribute('src');
+    }
+    function show(item) {
+        const thumb = item.querySelector('img');
+        if (thumb.hidden || current === item) return;
+        current = item;
+        image.src = thumb.src;
+        panel.hidden = false;
+        const rect = item.getBoundingClientRect();
+        const width = panel.offsetWidth, height = panel.offsetHeight;
+        const x = Math.min(innerWidth - width - 12, Math.max(12, rect.left));
+        const y = rect.bottom + height + 12 <= innerHeight ? rect.bottom + 8 : rect.top - height - 8;
+        panel.style.left = x + 'px';
+        panel.style.top = Math.max(8, y) + 'px';
+    }
+    for (const item of document.querySelectorAll('.asset-link')) {
+        const thumb = item.querySelector('img');
+        const unavailable = () => {
+            thumb.hidden = true;
+            if (current === item) hide();
+        };
+        thumb.addEventListener('error', unavailable);
+        if (thumb.complete && !thumb.naturalWidth) unavailable();
+        item.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') show(item); });
+        item.addEventListener('pointerleave', () => { if (current === item) hide(); });
+        item.addEventListener('focusin', () => show(item));
+        item.addEventListener('focusout', () => { if (current === item) hide(); });
+        thumb.addEventListener('click', () => current === item ? hide() : show(item));
+    }
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
+    document.addEventListener('scroll', () => { if (current) hide(); }, true);
+    window.addEventListener('resize', hide);
+});
 function showControls() {
     const panel = document.getElementById('controls');
     if (panel && location.hash === '#controls') panel.open = true;
@@ -506,72 +611,64 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
 });
 </script>)HTML";
     out << "</header>";
-    audit_overview(out, report);
+    const auto groups = group_findings(report);
+    audit_overview(out, report, groups);
+    const auto& psi = report.diagnostics["pagespeed"];
+    if (psi.isObject()) {
+        std::set<string> notices;
+        if (psi["notice"].isString()) notices.insert(psi["notice"].asString());
+        for (const auto& row : psi["observations"]) {
+            if (row["reason"] == "PageSpeed returned HTTP 429.")
+                notices.insert("Google limited PageSpeed requests. Retry later or check your PageSpeed Insights API quota.");
+        }
+        for (const auto& notice : notices)
+            out << "<p class=service-note>" << escape(notice) << "</p>";
+        for (const auto& row : psi["observations"]) {
+            if (row["reason"] == "PageSpeed returned HTTP 429.") continue;
+            out << "<details><summary>PageSpeed " << badge(row["strategy"].asString()) << " "
+                << escape(visible_address(row["url"].asString(), origin)) << badge(row["status"].asString()) << "</summary>";
+            auto detail = row;
+            for (const auto* key : {"strategy", "url", "status"}) detail.removeMember(key);
+            readable_evidence(out, detail, origin);
+            out << "</details>";
+        }
+    }
     if (report.findings.empty() && report.baseline.isNull())
-        out << "<p role=status>No findings in the checks that ran.</p>";
+        out << (report.complete ? "<p role=status>No findings.</p>" : "<p role=status>No findings in completed checks.</p>");
     if (!report.baseline.isNull()) {
         out << "<section aria-labelledby=changes><h2 id=changes>New and worsened findings</h2>";
-        const auto& statuses = report.baseline["current_status"];
         std::vector<size_t> actionable;
-        for (size_t i = 0; i < report.findings.size(); ++i) {
-            const auto& status = statuses[static_cast<Json::ArrayIndex>(i)];
-            if (status == "new" || status == "escalated") actionable.push_back(i);
-        }
+        for (const auto& group : groups)
+            if (group.regression) actionable.push_back(group.first);
         if (actionable.empty()) {
             const auto& delta = report.baseline["inventory"];
             const bool inventory_changed = delta.isObject() &&
                 (!delta["added"].empty() || !delta["absent"].empty() || delta["date_changes"].asUInt() != 0);
             if (report.baseline["comparable_scope"].asBool() && report.baseline["fixed"].empty() &&
                 report.baseline["unverified"].empty() && !inventory_changed) {
-                out << "<p>No changes in the findings checked.";
+                out << "<p>No changes.";
                 if (report.findings.empty()) out << " No findings.";
                 out << "</p>";
             } else {
-                out << "<p>No new or worsened findings in the checks that ran.</p>";
+                out << "<p>No new or worsened findings.</p>";
             }
         } else {
             out << "<p>" << actionable.size() << " findings</p><ul>";
             for (auto i : actionable) {
                 const auto& issue = report.findings[i];
                 out << "<li><a href=\"#finding-" << i << "\">" << escape(issue.message) << "</a>"
-                    << " <span class=muted>" << escape(issue.severity) << "</span>"
-                    << "<br><code>" << escape(visible_address(issue.url, origin)) << "</code></li>";
+                    << badge(issue.severity) << "</li>";
             }
             out << "</ul>";
         }
         if (!report.findings.empty()) out << "<p><a href=\"#all-findings\">All findings</a></p>";
         out << "</section>";
     }
-    std::set<string> passes, enhancements;
-    for (const auto& page : report.pages) {
-        const auto& result = page["delivery"];
-        if (result["enforced_csp"].asBool()) passes.insert("An enforced Content Security Policy was observed.");
-        if (result["https"].asBool()) passes.insert("An audited document was delivered over HTTPS.");
-        if (result["http_revalidated"].asBool() || result["validator_probe"]["outcome"].asString() == "revalidated") passes.insert("A saved HTTP response was revalidated successfully.");
-    }
+    std::set<string> enhancements;
     for (const auto& page : report.browsers) {
-        const auto& quality = page["quality"];
-        const auto& lab = quality["lab"];
-        if (lab["lcp_ms"].isNumeric() && lab["lcp_ms"].asDouble() <= 1800)
-            passes.insert("At least one sampled page met the strict 1.8 s LCP target.");
-        if (lab["cls"].isNumeric() && lab["cls"].asDouble() <= .03)
-            passes.insert("At least one sampled page stayed within the strict initial layout shift budget.");
-        for (const auto& asset : quality["cache"]["assets"])
-            if (asset["immutable"].asBool() && asset["versioned_filename"].asBool() &&
-                !asset["finding"].isString() && asset["issues"].empty()) {
-                passes.insert("Versioned immutable assets met the strict freshness target.");
-                break;
-            }
-        const auto& accessibility = quality["accessibility"];
-        if (accessibility["violations"].isArray() && accessibility["violations"].empty())
-            passes.insert("Axe found no automated violations in at least one sampled page state.");
+        const auto& accessibility = page["quality"]["accessibility"];
         const auto& deep = page["deep"]["observations"];
         const auto& front = page["frontend"].isObject() ? page["frontend"] : deep["frontend"];
-        if (front["counts"]["variables"].asUInt() > 0)
-            passes.insert("First-party stylesheets define reusable CSS custom properties.");
-        if (front["visual_style"]["score"].isNumeric() &&
-            front["visual_style"]["score"].asUInt() >= 90)
-            passes.insert("At least one sampled page had a compact visual style scale and few CSS maintenance issues.");
         if (!front["repeated_adjacent_selectors"].empty())
             enhancements.insert("Review repeated selectors with different declarations for intentional cascade overrides.");
         if (accessibility["incomplete"].isArray() && !accessibility["incomplete"].empty())
@@ -580,10 +677,6 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             enhancements.insert("Mark read-only search and filter controls to measure how they respond during a scan.");
     }
     const auto& setup = report.diagnostics["site_setup"];
-    if (setup["favicon_verified"].asBool()) passes.insert("A working browser favicon was found.");
-    if (setup["apple_touch_verified"].asBool()) passes.insert("An Apple touch PNG was found.");
-    if (setup["manifest"]["icon_192"].asBool() && setup["manifest"]["icon_512"].asBool())
-        passes.insert("The app manifest has general-purpose icons at both required target sizes.");
     for (const auto& enhancement : setup["enhancements"]) if (enhancement.isString())
         enhancements.insert(enhancement.asString());
     auto highlights = [&](const char* heading, const std::set<string>& items) {
@@ -592,7 +685,6 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         for (const auto& item : items) out << "<li>" << escape(item) << "</li>";
         out << "</ul></details>";
     };
-    highlights("What’s working", passes);
     highlights("Enhancements to consider", enhancements);
     struct MeasuredPage { unsigned index; string url; int score; };
     std::vector<MeasuredPage> ordered;
@@ -713,7 +805,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 out << " <span class='badge attention'>" << needs_attention
                     << (needs_attention == 1 ? " needs attention" : " need attention") << "</span>";
             out << "</summary><div class=table-scroll><table><thead><tr><th>Asset</th><th>Cache-Control</th>"
-                   "<th>Freshness</th><th>Result and next step</th></tr></thead><tbody>";
+                   "<th>Freshness</th>";
+            if (needs_attention) out << "<th>What to change</th>";
+            out << "</tr></thead><tbody>";
             for (const bool show_issues : {true, false}) for (const auto& asset : assets) {
                 if (flagged(asset) != show_issues) continue;
                 out << "<tr><td>";
@@ -727,8 +821,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                     else if (value && value % 60 == 0) out << value / 60 << " min";
                     else out << value << " s";
                 } else out << "Unspecified";
+                if (!needs_attention) { out << "</td></tr>"; continue; }
                 out << "</td><td style=\"text-align:left\">";
-                if (asset["issues"].isArray()) {
+                if (asset["issues"].isArray() && !asset["issues"].empty()) {
                     for (const auto& issue : asset["issues"])
                         out << "<p><strong>" << escape(issue["reason"].asString()) << "</strong><br>"
                             << escape(issue["fix"].asString()) << "</p>";
@@ -740,10 +835,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                     if (item != report.findings.end())
                         out << "<strong>" << escape(item->message) << "</strong><br>" << escape(next_step(*item));
                     else out << "Review " << escape(rule) << " in the findings.";
-                } else if (asset["versioned_filename"].asBool() &&
-                           (asset["immutable"].asBool() || asset["headers"]["cache-control"].asString().find("immutable") != string::npos)) {
-                    out << "<span class=badge>Pass</span> Versioned URL and immutable cache. Keep the policy.";
-                } else out << "<span class=badge>Pass</span>";
+                }
                 out << "</td></tr>";
             }
             out << "</tbody></table></div></details>";
@@ -756,15 +848,39 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << badge(setup["status"].asString()) << "</p>";
         if (!setup["assets"].empty()) {
             out << "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Purpose</th><th>Detected format</th>"
-                   "<th>Detected sizes</th><th>Result</th></tr></thead><tbody>";
+                   "<th>Detected sizes</th></tr></thead><tbody>";
+            static const std::map<string, string> types{
+                {"PNG", "png"}, {"ICO", "x-icon"}, {"JPEG", "jpeg"}, {"WebP", "webp"}, {"GIF", "gif"}
+            };
+            std::map<string, string> previews;
+            size_t remaining = 3 * 1024 * 1024;
+            for (const auto& row : setup["assets"]) {
+                const auto type = types.find(row["format"].asString());
+                if (type == types.end()) continue;
+                const auto& data = row[type->first == "PNG" ? "preview_png" : "preview_base64"];
+                if (!data.isString()) continue;
+                const auto encoded = data.asString();
+                if (encoded.empty() || encoded.size() > 700'000 || encoded.size() > remaining ||
+                    encoded.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") != string::npos)
+                    continue;
+                previews.emplace(row["url"].asString(), "data:image/" + type->second + ";base64," + encoded);
+                remaining -= encoded.size();
+            }
+            size_t embedded = 0;
             for (const auto& row : setup["assets"]) {
                 out << "<tr><td>";
-                const auto preview = row["preview_png"].asString();
-                if (!preview.empty() && preview.size() <= 20'000 &&
-                    preview.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == string::npos)
-                    out << "<img width=32 height=32 alt=\"\" loading=lazy style=\"object-fit:contain;vertical-align:middle;margin-right:.5rem\""
-                           " src=\"data:image/png;base64," << preview << "\">";
-                report_url(out, row["url"].asString(), origin);
+                const auto url = row["url"].asString();
+                const auto preview = previews.find(url);
+                const bool available = preview != previews.end() && embedded + preview->second.size() <= 4 * 1024 * 1024;
+                if (available) {
+                    out << "<div class=asset-link><img width=40 height=40 alt='' loading=lazy decoding=async src='"
+                        << preview->second << "'>";
+                    embedded += preview->second.size();
+                }
+                report_url(out, url, origin);
+                if (available) out << "</div>";
+                const auto status = row["status"].asString();
+                if (status != "verified" && status != "verified HTML") out << badge(status);
                 out << "</td><td>" << escape(row["role"].asString());
                 if (row["media"].isString()) out << "<br>" << escape(row["media"].asString());
                 if (row["purpose"].isString()) out << "<br>" << escape(row["purpose"].asString());
@@ -772,7 +888,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 for (const auto& size : row["detected_sizes"]) out << escape(size.asString()) << "<br>";
                 if (row["detected_sizes"].empty() && row["sizes"].isString())
                     out << escape(row["sizes"].asString()) << " declared";
-                out << "</td><td>" << escape(row["status"].asString()) << "</td></tr>";
+                out << "</td></tr>";
             }
             out << "</tbody></table></div>";
         }
@@ -788,18 +904,20 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
         out << "</section>";
     }
-    out << "<h2>Sitemaps</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
-           "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th><th scope=col>Parent</th></tr></thead><tbody>";
-    for (const auto& sitemap : report.sitemaps) {
-        out << "<tr><td>";
-        report_url(out, sitemap["url"].asString(), origin);
-        out << "</td>";
-        for (const auto* key : {"entries", "lastmod_valid", "lastmod_missing", "status"}) {
-            out << "<td>" << (sitemap.isMember(key) ? escape(sitemap[key].asString()) : "—") << "</td>";
+    if (!report.sitemaps.empty()) {
+        out << "<h2>Sitemaps</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
+               "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th><th scope=col>Parent</th></tr></thead><tbody>";
+        for (const auto& sitemap : report.sitemaps) {
+            out << "<tr><td>";
+            report_url(out, sitemap["url"].asString(), origin);
+            out << "</td>";
+            for (const auto* key : {"entries", "lastmod_valid", "lastmod_missing", "status"}) {
+                out << "<td>" << (sitemap.isMember(key) ? escape(sitemap[key].asString()) : "—") << "</td>";
+            }
+            out << "<td><code>" << escape(visible_address(sitemap["discovered_from"].asString(), origin)) << "</code></td></tr>";
         }
-        out << "<td><code>" << escape(visible_address(sitemap["discovered_from"].asString(), origin)) << "</code></td></tr>";
+        out << "</tbody></table></div>";
     }
-    out << "</tbody></table></div>";
     if (!report.crawl_files.empty()) {
         out << "<h2>Crawler and agent files</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th>"
                "<th scope=col>HTTP</th><th scope=col>Bytes</th><th scope=col>Links checked</th></tr></thead><tbody>";
@@ -812,13 +930,14 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << "</tbody></table></div>";
     }
     if (!report.diagnostics.isNull()) {
-        out << "<h2>Diagnostics</h2>";
+        bool diagnostics_heading = false;
         const std::map<string, string> labels{{"fetch_probes", "Fetch observations"}, {"discovery", "Link crawl"},
             {"migration", "Site comparison"}, {"search_console", "Search Console"}, {"crawler_log", "Crawler logs"},
             {"extension_assets", "Media checks"}, {"site_graph", "Rendered link and indexing coverage"},
-            {"browser_engines", "Additional browser coverage"}, {"pagespeed", "Google PageSpeed by page and device"}};
+            {"browser_engines", "Additional browser coverage"}};
         for (const auto& [key, label] : labels) {
-            if (!report.diagnostics.isMember(key)) continue;
+            if (!report.diagnostics.isMember(key) || report.diagnostics[key].empty()) continue;
+            if (!diagnostics_heading) { out << "<h2>Diagnostics</h2>"; diagnostics_heading = true; }
             out << "<details><summary>" << label << "</summary>";
             readable_evidence(out, report.diagnostics[key], origin);
             out << "</details>";
@@ -853,7 +972,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         return;
     }
     std::map<string, unsigned> counts;
-    for (const auto& issue : report.findings) ++counts[issue.code];
+    for (const auto& group : groups) ++counts[report.findings[group.first].code];
     out << "<h2 id=all-findings>Findings</h2><details><summary>What the severity labels mean</summary>"
            "<p><strong>Error</strong> usually needs a fix or investigation first. "
            "<strong>Warning</strong> needs review against the site's intended behavior. "
@@ -872,18 +991,26 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 << badge(std::to_string(total)) << "</button></li>";
         out << "</ul></details>";
     }
-    out << "<p role=status id=count>" << report.findings.size() << " findings</p><section id=findings>";
-    for (size_t i = 0; i < report.findings.size(); ++i) {
+    out << "<p role=status id=count>" << groups.size() << " findings</p><section id=findings>";
+    for (const auto& group : groups) {
+        const auto i = group.first;
         const auto& issue = report.findings[i];
         out << "<details id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
             << "\"><summary><span class=tag>"
             << escape(severity_label(issue.severity)) << "</span>";
-        if (!report.baseline.isNull()) {
-            out << "<span class=muted>" << escape(report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString())
-                << "</span> ";
+        const bool multiple = group.urls.size() > 1;
+        out << escape(issue.message);
+        if (multiple) out << badge(std::to_string(group.urls.size()) + " URLs");
+        if (multiple && group.regression) out << badge("Includes changes");
+        if (!multiple) for (const auto& status : group.urls.begin()->second) out << badge(status);
+        out << "</summary><dl class=finding-meta><dt>" << (multiple ? "Affected URLs" : "Affected URL")
+            << "</dt><dd class=affected>";
+        for (const auto& [address, statuses] : group.urls) {
+            out << "<div>";
+            report_url(out, address, origin);
+            if (multiple) for (const auto& status : statuses) out << badge(status);
+            out << "</div>";
         }
-        out << escape(issue.message) << "</summary><dl class=finding-meta><dt>Affected URL</dt><dd>";
-        report_url(out, issue.url, origin);
         out << "</dd><dt>Rule</dt><dd><code>" << escape(issue.code) << "</code></dd>";
         if (!issue.sitemap.empty()) {
             out << "<dt>Source</dt><dd>";
@@ -904,7 +1031,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 out << "</dd>";
             }
         }
-        out << "</dl><p><strong>What to do</strong><br>" << escape(next_step(issue)) << "</p>";
+        out << "</dl>";
+        if (const auto fix = next_step(issue); !fix.empty() && fix != issue.message)
+            out << "<p><strong>What to do</strong><br>" << escape(fix) << "</p>";
         if (issue.code.starts_with("a11y.") && issue.evidence.isObject() && issue.evidence["help_url"].isString()) {
             out << "<p>Rule guidance ";
             report_url(out, issue.evidence["help_url"].asString());
@@ -941,13 +1070,18 @@ function restore() {
 }
 function filter(save = true) {
   const query = search.value.trim().toLowerCase();
+  for (const link of document.querySelectorAll('.jump a')) {
+    const selected = !query && !rule.value && (link.dataset.severityLink || '') === severity.value;
+    if (selected) link.setAttribute('aria-current', 'true');
+    else link.removeAttribute('aria-current');
+  }
   let visible = 0;
   for (const row of rows) {
     row.element.hidden = !row.text.includes(query) || (!!severity.value && row.severity !== severity.value) ||
       (!!rule.value && row.rule !== rule.value);
     if (!row.element.hidden) visible++;
   }
-  document.querySelector('#count').textContent = visible + ' of ' + rows.length + ' findings';
+  document.querySelector('#count').textContent = visible + ' of ' + rows.length + (rows.length === 1 ? ' finding' : ' findings');
   document.querySelector('#reset').disabled = !(search.value || severity.value || rule.value);
   if (save) {
     const values = new URLSearchParams();
@@ -987,11 +1121,11 @@ document.querySelector('#rule-counts')?.addEventListener('click', event => {
   const value = event.target.closest('button')?.dataset.rule;
   if (value) { rule.value = value; filter(); }
 });
-document.querySelectorAll('[data-severity-link]').forEach(link => link.addEventListener('click', event => {
+document.querySelectorAll('.jump a').forEach(link => link.addEventListener('click', event => {
     event.preventDefault();
     search.value = '';
     rule.value = '';
-    severity.value = link.dataset.severityLink;
+    severity.value = link.dataset.severityLink || '';
     filter();
     search.focus({preventScroll:true});
     document.getElementById('all-findings').scrollIntoView();

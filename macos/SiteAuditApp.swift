@@ -67,7 +67,19 @@ struct SiteAuditApplication: App {
     var body: some Scene {
         Window("Site Audit", id: "workspace") {
             WorkspaceView(workspace: workspace)
+                .disabled(workspace.restartingForUpdate)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if updates.progress != nil {
+                        UpdateProgressRow(updates: updates)
+                            .padding(.horizontal, 16).padding(.vertical, 8)
+                            .background(.bar)
+                    }
+                }
                 .task {
+                    updates.busy = { [weak workspace] in
+                        workspace?.phase.isBusy == true || workspace?.exportCandidate != nil
+                    }
+                    updates.holdForRelaunch = { [weak workspace] in workspace?.restartingForUpdate = $0 }
                     appDelegate.attach(workspace) { openWindow(id: "workspace") }
                 }
                 .task { await updates.scheduledChecks() }
@@ -85,7 +97,7 @@ struct SiteAuditApplication: App {
         .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
-                Button("Check for Updates…") { updates.checkNow() }
+                Button(updates.hasSignedChannel ? "Check and Install Updates" : "Check for Updates…") { updates.checkNow() }
                     .disabled(updates.checking)
                 if let version = updates.version {
                     Button("Download Site Audit \(version)…") { updates.openReleases() }
@@ -219,7 +231,7 @@ struct WorkspaceView: View {
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 190, ideal: 222, max: 310)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 252, max: 380)
         } detail: {
             VStack(spacing: 0) {
                 detail.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -323,28 +335,29 @@ struct WorkspaceView: View {
             if !workspace.filteredRecords.isEmpty {
                 Section("History") {
                     ForEach(historyGroups) { group in
-                        HStack(spacing: 6) {
-                            Label {
-                                Text(group.name).lineLimit(1)
-                            } icon: {
+                        let expanded = historyExpansion(group.id)
+                        Button {
+                            workspace.selection = .history(group.id)
+                            expanded.wrappedValue.toggle()
+                        } label: {
+                            HStack(spacing: 7) {
                                 SiteBadge(store: workspace.favicons, target: URL(string: group.id))
+                                Text(group.name).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 2)
+                                Text(group.reports.count, format: .number)
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                if workspace.search.isEmpty {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption.weight(.semibold))
+                                        .rotationEffect(.degrees(expanded.wrappedValue ? 90 : 0))
+                                }
                             }
-                            Spacer(minLength: 4)
-                            Text(group.reports.count, format: .number)
-                                .monospacedDigit().foregroundStyle(.secondary)
-                            let expanded = historyExpansion(group.id)
-                            Button {
-                                expanded.wrappedValue.toggle()
-                            } label: {
-                                Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .frame(width: 19, height: 22)
-                            }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(expanded.wrappedValue ? "Collapse scans" : "Expand scans")
-                            .disabled(!workspace.search.isEmpty)
+                            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+                        .help(group.name)
+                        .accessibilityValue(workspace.search.isEmpty && !expanded.wrappedValue ? "Collapsed" : "Expanded")
                         .tag(SidebarSelection.history(group.id))
                         if historyExpansion(group.id).wrappedValue {
                             ForEach(group.reports) { report in
@@ -624,11 +637,12 @@ struct ReportDetail: View {
 
     private var scanActions: some View {
         HStack(spacing: 8) {
-            compareButton
+            compareButton.fixedSize()
             ScheduleMenu(schedule: workspace.savedSite(for: report)?.schedule,
                          denied: workspace.scheduledNotificationDenied) {
                 workspace.setSchedule($0, for: report)
             }
+            .fixedSize()
             Button("Run Again", systemImage: "arrow.clockwise") {
                 if let site = workspace.selectedSite { workspace.startSavedSite(site) }
                 else { workspace.rescan(report) }
@@ -648,11 +662,15 @@ struct ReportDetail: View {
             HStack(spacing: 10) {
                 let summary = report.snapshot.summary
                 if summary.isEmpty { Label("No findings", systemImage: "checkmark.circle") }
-                Text("\(summary.pageHTTPChecks) HTTP")
+                Text("\(summary.pageHTTPChecks) HTTP checks")
                     .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
                 Text("\(summary.browserChecks) browser checks")
                     .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
-                if !report.snapshot.coverageComplete { Label("Limited coverage", systemImage: "exclamationmark.triangle") }
+                if !report.snapshot.coverageComplete {
+                    Label("Limited coverage", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .help("Some checks could not finish. Review the findings for skipped pages and timeouts.")
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)

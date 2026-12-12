@@ -36,6 +36,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var qualityPages: Int? = nil
     var cruxFieldData: Bool? = nil
     var pageSpeed: String? = nil
+    var pageSpeedPages: Int? = nil
     var copyStyle: String? = nil
     var webDrivers: String? = nil
     var qualityDateFormat: String? = nil
@@ -107,7 +108,9 @@ struct ScanOptions: Codable, Equatable, Sendable {
                 if let format = qualityDateFormat, !format.isEmpty { result += ["--date-format", format] }
                 if let dictionary = typoDictionary, !dictionary.isEmpty { result += ["--typo-dictionary", dictionary] }
             }
-            if let pageSpeed, !pageSpeed.isEmpty { result += ["--pagespeed", pageSpeed] }
+            if let pageSpeed, !pageSpeed.isEmpty {
+                result += ["--pagespeed", pageSpeed, "--pagespeed-pages", String(max(1, min(pageSpeedPages ?? 1, 20)))]
+            }
             if deliveryHeaders == true { result += ["--delivery"] }
             if diagnostics { result += ["--diagnose"] }
             if requireIndexable { result += ["--expect-indexable"] }
@@ -284,7 +287,7 @@ enum AppError: LocalizedError {
         case .browserMissing: "Pick an installed Chromium browser in Settings → General → Browser."
         case .missingProperty: "Enter the Search Console property for this site."
         case .missingToken: "Save a read-only Search Console access token in Settings."
-        case .invalidToken: "Paste a valid access token without whitespace."
+        case .invalidToken: "Check the key or token for missing characters and spaces."
         case .needsPrevious: "Choose an earlier report for the same URL."
         case let .processFailed(message): message
         case .launchFailed: "The audit engine could not be started."
