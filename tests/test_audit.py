@@ -582,9 +582,16 @@ class AuditTest(unittest.TestCase):
             nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", view)[1]
             probe = """<script nonce="NONCE">
             window.addEventListener('load', () => {
+                if (document.querySelectorAll('.priority').length !== 3 ||
+                    !document.querySelector('.report-nav a[href="#pages"]') ||
+                    !document.querySelectorAll('.priority')[1].textContent.includes('2 URLs')) return;
                 const shown = () => [...document.querySelectorAll('#findings > details:not([hidden])')]
                     .map(el => el.id).join(',');
                 const first = () => document.querySelector('#matrix tbody a').textContent;
+                const topic = document.querySelector('#topic');
+                topic.value = 'Caching';
+                topic.dispatchEvent(new Event('change'));
+                if (shown() !== 'finding-3' || !location.hash.includes('topic=Caching')) return;
                 if (first() !== '/base-extra') return;
                 document.querySelector('#matrix [data-sort]').click();
                 if (first() !== '/base') return;
@@ -873,10 +880,13 @@ class AuditTest(unittest.TestCase):
             self.assertIn("0/1 CLS ≤ 0.03", view)
             self.assertIn("href='#page-1'", view)
             self.assertIn("Review first", view)
+            self.assertIn("Target ≤ 1800 ms", view)
+            self.assertIn("Target ≤ 0.03", view)
+            self.assertIn("−35 points", view)
             self.assertIn("Security basics <span class=badge>Not measured", view)
             self.assertIn("3 need attention</span>", view)
             self.assertIn("4 checked</span>", view)
-            cards = view.split("<div class=score-cards>", 1)[1].split("<dl class=finding-meta>", 1)[0]
+            cards = view.split("<div class=score-cards>", 1)[1].split("<div class=metrics>", 1)[0]
             self.assertIn(f"stroke-dasharray='{audit['lab']['score']} 100'", cards)
             self.assertNotIn("stroke-width=3/>", cards)
             self.assertNotIn(" · ", view)

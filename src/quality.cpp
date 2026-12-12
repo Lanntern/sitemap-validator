@@ -1,3 +1,4 @@
+#include "lab_metrics.hpp"
 #include "audit.hpp"
 
 #include <curl/curl.h>
@@ -180,22 +181,15 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
 }
 
 int timing(const Url& page, const Value& rendered, Value& result, Report& report) {
-    struct Metric { const char* key; const char* label; double warning, error; const char* guidance; };
-    const Metric metrics[] = {
-        {"ttfb_ms", "Time to first byte", 500, 800, "Check origin latency, edge cache hits and redirect chains."},
-        {"lcp_ms", "Largest contentful paint", 1800, 2500, "Make the main content discoverable in the initial response and prioritize its image or font."},
-        {"cls", "Cumulative layout shift", .03, .10, "Reserve space for images, embeds and late-rendered content. Check font fallback sizing."},
-        {"blocking_ms", "Observed main-thread blocking", 100, 200, "Use a browser performance trace to locate long tasks. Split or defer expensive JavaScript."},
-    };
     int penalty = 0, observed = 0;
-    for (const auto& metric : metrics) {
+    for (const auto& metric : lab::metrics) {
         const auto& value = rendered[metric.key];
         result[metric.key] = value;
         if (!value.isNumeric()) continue;
         ++observed;
         if (value.asDouble() <= metric.warning) continue;
         const bool error = value.asDouble() > metric.error;
-        penalty += error ? 35 : 16;
+        penalty += metric.deduction(value.asDouble());
         Value evidence;
         evidence["metric"] = metric.label;
         evidence["value"] = value;

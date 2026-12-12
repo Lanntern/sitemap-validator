@@ -1,3 +1,4 @@
+#include "lab_metrics.hpp"
 #include "audit.hpp"
 #include "win_process.hpp"
 #ifndef _WIN32
@@ -342,7 +343,7 @@ std::vector<FindingGroup> group_findings(const Report& report) {
     return groups;
 }
 
-void audit_overview(std::ostream& out, const Report& report, const std::vector<FindingGroup>& groups) {
+void audit_overview(std::ostream& out, const Report& report, const std::vector<FindingGroup>& groups, const string& origin) {
     AuditRing performance{"Performance"}, cache{"Caching"}, accessibility{"Accessibility"}, style{"Visual style"};
     unsigned index = 0, stable = 0, layouts = 0, worst = 0;
     double peak = -1;
@@ -377,12 +378,16 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
     if (index || documents) {
         for (const auto& item : {performance, cache, accessibility, style})
             score_ring(out, item.label, item.measured, item.score, "page-" + std::to_string(item.page),
-                 item.measured > 1 ? "Lowest of " + std::to_string(item.measured) : "");
+                 item.measured && item.measured < index ? std::to_string(item.measured) + " of " + std::to_string(index) : "");
         score_ring(out, "Stability", layouts, layouts ? 100 * stable / layouts : 0, "page-" + std::to_string(worst),
              std::to_string(stable) + "/" + std::to_string(layouts) + " CLS ≤ 0.03");
         score_ring(out, "Security basics", documents, documents ? 25 * (secure + csp + framing + mime) / documents : 0,
              "controls", std::to_string(documents) + (documents == 1 ? " document" : " documents"));
-        out << "</div><details id=controls><summary>How scores are measured</summary>"
+        out << "</div>";
+        if (index > 1)
+            out << "<p class=muted>Performance, caching, accessibility and visual style show the lowest measured score across "
+                << index << " browser samples.</p>";
+        out << "<details id=controls><summary>How scores are measured</summary>"
                "<p>Open a score to inspect the weakest measured sample. Stability is the percentage of browser samples "
                "within the layout shift budget. Run a browser scan with quality checks for performance and caching, "
                "axe for accessibility and deep checks for visual style.</p>";
@@ -395,7 +400,6 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
     } else out << "</div>";
     if (!report.findings.empty()) {
         std::map<string, unsigned> totals;
-        const size_t first = groups.front().first;
         for (const auto& group : groups) ++totals[report.findings[group.first].severity];
         out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(groups.size())) << "</a>";
         for (const auto* severity : {"error", "warning", "info"})
@@ -404,8 +408,22 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
                     << severity_label(severity) << badge(std::to_string(totals[severity])) << "</a>";
         const auto changed = std::count_if(groups.begin(), groups.end(), [](const auto& g) { return g.regression; });
         if (changed) out << "<a href='#all-findings' data-changed>New or worse" << badge(std::to_string(changed)) << "</a>";
-        out << "</nav><a class=priority href='#finding-" << first << "'><strong>Review first</strong> "
-            << escape(report.findings[first].message) << "</a>";
+        out << "</nav>";
+        unsigned shown = 0;
+        for (const auto& group : groups) {
+            const auto& issue = report.findings[group.first];
+            if (issue.severity == "info" || shown == 3) break;
+            if (!shown++) out << "<h2>Review first</h2>";
+            out << "<a class=priority href='#finding-" << group.first << "'><span class="
+                << (issue.severity == "error" ? "critical" : "caution") << ">" << severity_label(issue.severity)
+                << "</span><span><strong>" << escape(issue.message) << "</strong>";
+            if (const auto fix = next_step(issue); !fix.empty() && fix != issue.message)
+                out << "<span class=hint>" << escape(fix) << "</span>";
+            out << "</span><span>";
+            if (group.urls.size() > 1) out << group.urls.size() << " URLs";
+            else if (!group.urls.empty()) out << escape(visible_address(group.urls.begin()->first, origin));
+            out << "</span></a>";
+        }
     }
     out << "</section>";
 }
@@ -434,8 +452,6 @@ table{width:100%;border-collapse:collapse;text-align:left}
 .filters{display:flex;flex-wrap:wrap;gap:.45rem;align-items:end}
 .filters label{min-width:0}
 .filters input,.filters select{box-sizing:border-box;max-width:min(100%,36rem)}
-.rule-list{display:flex;flex-wrap:wrap;gap:.4rem;padding:0;list-style:none}
-.rule-list button{font:inherit;text-align:left;overflow-wrap:anywhere}
 [hidden]{display:none!important}
 @media (max-width:38rem){body{margin:1rem auto;padding:0 .8rem}h1{font-size:2rem}th,td{padding:.45rem}}
 th,td{padding:.75rem;border-bottom:1px solid GrayText;vertical-align:top}
@@ -544,6 +560,21 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 .page-actions{display:flex;align-items:center;gap:1rem;font-size:.85rem;margin-bottom:.7rem}
 .filters .changes-only{display:flex;gap:.45rem;align-items:center;padding:.5rem 0}
 .filters .changes-only input{width:auto;margin:0}
+.report-nav{position:sticky;top:0;z-index:5;display:flex;overflow:auto;background:Canvas;border-bottom:1px solid var(--line);margin-bottom:1rem}
+.report-nav a{white-space:nowrap;padding:.65rem .8rem;text-decoration:none;color:CanvasText;font-weight:550}
+.report-nav a:hover,.report-nav a:focus-visible{background:var(--wash);color:var(--link);outline-offset:-3px}
+html{scroll-padding-top:3.5rem}
+.priority{display:grid;grid-template-columns:5rem minmax(0,1fr) minmax(0,24%);gap:.65rem;margin:.35rem 0}
+.priority>span:last-child{text-align:right}
+.hint{display:block;color:CanvasText;font-size:.9rem;font-weight:400;margin-top:.25rem;text-align:left}
+.critical{color:var(--fail)}.caution{color:var(--review)}
+.metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;margin:1.2rem 0}
+.metrics>div{border-top:1px solid var(--line);padding:.6rem 0;overflow-wrap:anywhere}
+.metrics>div>span:first-child{display:block;font-weight:550}
+.metrics strong{font-size:1.3rem;font-variant-numeric:tabular-nums}
+.metrics small,.metrics b{display:inline-block;margin-left:.7rem}
+@media(max-width:42rem){.metrics,.priority{grid-template-columns:1fr}.priority>span:last-child{text-align:left}}
+@media print{.report-nav,.priority{display:none}}
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
         << escape(report.target) << "</code></p><p><span class=badge>" << report.discovered << " unique URLs</span> <span class=badge>"
@@ -556,6 +587,20 @@ fill=none stroke=currentColor stroke-width=2><rect x=8 y=8 width=12 height=13 rx
 Copy Findings for Agent</button> <span id=copy-status role=status></span></p><textarea id=agent-findings hidden readonly
 aria-label="Findings for an agent">)HTML" << escape(agent_findings(report)) << R"HTML(</textarea>
 <script nonce=")HTML" << nonce << R"HTML(">
+document.addEventListener('DOMContentLoaded', () => {
+    const nav = document.createElement('nav');
+    nav.className = 'report-nav';
+    nav.setAttribute('aria-label', 'Report sections');
+    for (const [id,label] of [['overview','Overview'],['all-findings','Findings'],['pages','Pages'],
+            ['lab','Page details'],['setup','Site setup'],['comparison','Changes']]) {
+        if (!document.getElementById(id)) continue;
+        const link = document.createElement('a');
+        link.href = '#' + id;
+        link.textContent = label;
+        nav.append(link);
+    }
+    if (nav.childElementCount > 1) document.querySelector('main > header').after(nav);
+});
 document.addEventListener('DOMContentLoaded', () => {
     const panel = document.createElement('div');
     panel.className = 'asset-popover';
@@ -651,7 +696,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
 </script>)HTML";
     out << "</header>";
     const auto groups = group_findings(report);
-    audit_overview(out, report, groups);
+    audit_overview(out, report, groups, origin);
     const auto& psi = report.diagnostics["pagespeed"];
     if (psi.isObject()) {
         std::set<string> notices;
@@ -803,8 +848,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         const auto& quality = page["quality"];
         if (!quality.isObject()) continue;
         if (!quality_visible) {
-            out << "<h2>Strict page audit</h2><p class=muted>Cold browser navigation. Scores use strict local budgets. "
-                   "Automated accessibility results can require manual review.</p>";
+            out << "<h2 id=lab>Page details</h2>";
             quality_visible = true;
         }
         out << "<section><h3 id=page-" << browser_index << ">";
@@ -822,14 +866,36 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         score_card("Automated accessibility", quality["accessibility"]["score"]);
         const auto& frontend = page["frontend"].isObject() ? page["frontend"] : page["deep"]["observations"]["frontend"];
         if (frontend.isObject()) score_card("Visual style", frontend["visual_style"]["score"]);
-        out << "</div><dl class=finding-meta>";
-        for (const auto& [key, label] : std::map<string,string>{{"lcp_ms", "LCP"}, {"cls", "CLS"},
-                {"ttfb_ms", "TTFB"}, {"blocking_ms", "Observed blocking"}}) {
-            const auto& metric = quality["lab"][key];
-            if (metric.isNumeric()) out << "<dt>" << label << "</dt><dd>" << metric.asDouble()
-                                        << (key == "cls" ? "" : " ms") << "</dd>";
+        out << "</div><div class=metrics>";
+        const auto& timings = quality["lab"];
+        int total = 0;
+        bool complete = timings["score"].isNumeric();
+        for (const auto& metric : lab::metrics) {
+            const auto& value = timings[metric.key];
+            if (!value.isNumeric()) complete = false;
+            else total += metric.deduction(value.asDouble());
         }
-        out << "</dl>";
+        const bool explain = complete && timings["score"].asDouble() == std::max(0, 100 - total);
+        for (const auto& metric : lab::metrics) {
+            const auto& value = timings[metric.key];
+            const auto unit = std::string_view(metric.key) == "cls" ? "" : " ms";
+            out << "<div><span>" << metric.label << "</span>";
+            if (!value.isNumeric()) {
+                out << badge("Not measured") << "</div>";
+                continue;
+            }
+            const auto loss = metric.deduction(value.asDouble());
+            out << "<strong class=" << (value.asDouble() > metric.error ? "critical" : loss ? "caution" : "normal")
+                << ">" << value.asDouble() << unit << "</strong><small>Target ≤ " << metric.warning << unit << "</small>";
+            if (loss) {
+                if (explain) out << "<b>−" << loss << " points</b>";
+                else out << "<b>Over target</b>";
+                out << "<span class=hint>" << metric.guidance << "</span>";
+            }
+            out << "</div>";
+        }
+        out << "</div>";
+        if (explain && total > 100) out << "<small>Performance scores stop at zero.</small>";
         const auto& deep = page["deep"];
         if (!deep.isObject() && frontend.isObject()) {
             out << "<details><summary>CSS design tokens and DOM complexity</summary>";
@@ -938,7 +1004,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << "</section>";
     }
     if (setup.isObject()) {
-        out << "<section><h2>Site setup</h2><p>";
+        out << "<section id=setup><h2>Site setup</h2><p>";
         report_url(out, setup["page"].asString(), origin);
         out << badge(setup["status"].asString()) << "</p>";
         if (!setup["assets"].empty()) {
@@ -1039,7 +1105,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
     }
     if (!report.baseline.isNull()) {
-        out << "<h2>Baseline comparison</h2><p><span class=badge>" << report.baseline["new"].size() << " new</span> <span class=badge>"
+        out << "<h2 id=comparison>Baseline comparison</h2><p><span class=badge>" << report.baseline["new"].size() << " new</span> <span class=badge>"
             << report.baseline["escalated"].size() << " escalated</span> <span class=badge>" << report.baseline["recurring"].size()
             << " recurring</span> <span class=badge>" << report.baseline["fixed"].size() << " fixed</span> <span class=badge>"
             << report.baseline["unverified"].size() << " unverified</span></p>";
@@ -1068,13 +1134,11 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
     }
     std::map<string, unsigned> counts;
     for (const auto& group : groups) ++counts[report.findings[group.first].code];
-    out << "<h2 id=all-findings>Findings</h2><details><summary>What the severity labels mean</summary>"
-           "<p><strong>Error</strong> usually needs a fix or investigation first. "
-           "<strong>Warning</strong> needs review against the site's intended behavior. "
-           "<strong>Info</strong> records an observation or scan limit.</p></details><div class=filters>"
+    out << "<h2 id=all-findings>Findings</h2><div class=filters>"
            "<label>Search <input id=search type=search></label>"
            "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
            "<option>warning</option><option>info</option></select></label>"
+           "<label hidden>Category <select id=topic><option value=''>All</option></select></label>"
            "<label>Rule <select id=rule><option value=''>All</option>";
     for (const auto& [code, total] : counts)
         out << "<option value=\"" << escape(code) << "\">" << escape(code) << " (" << total << ")</option>";
@@ -1095,13 +1159,6 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << "<label class=changes-only><input type=checkbox id=changed> New or worse</label>";
     out << "<button id=reset type=button>Clear filters</button></div>";
     if (ordered.size() > 1) out << "<p><a href='#pages'>Back to pages</a></p>";
-    if (!counts.empty()) {
-        out << "<details><summary>Counts by rule</summary><ul class=rule-list id=rule-counts>";
-        for (const auto& [code, total] : counts)
-            out << "<li><button type=button data-rule=\"" << escape(code) << "\">" << escape(code)
-                << badge(std::to_string(total)) << "</button></li>";
-        out << "</ul></details>";
-    }
     out << "<p role=status id=count>" << groups.size() << (groups.size() == 1 ? " finding" : " findings") << "</p><section id=findings>";
     for (const auto& group : groups) {
         const auto i = group.first;
@@ -1173,10 +1230,29 @@ const changed = document.querySelector('#changed');
 const rows = [...document.querySelectorAll('#findings > details')].map(element => ({
   element, regression: !!element.querySelector('[data-regression]'), text: element.textContent.toLowerCase(), severity: element.dataset.severity, rule: element.dataset.rule
 }));
+const topic = document.querySelector('#topic');
+const categories = new Map([
+    ['Performance', 'performance'], ['Caching', 'cache'], ['Accessibility', 'a11y'],
+    ['Design and DOM', 'css dom'], ['Content', 'copy'], ['Security headers', 'headers'],
+    ['HTTP', 'http fetch'], ['Site setup', 'setup'], ['Browser', 'browser scenario cross_browser'],
+    ['Search and discovery', 'seo sitemap lastmod hreflang discovery robots llms search_console url html image news video']
+].flatMap(([label, prefixes]) => prefixes.split(' ').map(prefix => [prefix,label])));
+const category = code => categories.get(code.split('.')[0]) || 'Other';
+const topics = new Map();
+for (const row of rows) {
+    row.topic = category(row.rule);
+    topics.set(row.topic, (topics.get(row.topic) || 0) + 1);
+}
+if (topics.size > 1) {
+    topic.parentElement.hidden = false;
+    for (const [label,total] of [...topics].sort()) topic.add(new Option(label + ' (' + total + ')', label));
+}
 function restore() {
   const values = new URLSearchParams(location.hash.slice(1));
   search.value = values.get('q') || '';
   severity.value = values.get('severity') || '';
+  topic.value = values.get('topic') || '';
+  if (topic.selectedIndex < 0) topic.selectedIndex = 0;
   rule.value = values.get('rule') || '';
   if (pages) pages.value = values.get('page') || '';
   if (changed) changed.checked = values.has('changed');
@@ -1185,38 +1261,42 @@ function restore() {
   if (rule.selectedIndex < 0) rule.selectedIndex = 0;
 }
 function filter(save = true) {
+  for (const option of rule.options)
+    option.hidden = !!(topic.value && option.value && category(option.value) !== topic.value);
+  if (rule.selectedOptions[0]?.hidden) rule.value = '';
   const query = search.value.trim().toLowerCase();
   const changesOnly = !!changed?.checked;
   const ids = pages?.selectedOptions[0]?.dataset[changesOnly ? 'changes' : 'ids'];
   const allowed = ids === undefined ? null : new Set(ids.trim().split(' '));
   for (const link of document.querySelectorAll('.jump a')) {
-    const selected = !query && !rule.value && !allowed && link.hasAttribute('data-changed') === changesOnly && (link.dataset.severityLink || '') === severity.value;
+    const selected = !query && !topic.value && !rule.value && !allowed && link.hasAttribute('data-changed') === changesOnly && (link.dataset.severityLink || '') === severity.value;
     if (selected) link.setAttribute('aria-current', 'true');
     else link.removeAttribute('aria-current');
   }
   let visible = 0;
   for (const row of rows) {
-    row.element.hidden = (changesOnly && !row.regression) ||
+    row.element.hidden = (!!topic.value && row.topic !== topic.value) || (changesOnly && !row.regression) ||
       (!!allowed && !allowed.has(row.element.id.slice(8))) || !row.text.includes(query) || (!!severity.value && row.severity !== severity.value) ||
       (!!rule.value && row.rule !== rule.value);
     if (!row.element.hidden) visible++;
   }
   document.querySelector('#count').textContent = visible ? visible + ' of ' + rows.length +
     (rows.length === 1 ? ' finding' : ' findings') : 'No matches. Clear filters to see all findings.';
-  document.querySelector('#reset').disabled = !(search.value || severity.value || rule.value || allowed || changesOnly);
+  document.querySelector('#reset').disabled = !(search.value || topic.value || severity.value || rule.value || allowed || changesOnly);
   if (save) {
     const values = new URLSearchParams();
     if (pages?.value) values.set('page', pages.value);
     if (changesOnly) values.set('changed', '1');
     if (search.value) values.set('q', search.value);
     if (severity.value) values.set('severity', severity.value);
+    if (topic.value) values.set('topic', topic.value);
     if (rule.value) values.set('rule', rule.value);
     try { history.replaceState(null, '', values.size ? '#' + values.toString() : location.pathname); }
     catch { /* Local file URL policies vary. Filtering remains usable. */ }
   }
 }
 document.querySelector('#reset').addEventListener('click', () => {
-  search.value = severity.value = rule.value = '';
+  search.value = topic.value = severity.value = rule.value = '';
   if (pages) pages.value = '';
   if (changed) changed.checked = false;
   filter();
@@ -1239,7 +1319,7 @@ function reveal() {
 }
 reveal();
 window.addEventListener('hashchange', () => {
-  if (/^#(page-\d+|pages|controls|overview)$/.test(location.hash)) return;
+  if (/^#(page-\d+|pages|controls|overview|lab|setup|comparison|all-findings)$/.test(location.hash)) return;
   restore(); filter(false); reveal();
 });
 pages?.addEventListener('change', () => filter());
@@ -1247,13 +1327,10 @@ changed?.addEventListener('change', () => filter());
 search.addEventListener('input', () => filter());
 severity.addEventListener('change', () => filter());
 rule.addEventListener('change', () => filter());
-document.querySelector('#rule-counts')?.addEventListener('click', event => {
-  const value = event.target.closest('button')?.dataset.rule;
-  if (value) { rule.value = value; filter(); }
-});
+topic.addEventListener('change', () => { rule.value = ''; filter(); });
 document.querySelectorAll('.jump a, button[data-page]').forEach(link => link.addEventListener('click', event => {
     event.preventDefault();
-    search.value = '';
+    search.value = topic.value = '';
     rule.value = '';
     severity.value = link.dataset.severityLink || '';
     if (pages) pages.value = link.dataset.page || '';
