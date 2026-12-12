@@ -66,11 +66,22 @@ struct AuditOptionsView: View {
             }
         }
         Section {
-            DisclosureGroup("Advanced", isExpanded: Binding {
-                advanced
-            } set: { value in
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { advanced = value }
-            }) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { advanced.toggle() }
+            } label: {
+                HStack {
+                    Text("Advanced")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(advanced ? 90 : 0))
+                }
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(advanced ? "Expanded" : "Collapsed")
+            if advanced {
                 if options.mode.supportsBrowser {
                     Picker("Google PageSpeed", selection: Binding(
                         get: { options.pageSpeed ?? "" },
@@ -81,7 +92,15 @@ struct AuditOptionsView: View {
                         Text("Desktop").tag("desktop")
                         Text("Mobile and desktop").tag("both")
                     }
-                    .help("Sends up to three public page URLs to Google for Lighthouse scoring.")
+                    if let mode = options.pageSpeed, !mode.isEmpty {
+                        let count = max(1, min(20, options.pageSpeedPages ?? 1))
+                        Stepper("Page limit: \(count)", value: Binding(
+                            get: { count }, set: { options.pageSpeedPages = $0 }
+                        ), in: 1...20)
+                        let requests = count * (mode == "both" ? 2 : 1)
+                        Text("Sends public URLs to Google. API request limit per scan: \(requests). Add a key in Settings → General for frequent scans.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     Toggle("Audit security and cache headers", isOn: Binding(
                         get: { options.deliveryHeaders == true },
                         set: { options.deliveryHeaders = $0 ? true : nil }
@@ -185,6 +204,43 @@ struct AuditOptionsView: View {
     }
 }
 
+private struct APIKeyEditor: View {
+    let credential: AuditKeychain.Credential
+    @State private var key = ""
+    @State private var stored = false
+    @State private var failure: String?
+
+    private var trimmed: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        SecureField(stored ? "Replace API key" : "API key", text: $key)
+            .task { update {} }
+        HStack {
+            Button(stored ? "Replace Key" : "Save in Keychain") {
+                update {
+                    try AuditKeychain.save(trimmed, for: credential)
+                    key = ""
+                }
+            }
+            .disabled(trimmed.isEmpty)
+            if stored {
+                Button("Remove Key", role: .destructive) {
+                    update { try AuditKeychain.remove(credential); key = "" }
+                }
+            }
+        }
+        if let failure { Text(failure).foregroundStyle(.red) }
+    }
+
+    private func update(_ action: () throws -> Void) {
+        do {
+            try action()
+            stored = try AuditKeychain.exists(credential)
+            failure = nil
+        } catch { failure = error.localizedDescription }
+    }
+}
+
 struct ApplicationSettings: View {
     @ObservedObject var workspace: Workspace
     @ObservedObject var updates: AppUpdates
@@ -195,9 +251,6 @@ struct ApplicationSettings: View {
     @State private var token = ""
     @State private var tokenStored = false
     @State private var tokenStatus: String?
-    @State private var cruxKey = ""
-    @State private var cruxKeyStored = false
-    @State private var cruxStatus: String?
     @State private var requestingNotifications = false
     @State private var browserSelectionError: String?
 
@@ -291,19 +344,12 @@ struct ApplicationSettings: View {
                     }
                     if let tokenStatus { Text(tokenStatus).foregroundStyle(.secondary) }
                 }
+                Section("PageSpeed Insights") {
+                    APIKeyEditor(credential: .pageSpeed)
+                    Link("Get a PageSpeed API key", destination: URL(string: "https://developers.google.com/speed/docs/insights/v5/get-started")!)
+                }
                 Section("Chrome UX Report") {
-                    SecureField("API key", text: $cruxKey)
-                    HStack {
-                        Button(cruxKeyStored ? "Replace Key" : "Save in Keychain") {
-                            updateCruxKey { try AuditKeychain.save(cruxKey.trimmingCharacters(in: .whitespacesAndNewlines), for: .crux) }
-                            cruxKey = ""
-                        }
-                        .disabled(cruxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        if cruxKeyStored {
-                            Button("Remove Key", role: .destructive) { updateCruxKey { try AuditKeychain.remove(.crux) } }
-                        }
-                    }
-                    if let cruxStatus { Text(cruxStatus).foregroundStyle(.secondary) }
+                    APIKeyEditor(credential: .crux)
                 }
                 Section("Reports") {
                     Button("Show Report Folder in Finder", systemImage: "folder") {
@@ -315,7 +361,6 @@ struct ApplicationSettings: View {
             .tabItem { Label("General", systemImage: "gearshape") }
             .task {
                 keychainAction {}
-                updateCruxKey {}
             }
             Form {
                 let app = Bundle.main.bundleURL
@@ -329,10 +374,13 @@ struct ApplicationSettings: View {
                         NSWorkspace.shared.activateFileViewerSelecting([app])
                     }
                 }
-                Button("Check for Updates…") { updates.checkNow() }
+                Button(updates.hasSignedChannel ? "Check and Install Updates" : "Check for Updates…") { updates.checkNow() }
                     .disabled(updates.checking)
                 if updates.hasSignedChannel {
-                    Toggle("Install updates automatically", isOn: $updates.automaticallyInstall)
+                    if updates.progress != nil { UpdateProgressRow(updates: updates) }
+                    Text("Manual checks install available updates and restart Site Audit when your work finishes.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Toggle("Download scheduled updates automatically", isOn: $updates.automaticallyInstall)
                 }
                 if let version = updates.version {
                     Button("Download Site Audit \(version)…") { updates.openReleases() }
@@ -360,14 +408,6 @@ struct ApplicationSettings: View {
         } catch { tokenStatus = error.localizedDescription }
     }
 
-    private func updateCruxKey(_ action: () throws -> Void) {
-        do {
-            try action()
-            cruxKeyStored = try AuditKeychain.exists(.crux)
-            cruxStatus = cruxKeyStored ? "Saved in Keychain." : nil
-        } catch { cruxStatus = error.localizedDescription }
-    }
-
     private func selectBrowser() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application, .unixExecutable]
@@ -378,5 +418,20 @@ struct ApplicationSettings: View {
             browserSelectionError = workspace.selectBrowser(url) ?
                 nil : "Choose Chrome for Testing or chrome-headless-shell."
         }
+    }
+}
+
+struct UpdateProgressRow: View {
+    @ObservedObject var updates: AppUpdates
+
+    var body: some View {
+        HStack {
+            if updates.checking { ProgressView().controlSize(.small) }
+            else { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+            Text(updates.progress ?? "").font(.callout)
+            Spacer()
+            if let cancel = updates.cancel { Button("Cancel", action: cancel) }
+        }
+        .accessibilityElement(children: .contain)
     }
 }

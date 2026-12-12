@@ -13,26 +13,56 @@ final class AppUpdates: ObservableObject {
     @Published private(set) var version: String?
     @Published private(set) var checking = false
     @Published var message: String?
+    @Published private(set) var progress: String?
+    @Published private(set) var cancel: (() -> Void)?
+    var busy: (() -> Bool)?
+    var holdForRelaunch: ((Bool) -> Void)?
+
+    fileprivate func setProgress(_ text: String, cancel: (() -> Void)? = nil) {
+        checking = true
+        progress = text
+        self.cancel = cancel
+    }
+
+    fileprivate func finishCheck(_ text: String? = nil) {
+        holdForRelaunch?(false)
+        checking = false
+        cancel = nil
+        progress = text
+        if let text {
+            Task {
+                try? await Task.sleep(for: .seconds(4))
+                if !checking && progress == text { progress = nil }
+            }
+        }
+    }
+
     @Published var automaticallyInstall = false {
         didSet {
             #if canImport(Sparkle)
-            sparkle?.updater.automaticallyDownloadsUpdates = automaticallyInstall
+            sparkle?.automaticallyDownloadsUpdates = automaticallyInstall
             #endif
         }
     }
 
     #if canImport(Sparkle)
-    private let sparkle: SPUStandardUpdaterController?
+    private var sparkle: SPUUpdater?
+    private let driver = UpdateDriver()
     #endif
 
     init() {
         #if canImport(Sparkle)
         if Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") is String,
            Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") is String {
-            sparkle = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
-            automaticallyInstall = sparkle?.updater.automaticallyDownloadsUpdates ?? false
-        } else {
-            sparkle = nil
+            driver.owner = self
+            let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: driver, delegate: nil)
+            do {
+                try updater.start()
+                sparkle = updater
+                automaticallyInstall = updater.automaticallyDownloadsUpdates
+            } catch {
+                message = error.localizedDescription
+            }
         }
         #endif
     }
@@ -57,7 +87,8 @@ final class AppUpdates: ObservableObject {
     func checkNow() {
         #if canImport(Sparkle)
         if let sparkle {
-            sparkle.checkForUpdates(nil)
+            guard !checking, sparkle.canCheckForUpdates else { return }
+            sparkle.checkForUpdates()
             return
         }
         #endif
@@ -106,3 +137,97 @@ final class AppUpdates: ObservableObject {
         }
     }
 }
+
+#if canImport(Sparkle)
+// Only explicit checks opt into an unattended install. Sparkle retains control
+// of scheduled checks, informational releases, signatures and authorization.
+@MainActor
+private final class UpdateDriver: NSObject, SPUUserDriver {
+    private let standard = SPUStandardUserDriver(hostBundle: .main, delegate: nil)
+    weak var owner: AppUpdates?
+    private var manual = false
+    private var generation = 0
+
+    func show(_ request: SPUUpdatePermissionRequest) async -> SUUpdatePermissionResponse {
+        await standard.show(request)
+    }
+
+    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
+        manual = true
+        owner?.setProgress("Checking for updates…", cancel: cancellation)
+    }
+
+    private func ready() async -> SPUUserUpdateChoice {
+        let session = generation
+        while owner?.busy?() == true {
+            owner?.setProgress("Waiting for the current task to finish…")
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return .dismiss }
+            guard generation == session else { return .dismiss }
+        }
+        guard let owner, manual else { return .dismiss }
+        owner.holdForRelaunch?(true)
+        owner.setProgress("Restarting Site Audit…")
+        return .install
+    }
+
+    func showUpdateFound(with item: SUAppcastItem, state: SPUUserUpdateState) async -> SPUUserUpdateChoice {
+        manual = state.userInitiated && !item.isInformationOnlyUpdate
+        guard manual else {
+            owner?.finishCheck()
+            return await standard.showUpdateFound(with: item, state: state)
+        }
+        if state.stage == .installing { return await ready() }
+        owner?.setProgress("Preparing update…")
+        return .install
+    }
+
+    func showUpdateReleaseNotes(with data: SPUDownloadData) {
+        if !manual { standard.showUpdateReleaseNotes(with: data) }
+    }
+    func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {
+        if !manual { standard.showUpdateReleaseNotesFailedToDownloadWithError(error) }
+    }
+    func showUpdateNotFoundWithError(_ error: Error) async {
+        if manual { owner?.finishCheck("You’re up to date.") }
+        else { await standard.showUpdateNotFoundWithError(error) }
+    }
+    func showUpdaterError(_ error: Error) async {
+        if manual { owner?.finishCheck(); owner?.message = error.localizedDescription }
+        else { await standard.showUpdaterError(error) }
+    }
+    func showDownloadInitiated(cancellation: @escaping () -> Void) {
+        if manual { owner?.setProgress("Downloading update…", cancel: cancellation) }
+        else { standard.showDownloadInitiated(cancellation: cancellation) }
+    }
+    func showDownloadDidReceiveExpectedContentLength(_ length: UInt64) {
+        if !manual { standard.showDownloadDidReceiveExpectedContentLength(length) }
+    }
+    func showDownloadDidReceiveData(ofLength length: UInt64) {
+        if !manual { standard.showDownloadDidReceiveData(ofLength: length) }
+    }
+    func showDownloadDidStartExtractingUpdate() {
+        if manual { owner?.setProgress("Extracting update…") }
+        else { standard.showDownloadDidStartExtractingUpdate() }
+    }
+    func showExtractionReceivedProgress(_ progress: Double) {
+        if !manual { standard.showExtractionReceivedProgress(progress) }
+    }
+    func showReadyToInstallAndRelaunch() async -> SPUUserUpdateChoice {
+        if manual { return await ready() }
+        return await standard.showReadyToInstallAndRelaunch()
+    }
+    func showInstallingUpdate(withApplicationTerminated terminated: Bool, retryTerminatingApplication retry: @escaping () -> Void) {
+        if !manual { standard.showInstallingUpdate(withApplicationTerminated: terminated, retryTerminatingApplication: retry) }
+        else if !terminated { owner?.setProgress("Restarting Site Audit…") }
+    }
+    func showUpdateInstalledAndRelaunched(_ relaunched: Bool) async {
+        if !manual { await standard.showUpdateInstalledAndRelaunched(relaunched) }
+    }
+    func dismissUpdateInstallation() {
+        generation += 1
+        if !manual { standard.dismissUpdateInstallation() }
+        if owner?.checking == true { owner?.finishCheck() }
+        manual = false
+    }
+}
+#endif

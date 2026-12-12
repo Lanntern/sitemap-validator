@@ -229,10 +229,13 @@ void audit_site_setup(const Options& options, const Url& url, const std::set<str
         if (address && origins.contains(address->origin) && scheduled.insert(address->absolute).second && urls.size() < 24)
             urls.push_back(*address);
     }
-    const auto responses = fetch_batch(urls, origins, std::min(options.timeout, 8u), 96 * 1024, options.jobs, true, {},
+    const auto responses = fetch_batch(urls, origins, std::min(options.timeout, 8u), 512 * 1024, options.jobs, true, {},
         [&](size_t done) { options.step("site-setup", {}, done, urls.size()); });
     std::map<string, size_t> by_url;
     for (size_t i = 0; i < urls.size(); ++i) by_url.emplace(urls[i].absolute, i);
+    // Store each preview once, even when one image serves several roles.
+    size_t preview_budget = 2 * 1024 * 1024;
+    std::set<string> previewed;
     bool available_icon = false, available_touch = false, maskable = false, pwa192 = false, pwa512 = false;
     for (const auto& asset : assets) {
         Value row = asset.attributes.isObject() ? asset.attributes : Value(Json::objectValue);
@@ -284,9 +287,16 @@ void audit_site_setup(const Options& options, const Url& url, const std::set<str
                                 "The declared icon or screenshot sizes disagree with the image header.",
                                 "List only sizes that the resource actually supplies, or export the missing size.", row);
                         }
-                        if (image.format == "PNG" && !response.truncated && response.body.size() <= 14 * 1024 &&
-                            image.sizes.front().first <= 512 && image.sizes.front().second <= 512 && asset.role != "PWA screenshot")
-                            row["preview_png"] = base64(response.body);
+                        const bool raster = image.format == "PNG" || image.format == "ICO" ||
+                            image.format == "JPEG" || image.format == "WebP" || image.format == "GIF";
+                        if (raster && !response.truncated && response.body.size() <= preview_budget &&
+                            !image.sizes.empty() && std::ranges::all_of(image.sizes, [](const auto& size) {
+                                return size.first && size.second && size.first <= 4096 && size.second <= 4096 &&
+                                       size.first * size.second <= 8'388'608;
+                            }) && previewed.insert(address->absolute).second) {
+                            row[image.format == "PNG" ? "preview_png" : "preview_base64"] = base64(response.body);
+                            preview_budget -= response.body.size();
+                        }
                         if (asset.role == "PWA icon") {
                             auto purpose = " " + member(row, "purpose") + " ";
                             maskable = maskable || purpose.find(" maskable ") != string::npos;

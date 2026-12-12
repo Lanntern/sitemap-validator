@@ -1,3 +1,4 @@
+import base64
 import binascii
 import gzip
 import json
@@ -172,7 +173,7 @@ A brief introduction.
 <link rel="icon" href="/dark-icon.svg" sizes="any" media="(prefers-color-scheme: dark)">
 <link rel="apple-touch-icon" href="/touch-180.png" sizes="180x180">
 <link rel="manifest" href="/test.webmanifest">
-<meta property="og:image" content="/wide-512.png"></head><body>Site</body></html>"""
+<meta property="og:image" content="/social.jpg?v=abc"></head><body>Site</body></html>"""
         elif self.path == "/test.webmanifest":
             content_type = "application/manifest+json"
             body = json.dumps({"name": "Fixture", "short_name": "Test", "description": "A test app",
@@ -183,6 +184,9 @@ A brief introduction.
             dimension = {"/touch-180.png": 180, "/icon-192.png": 192, "/wide-512.png": 512, "/favicon.ico": 16}[self.path]
             content_type = "image/png"
             body = fixture_png(dimension, dimension)
+        elif self.path == "/social.jpg?v=abc":
+            content_type = "image/jpeg"
+            body = base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAGAAwDAREAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAYI/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AjS7ZUAf/2Q==")
         elif self.path == "/browser-icon.ico":
             content_type = "image/x-icon"
             image = fixture_png(16, 16)
@@ -568,7 +572,7 @@ class AuditTest(unittest.TestCase):
                            capture_output=True, check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
             self.assertIn("Baseline comparison", rendered)
-            self.assertIn("No changes in the findings checked", rendered)
+            self.assertIn("No changes.", rendered)
             baseline = directory / "baseline.json"
             original = json.loads(saved.read_text(encoding="utf-8"))
             original["findings"] = []
@@ -598,7 +602,7 @@ class AuditTest(unittest.TestCase):
             saved.write_text(json.dumps(report), encoding="utf-8")
             subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
-            self.assertIn("No findings in the checks that ran.", rendered)
+            self.assertIn("No findings.", rendered)
             self.assertNotIn("id=severity", rendered)
 
     def test_exact_changed_routes_and_xml_error_positions(self):
@@ -663,13 +667,60 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(setup["manifest"]["icon_192"])
             self.assertTrue(setup["manifest"]["icon_512"])
             formats = {item["url"].rsplit("/", 1)[-1]: item["format"] for item in setup["assets"] if "format" in item}
-            self.assertEqual({"browser-icon.ico": "ICO", "dark-icon.svg": "SVG", "favicon.ico": "PNG",
+            self.assertEqual({"social.jpg?v=abc": "JPEG", "browser-icon.ico": "ICO", "dark-icon.svg": "SVG", "favicon.ico": "PNG",
                               "touch-180.png": "PNG", "icon-192.png": "PNG", "wide-512.png": "PNG"}, formats)
             self.assertTrue(any(x["code"] == "setup.favicon_ico_format" for x in report["findings"]))
             page = html.read_text(encoding="utf-8")
             self.assertIn("Site setup", page)
             self.assertIn("data:image/png;base64,", page)
+            self.assertIn("data:image/x-icon;base64,", page)
+            self.assertIn("data:image/jpeg;base64,", page)
+            self.assertIn('href="' + self.base + '/social.jpg?v=abc"', page)
+            self.assertNotIn("data:image/svg+xml;base64,", page)
+            self.assertIn("class=asset-link", page)
+            self.assertIn("pointerenter", page)
+            self.assertIn("focusin", page)
+            self.assertIn("event.key === 'Escape'", page)
+            self.assertEqual(1, sum("preview_png" in row for row in setup["assets"]
+                                    if row["url"].endswith("/wide-512.png")))
             self.assertIn("(prefers-color-scheme: dark)", page)
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for preview interaction")
+    def test_asset_preview_hover_focus_and_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "preview.html"
+            self.audit("--html", str(html), "--fail-on", "never", target="/setup")
+            page = html.read_text(encoding="utf-8")
+            nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", page)[1]
+            probe = """<script nonce="NONCE">
+            window.addEventListener('load', () => {
+                const item = document.querySelector('.asset-link');
+                const panel = document.querySelector('.asset-popover');
+                item.dispatchEvent(new PointerEvent('pointerenter', {pointerType:'mouse'}));
+                if (!panel.offsetWidth || panel.querySelector('img').src !== item.querySelector('img').src) return;
+                item.dispatchEvent(new PointerEvent('pointerleave'));
+                if (!panel.hidden) return;
+                item.querySelector('a').focus({preventScroll:true});
+                if (panel.hidden) return;
+                document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
+                if (!panel.hidden) return;
+                const row = document.querySelector('summary');
+                row.scrollIntoView({block:'center'});
+                const rect = row.getBoundingClientRect();
+                const target = document.elementFromPoint(rect.right - 5, rect.top + rect.height / 2);
+                if (target.closest('summary') !== row) return;
+                target.click();
+                if (!row.parentElement.open) return;
+                target.click();
+                if (!row.parentElement.open) document.body.dataset.previewResult = 'pass';
+            });
+            </script>""".replace("NONCE", nonce)
+            html.write_text(page.replace("</main>", probe + "</main>"), encoding="utf-8")
+            result = subprocess.run([os.environ["SITE_AUDIT_CHROME"], "--headless", "--no-first-run",
+                                     "--disable-background-networking", "--disable-extensions",
+                                     "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri()],
+                                    capture_output=True, text=True, timeout=30, check=True)
+            self.assertIn('data-preview-result="pass"', result.stdout[:20000])
 
     def test_delivery_lint_distinguishes_report_only_csp_and_revalidation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -687,6 +738,43 @@ class AuditTest(unittest.TestCase):
         codes = {item["code"] for item in report["findings"]}
         self.assertTrue({"headers.csp_absent", "headers.csp_report_only_broad_scripts",
                          "headers.framing_policy"}.issubset(codes), codes)
+
+    def test_group_identical_304_findings_without_losing_urls_or_evidence(self):
+        report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
+        paths = ["/operators/", "/tiers/", "/base/", "/codes/"]
+        report["findings"] = [
+            {"severity": "warning", "code": "http.revalidation_headers_missing",
+             "url": self.base + path, "message": "Missing response headers.", "fix": "Preserve headers.",
+             "evidence": {"headers_missing_on_304": [header], "status": 304, "type": "ETag"}}
+            for path, header in [(p, "etag") for p in paths + [paths[0]]] + [("/other/", "vary")]]
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, html = Path(tmp) / "in.json", Path(tmp) / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("All findings <span class=badge>2</span>", view)
+            rows = view.split("<section id=findings>")[1]
+            self.assertEqual(rows.count("Missing response headers."), 2)
+            self.assertEqual(rows.count("Affected URLs"), 1)
+            self.assertIn(">4 URLs</span>", rows)
+            for path in paths:
+                self.assertEqual(rows.count(f'href="{self.base}{path}"'), 1)
+            self.assertIn(">vary<", rows)
+            self.assertIn(">etag<", rows)
+
+    def test_archived_pagespeed_limit_is_one_service_notice(self):
+        report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
+        report.setdefault("diagnostics", {})["pagespeed"] = {"observations": [
+            {"url": self.base, "strategy": strategy, "reason": "PageSpeed returned HTTP 429.", "status": "unavailable"}
+            for strategy in ("desktop", "mobile")]}
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, html = Path(tmp) / "in.json", Path(tmp) / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            view = html.read_text(encoding="utf-8")
+            self.assertEqual(1, view.count("Google limited PageSpeed requests"))
+            self.assertNotIn("PageSpeed returned HTTP", view)
+            self.assertNotIn("Configured checks completed.", view)
 
     def test_agent_handoff_groups_findings_and_escapes_web_content(self):
         report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
@@ -743,7 +831,8 @@ class AuditTest(unittest.TestCase):
             self.assertNotIn("stroke-width=3/>", cards)
             self.assertNotIn(" · ", view)
             self.assertNotIn(">measured</span>", view)
-            self.assertIn("Pass</span> Versioned URL and immutable cache", view)
+            self.assertNotIn(">Pass<", view)
+            self.assertNotIn("Keep the policy", view)
             self.assertIn("no-store prevents storing the asset", view)
             self.assertIn("365 days", view)
             self.assertIn("MMMM D, YYYY", audit["copy"]["date_formats"])
@@ -802,7 +891,7 @@ class AuditTest(unittest.TestCase):
             view = html.read_text(encoding="utf-8")
             self.assertIn("Warm cache revisit", view)
             self.assertIn("Visual style", view)
-            self.assertIn("What’s working", view)
+            self.assertNotIn("What’s working", view)
             self.assertIn("Enhancements to consider", view)
             self.assertLess(steps["frontend"]["visual_style"]["score"], 100)
             self.assertIn("css.design_token_scale", codes)
