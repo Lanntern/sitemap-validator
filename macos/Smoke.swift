@@ -32,6 +32,37 @@ struct MacSmoke {
         try check(try robots.arguments(browserPath: nil) == ["--only", "robots"],
                   "Mode-specific options must not leak")
 
+        let fixtures = root.appendingPathComponent("TestingBrowsers", isDirectory: true)
+        func fakeBrowser(_ name: String, identifier: String) throws -> (URL, URL) {
+            let app = fixtures.appendingPathComponent(name + ".app", isDirectory: true)
+            let contents = app.appendingPathComponent("Contents", isDirectory: true)
+            let binaries = contents.appendingPathComponent("MacOS", isDirectory: true)
+            try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
+            let info: [String: String] = ["CFBundleIdentifier": identifier, "CFBundleExecutable": name,
+                                         "CFBundlePackageType": "APPL"]
+            let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            try plist.write(to: contents.appendingPathComponent("Info.plist"))
+            let executable = binaries.appendingPathComponent(name)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+            return (app, executable)
+        }
+        let (ordinaryApp, ordinary) = try fakeBrowser("Google Chrome", identifier: "com.google.Chrome")
+        let (testApp, browser) = try fakeBrowser("Google Chrome for Testing", identifier: "com.google.chrome.for.testing")
+        try check(Workspace.testingBrowserExecutable(at: ordinaryApp) == nil &&
+                  Workspace.testingBrowserExecutable(at: ordinary) == nil, "Ordinary Chrome was accepted")
+        let browserPath = browser.resolvingSymlinksInPath().path
+        try check(Workspace.testingBrowserExecutable(at: testApp)?.path == browserPath &&
+                  Workspace.testingBrowserExecutable(at: browser)?.path == browserPath, "Chrome for Testing was rejected")
+        let shell = fixtures.appendingPathComponent("chrome-headless-shell")
+        try FileManager.default.copyItem(at: browser, to: shell)
+        try check(Workspace.testingBrowserExecutable(at: shell)?.path == shell.resolvingSymlinksInPath().path,
+                  "Standalone testing binary was rejected")
+        defaults.set(ordinary.path, forKey: "BrowserPath")
+        try check(workspace.configuredBrowser() == nil, "A previously saved ordinary browser was launched")
+        try FileManager.default.removeItem(at: fixtures)
+        defaults.removeObject(forKey: "BrowserPath")
+
         workspace.address = target
         workspace.saveSite(name: "Fixture")
         try check(workspace.sites.count == 1, "Saved site did not persist")

@@ -263,7 +263,7 @@ enum AppError: LocalizedError {
         case .invalidAddress: "Enter an HTTP or HTTPS address without a sign-in or fragment."
         case .invalidReport: "This file is not a supported Site Audit report."
         case .engineMissing: "The audit engine is missing from this copy of Site Audit."
-        case .browserMissing: "Choose an installed Chrome, Chromium, Edge, or Brave browser in Settings."
+        case .browserMissing: "Choose Chrome for Testing or chrome-headless-shell in Settings → General → Browser."
         case .missingProperty: "Enter the Search Console property for this site."
         case .missingToken: "Save a read-only Search Console access token in Settings."
         case .invalidToken: "Paste a valid access token without whitespace."
