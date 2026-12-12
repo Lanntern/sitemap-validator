@@ -635,6 +635,23 @@ class AuditTest(unittest.TestCase):
             self.assertFalse(report["browser_pages"])
             self.assertTrue(any("Download policy rejected" in issue["message"] for issue in report["findings"]))
 
+    def test_page_rings_match_overview_and_show_only_exception_status(self):
+        report = {"schema_version": 1, "summary": {}, "target": self.base, "coverage_complete": True,
+                  "findings": [], "browser_pages": [{"requested_url": self.base + "/base/",
+                  "quality": {"lab": {"score": 30}, "cache": {"score": 92},
+                              "accessibility": {"score": 100}},
+                  "deep": {"observations": {"frontend": {"status": "measured", "visual_style": {"score": 100}},
+                                            "keyboard": {"status": "incomplete"}}}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, html = Path(tmp) / "scores.json", Path(tmp) / "scores.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            view = html.read_text(encoding="utf-8")
+            rings = re.findall(r"<circle class='arc'[^>]*stroke-dasharray='([0-9]+) 100'", view)
+            self.assertEqual(["30", "92", "100", "100"] * 2, rings)
+            self.assertNotIn(">measured<", view)
+            self.assertIn("<span class=badge>incomplete</span>", view)
+
     def test_site_setup_verifies_icon_formats_and_manifest_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             html = Path(tmp) / "setup.html"
@@ -660,7 +677,7 @@ class AuditTest(unittest.TestCase):
             report = self.audit("--only", "sitemap", "--delivery", "--fail-on", "never",
                                 "--html", str(html), target="/delivery.xml")
             view = html.read_text(encoding="utf-8")
-            self.assertIn("Security basics<small>1 document", view)
+            self.assertIn("Security basics <span class=badge>1 document", view)
             self.assertIn("Enforced CSP present 0", view)
             self.assertIn("Framing restriction 0", view)
         page = report["pages"][0]["delivery"]
@@ -718,9 +735,15 @@ class AuditTest(unittest.TestCase):
             self.assertIn("0/1 CLS ≤ 0.03", view)
             self.assertIn("href='#page-1'", view)
             self.assertIn("Review first", view)
-            self.assertIn("Security basics<small>Not measured", view)
-            self.assertIn("3 need attention / 4 checked", view)
-            self.assertIn("Pass · Versioned URL and immutable cache", view)
+            self.assertIn("Security basics <span class=badge>Not measured", view)
+            self.assertIn("3 need attention</span>", view)
+            self.assertIn("4 checked</span>", view)
+            cards = view.split("<div class=score-cards>", 1)[1].split("<dl class=finding-meta>", 1)[0]
+            self.assertIn(f"stroke-dasharray='{audit['lab']['score']} 100'", cards)
+            self.assertNotIn("stroke-width=3/>", cards)
+            self.assertNotIn(" · ", view)
+            self.assertNotIn(">measured</span>", view)
+            self.assertIn("Pass</span> Versioned URL and immutable cache", view)
             self.assertIn("no-store prevents storing the asset", view)
             self.assertIn("365 days", view)
             self.assertIn("MMMM D, YYYY", audit["copy"]["date_formats"])

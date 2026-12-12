@@ -955,7 +955,7 @@ final class Workspace: ObservableObject {
             if summary.warnings > 0 { parts.append(summary.warnings == 1 ? "1 warning" : "\(summary.warnings) warnings") }
             if !record.snapshot.coverageComplete { parts.append("limited coverage") }
             postNotification("Scheduled scan needs review", site: record.title,
-                             detail: parts.joined(separator: " · "), reportID: record.id)
+                             detail: parts.joined(separator: ", "), reportID: record.id)
         } else if defaults.bool(forKey: "NotifyWhenDone"), !NSApp.isActive {
             postNotification("Scan complete", site: record.title, reportID: record.id)
         }

@@ -648,7 +648,10 @@ struct ReportDetail: View {
             HStack(spacing: 10) {
                 let summary = report.snapshot.summary
                 if summary.isEmpty { Label("No findings", systemImage: "checkmark.circle") }
-                Text("\(summary.pageHTTPChecks) HTTP · \(summary.browserChecks) browser checks")
+                Text("\(summary.pageHTTPChecks) HTTP")
+                    .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
+                Text("\(summary.browserChecks) browser checks")
+                    .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
                 if !report.snapshot.coverageComplete { Label("Limited coverage", systemImage: "exclamationmark.triangle") }
             }
             .font(.caption)

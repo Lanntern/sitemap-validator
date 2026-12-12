@@ -214,7 +214,7 @@ struct ApplicationSettings: View {
                     let installed = workspace.installedBrowsers()
                     LabeledContent("Browser for scans") {
                         Menu {
-                            Button("Automatic · Chrome for Testing") {
+                            Button("Automatic (Chrome for Testing)") {
                                 workspace.selectBrowser(nil)
                                 browserSelectionError = nil
                             }
@@ -232,7 +232,7 @@ struct ApplicationSettings: View {
                                         }
                                     }
                                 } else {
-                                    Button("Safari · WebDriver only") {}
+                                    Button("Safari (WebDriver only)") {}
                                         .disabled(true)
                                 }
                             }
