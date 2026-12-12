@@ -8,6 +8,14 @@ LDLIBS += -pthread $(shell pkg-config --libs $(PACKAGES))
 SOURCES := $(wildcard src/*.cpp)
 BUILD_DIR ?= build
 OBJECTS := $(SOURCES:src/%.cpp=$(BUILD_DIR)/%.o)
+ifeq ($(shell uname -s),Darwin)
+OBJECTS += $(BUILD_DIR)/macos_spelling.o
+LDLIBS += -framework AppKit
+$(BUILD_DIR)/macos_spelling.o: src/macos_spelling.mm
+	@mkdir -p "$(BUILD_DIR)"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fobjc-arc -c $< -o $@
+endif
+.DEFAULT_GOAL := all
 PREFIX ?= /usr/local
 
 .PHONY: all clean install test

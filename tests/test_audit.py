@@ -1,16 +1,28 @@
+import binascii
 import gzip
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import threading
 import unittest
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROJECT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ["SITE_AUDIT_BINARY"]) if "SITE_AUDIT_BINARY" in os.environ else PROJECT / "build/site-audit"
 NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
+
+
+def fixture_png(width, height):
+    def chunk(name, data):
+        return struct.pack(">I", len(data)) + name + data + struct.pack(">I", binascii.crc32(name + data))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes((1 + width * 3) * height)))
+            + chunk(b"IEND", b""))
 
 
 class Fixtures(BaseHTTPRequestHandler):
@@ -152,10 +164,43 @@ A brief introduction.
                 "'none'" if "blocked" in self.path else "'unsafe-inline'"
             )
             body = f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc></url></urlset>'
+        elif self.path == "/setup":
+            body = """<!doctype html><html><head><title>Set up</title>
+<link rel="icon" href="/browser-icon.ico" sizes="16x16">
+<link rel="icon" href="/dark-icon.svg" sizes="any" media="(prefers-color-scheme: dark)">
+<link rel="apple-touch-icon" href="/touch-180.png" sizes="180x180">
+<link rel="manifest" href="/test.webmanifest">
+<meta property="og:image" content="/wide-512.png"></head><body>Site</body></html>"""
+        elif self.path == "/test.webmanifest":
+            content_type = "application/manifest+json"
+            body = json.dumps({"name": "Fixture", "short_name": "Test", "description": "A test app",
+                "id": "/app", "start_url": "/setup", "scope": "/", "display": "standalone",
+                "icons": [{"src": "/icon-192.png", "sizes": "192x192"}, {"src": "/wide-512.png", "sizes": "512x512"}],
+                "screenshots": [{"src": "/wide-512.png", "sizes": "512x512", "form_factor": "wide", "label": "Overview"}]})
+        elif self.path in {"/touch-180.png", "/icon-192.png", "/wide-512.png", "/favicon.ico"}:
+            dimension = {"/touch-180.png": 180, "/icon-192.png": 192, "/wide-512.png": 512, "/favicon.ico": 16}[self.path]
+            content_type = "image/png"
+            body = fixture_png(dimension, dimension)
+        elif self.path == "/browser-icon.ico":
+            content_type = "image/x-icon"
+            image = fixture_png(16, 16)
+            body = struct.pack("<HHHBBBBHHII", 0, 1, 1, 16, 16, 0, 0, 1, 32, len(image), 22) + image
+        elif self.path == "/dark-icon.svg":
+            content_type = "image/svg+xml"
+            body = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>'
+        elif self.path == "/delivery.xml":
+            content_type = "application/xml"
+            body = f'<urlset xmlns="{NS}"><url><loc>{base}/delivery</loc></url></urlset>'
+        elif self.path == "/delivery":
+            extra["ETag"] = '"delivery"'
+            extra["Cache-Control"] = "public, max-age=60"
+            extra["Content-Security-Policy-Report-Only"] = "script-src 'unsafe-inline'; frame-ancestors 'none'"
+            body = "<!doctype html><title>Delivery</title>"
         elif self.path == "/quality":
             body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
+<style>.same { color: red } .same { color: red } :root { --brand: red }</style>
 <body><main><h1>Definately test this</h1><p>2025-01-19 and 21/01/2025</p>
-<button></button><script src="/quality.js"></script></main></body></html>"""
+<p class=same>Existing interface</p><button></button><script src="/quality.js"></script></main></body></html>"""
         elif self.path == "/quality.js":
             content_type = "text/javascript"
             extra["Cache-Control"] = "no-store"
@@ -523,6 +568,57 @@ class AuditTest(unittest.TestCase):
         viewer = [x["url"] for x in report["findings"] if x["code"] == "browser.xml_viewer_csp"]
         self.assertEqual([self.base + "/viewer-blocked.xml"], viewer)
 
+    def test_site_setup_verifies_icon_formats_and_manifest_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "setup.html"
+            report = self.audit("--html", str(html), "--fail-on", "never", target="/setup")
+            setup = report["diagnostics"]["site_setup"]
+            self.assertTrue(setup["favicon_verified"])
+            self.assertTrue(setup["apple_touch_verified"])
+            self.assertEqual("A test app", setup["manifest"]["description"])
+            self.assertTrue(setup["manifest"]["icon_192"])
+            self.assertTrue(setup["manifest"]["icon_512"])
+            formats = {item["url"].rsplit("/", 1)[-1]: item["format"] for item in setup["assets"] if "format" in item}
+            self.assertEqual({"browser-icon.ico": "ICO", "dark-icon.svg": "SVG", "favicon.ico": "PNG",
+                              "touch-180.png": "PNG", "icon-192.png": "PNG", "wide-512.png": "PNG"}, formats)
+            self.assertTrue(any(x["code"] == "setup.favicon_ico_format" for x in report["findings"]))
+            page = html.read_text(encoding="utf-8")
+            self.assertIn("Site setup", page)
+            self.assertIn("data:image/png;base64,", page)
+            self.assertIn("(prefers-color-scheme: dark)", page)
+
+    def test_delivery_lint_distinguishes_report_only_csp_and_revalidation(self):
+        report = self.audit("--only", "sitemap", "--delivery", "--fail-on", "never", target="/delivery.xml")
+        page = report["pages"][0]["delivery"]
+        self.assertFalse(page["enforced_csp"])
+        self.assertTrue(page["report_only_csp"])
+        self.assertEqual("revalidated", page["validator_probe"]["outcome"])
+        codes = {item["code"] for item in report["findings"]}
+        self.assertTrue({"headers.csp_absent", "headers.csp_report_only_broad_scripts",
+                         "headers.framing_policy"}.issubset(codes), codes)
+
+    def test_agent_handoff_groups_findings_and_escapes_web_content(self):
+        report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
+        report["findings"] = [{
+            "severity": "warning", "code": "copy.fixture", "message": "</textarea><script>window.injected=true</script>",
+            "url": self.base + path + "?token=hidden", "fix": "Fix exactly once."
+        } for path in ("/first", "/second")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved, agent, html = root / "input.json", root / "findings.txt", root / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--agent", agent, "--html", html], check=True, timeout=15)
+            text = agent.read_text(encoding="utf-8")
+            self.assertEqual(1, text.count("WARN copy.fixture"))
+            self.assertEqual(1, text.count("Fix exactly once."))
+            self.assertIn("/first?…", text)
+            self.assertIn("/second?…", text)
+            self.assertNotIn("token=hidden", text)
+            rendered = html.read_text(encoding="utf-8")
+            self.assertIn("id=copy-agent", rendered)
+            self.assertIn("viewBox", rendered)
+            self.assertNotIn("</textarea><script>window.injected", rendered)
+
     @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
     def test_strict_audit_finds_cache_copy_and_accessibility_issues(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -540,7 +636,11 @@ class AuditTest(unittest.TestCase):
             self.assertLess(audit["lab"]["score"], 50)
             self.assertEqual(4, len(audit["cache"]["assets"]))
             self.assertNotIn("finding", next(x for x in audit["cache"]["assets"] if "0123abcd" in x["url"]))
-            self.assertIn("Asset cache policy", html.read_text(encoding="utf-8"))
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("3 need attention / 4 checked", view)
+            self.assertIn("Pass · Versioned URL and immutable cache", view)
+            self.assertIn("no-store prevents storing the asset", view)
+            self.assertIn("365 days", view)
             self.assertIn("MMMM D, YYYY", audit["copy"]["date_formats"])
 
     @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
@@ -594,7 +694,13 @@ class AuditTest(unittest.TestCase):
             self.assertTrue({"performance.post_load_cls", "a11y.narrow_reflow", "seo.invalid_json_ld",
                              "seo.broken_anchor", "seo.broken_internal_link", "copy.preferred_form"}.issubset(codes), codes)
             self.assertNotIn("copy.possible_typo", codes)
-            self.assertIn("Warm cache revisit", html.read_text(encoding="utf-8"))
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("Warm cache revisit", view)
+            self.assertIn("Visual style", view)
+            self.assertIn("What’s working", view)
+            self.assertIn("Enhancements to consider", view)
+            self.assertLess(steps["frontend"]["visual_style"]["score"], 100)
+            self.assertIn("css.design_token_scale", codes)
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
     def test_real_deep_browser_capture(self):
@@ -604,6 +710,9 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(1, len(report["browser_pages"]), report["findings"])
         steps = report["browser_pages"][0]["deep"]["observations"]
         self.assertEqual("measured", steps["scroll"]["status"], steps["scroll"])
+        self.assertGreaterEqual(steps["frontend"]["counts"]["variables"], 1)
+        self.assertEqual(".same", steps["frontend"]["duplicate"][0]["selector"])
+        self.assertLess(steps["frontend"]["visual_style"]["score"], 100)
         self.assertEqual(2, steps["repeats"]["runs"], steps["repeats"])
         self.assertEqual("measured", steps["warm-cache"]["status"], steps["warm-cache"])
 

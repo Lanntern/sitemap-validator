@@ -9,6 +9,10 @@
 #include <fstream>
 #include <regex>
 
+#ifdef __APPLE__
+Value macos_spelling(std::string_view text, const string& language, const std::set<string>& ignored);
+#endif
+
 namespace {
 constexpr unsigned day = 86400;
 constexpr unsigned year = 365 * day;
@@ -123,24 +127,47 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
             code = "cache.versioned_without_immutable";
             message = "This versioned asset has no immutable directive.";
         }
+        const auto add_issue = [&](const string& rule, const string& reason, const string& advice, const char* severity) {
+            Value row;
+            row["rule"] = rule;
+            row["reason"] = reason;
+            row["fix"] = advice;
+            evidence["issues"].append(row);
+            if (emitted++ >= 120) return;
+            auto details = evidence;
+            details.removeMember("issues");
+            details["finding"] = rule;
+            details["observed_on"].append(page.absolute);
+            report.add(severity, rule, address, reason, {}, 0, advice, details);
+        };
         if (!code.empty()) {
             evidence["finding"] = code;
-            if (emitted++ < 120) {
-                const auto advice = editable ? safe_cache :
-                    "Check the provider's cache policy. If the license permits it, serve a versioned copy from your own origin with a long cache lifetime.";
-                auto finding_evidence = evidence;
-                finding_evidence["observed_on"].append(page.absolute);
-                report.add(editable && code == "cache.asset_not_fresh" ? "error" : "warning", code,
-                           address, message, {}, 0, advice, finding_evidence);
+            string reason = message, advice = safe_cache;
+            if (code == "cache.asset_not_fresh") {
+                if (!settings.store) reason = "Cache-Control: no-store prevents storing the asset.";
+                else if (settings.revalidate) reason = "The policy requires validation or prevents reuse on each visit.";
+                else if (!settings.age) reason = "The asset has no valid explicit freshness lifetime.";
+                else reason = "Measured cache age has reached or exceeded the asset’s freshness lifetime.";
+            } else if (code == "cache.asset_short_ttl" && versioned) {
+                advice = "Keep the versioned URL and increase max-age to 31536000. Use immutable if the URL changes whenever the bytes change.";
+            } else if (code == "cache.long_ttl_unversioned") {
+                advice = "Add a content hash to the filename and update references. Keep the existing long lifetime after versioning the URL.";
+            } else if (code == "cache.versioned_without_immutable") {
+                advice = "Add immutable if every content change produces a new URL.";
             }
+            if (!editable)
+                advice = "Review the provider’s policy. If the license permits it, serve a fingerprinted copy from your own origin with a long cache lifetime.";
+            if (settings.private_cache)
+                advice = "Keep private responses private. Set a longer browser lifetime only if it is appropriate for this representation.";
+            add_issue(code, reason, advice, editable && code == "cache.asset_not_fresh" ? "error" : "warning");
         }
-        if (parsed && !evidence["third_party"].asBool() && settings.store && !settings.private_cache) {
-            const auto vary = lower(read(asset["headers"], "vary"));
-            if (vary.find("cookie") != string::npos || vary.find("user-agent") != string::npos ||
-                vary.find("authorization") != string::npos)
-                report.add("warning", "cache.high_cardinality_vary", address,
-                           "A public static asset varies by a request field with many possible values.", {}, 0,
-                           "Verify that these variants are needed and measure their effect on shared cache reuse.", evidence);
+        if (parsed && editable && settings.store && !settings.private_cache) {
+            auto vary = "," + lower(read(asset["headers"], "vary")) + ",";
+            vary.erase(std::remove_if(vary.begin(), vary.end(), [](unsigned char ch) { return ch == ' ' || ch == '\t'; }), vary.end());
+            if (vary.find(",cookie,") != string::npos || vary.find(",user-agent,") != string::npos ||
+                vary.find(",authorization,") != string::npos)
+                add_issue("cache.high_cardinality_vary", "The asset varies by a request field with many possible values.",
+                          "Keep variants needed for correctness. Measure whether the other variants reduce cache reuse.", "warning");
         }
         result["assets"].append(std::move(evidence));
     }
@@ -207,16 +234,20 @@ std::map<string, string> dictionary(const Options& options) {
 void copy_checks(const Options& options, const Url& url, const Value& rendered, Value& copy, Report& report) {
     const auto text = read(rendered, "text");
     const auto language = lower(read(rendered, "language"));
-    if ((language == "en" || language.starts_with("en-") || !options.typo_dictionary.empty()) && !text.empty()) {
+    std::set<string> ignored;
+    if (!options.copy_style.empty()) try {
+        const auto style = read_json(utf8_path(options.copy_style));
+        if (style.isObject())
+            for (const auto& entry : style["ignore"]) if (entry.isString()) ignored.insert(lower(entry.asString()));
+    } catch (const std::exception&) {
+        // The editorial checks below report the malformed file.
+    }
+    std::set<string> known;
+    if ((language == "en" || language.starts_with("en-") || language.empty() ||
+         !options.typo_dictionary.empty()) && !text.empty()) {
         static const std::regex word(R"([A-Za-z]+(?:['-][A-Za-z]+)*)");
         try {
             const auto replacements = dictionary(options);
-            std::set<string> ignored;
-            if (!options.copy_style.empty()) {
-                const auto style = read_json(utf8_path(options.copy_style));
-                if (!style.isObject()) throw std::runtime_error("Copy style expects a JSON object.");
-                for (const auto& entry : style["ignore"]) if (entry.isString()) ignored.insert(lower(entry.asString()));
-            }
             struct Match { string example, excerpt; unsigned count = 0; };
             std::map<string, Match> reported;
             for (auto it = std::sregex_iterator(text.begin(), text.end(), word); it != std::sregex_iterator(); ++it) {
@@ -232,6 +263,7 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
                 row.excerpt = text.substr(begin, offset - begin + it->length() + 24);
             }
             for (const auto& [key, row] : reported) {
+                known.insert(key);
                 Value evidence;
                 evidence["matched"] = row.example;
                 evidence["suggestion"] = replacements.at(key);
@@ -246,6 +278,21 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
         }
     }
 
+#ifdef __APPLE__
+    if (!text.empty()) {
+        known.insert(ignored.begin(), ignored.end());
+        const auto spelling = macos_spelling(text, language, known);
+        if (spelling["locale"].isString()) {
+            copy["system_dictionary"] = spelling["locale"];
+            for (const auto& item : spelling["matches"]) {
+                report.add("warning", "copy.dictionary_spelling", url.absolute,
+                           "Possible spelling issue: " + read(item, "matched"), {}, 0,
+                           "Check the selected language and context. Add intentional terms to the project’s spelling exceptions.", item);
+            }
+            copy["dictionary_matches"] = spelling["matches"].size();
+        }
+    }
+#endif
     if (!options.copy_style.empty() && !text.empty()) try {
         const auto style = read_json(utf8_path(options.copy_style));
         const auto requested_locale = lower(read(style, "language"));

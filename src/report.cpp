@@ -292,6 +292,16 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .tag{font-family:monospace;text-transform:uppercase;margin-right:.6rem}
 [data-severity=error] .tag{font-weight:bold;text-decoration:underline}
 .muted{color:GrayText}
+.score-cards{display:flex;flex-wrap:wrap;gap:.8rem;margin:.75rem 0 1rem}
+.score-card{display:grid;grid-template-columns:3.6rem minmax(0,1fr);align-items:center;gap:.6rem;
+  padding:.4rem .8rem;border:1px solid GrayText;border-radius:.9rem}
+.score-card svg{width:3.5rem;height:3.5rem}
+.score-track{stroke:GrayText;opacity:.35}
+.score-indicator{stroke:currentColor}
+.score-card[data-score=good] .score-indicator{stroke:#168456}
+.score-card[data-score=medium] .score-indicator{stroke:#ca821c}
+.score-card[data-score=low] .score-indicator{stroke:#c95353}
+.score-card small{display:block;color:GrayText}
 .finding-meta{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem .8rem}
 .finding-meta dt{font-weight:600}.finding-meta dd{margin:0;overflow-wrap:anywhere}
 .evidence{margin:.5rem 0 0;padding:.4rem 0;border:0}
@@ -310,6 +320,30 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         << " browser checks</p><p class=muted>"
         << (report.complete ? "Configured checks completed." : "Coverage was limited. See findings for details.")
         << "</p>";
+    out << R"HTML(<p><button id=copy-agent type=button><svg aria-hidden=true width=16 height=16 viewBox="0 0 24 24"
+fill=none stroke=currentColor stroke-width=2><rect x=8 y=8 width=12 height=13 rx=2></rect>
+<path d="M16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h1"></path></svg>
+Copy Findings for Agent</button> <span id=copy-status role=status></span></p><textarea id=agent-findings hidden readonly
+aria-label="Findings for an agent">)HTML" << escape(agent_findings(report)) << R"HTML(</textarea>
+<script>
+document.getElementById('copy-agent').addEventListener('click', async () => {
+    const data = document.getElementById('agent-findings');
+    const status = document.getElementById('copy-status');
+    try {
+        await navigator.clipboard.writeText(data.value);
+        status.textContent = 'Copied';
+    } catch {
+        data.hidden = false;
+        data.style.width = '100%';
+        data.rows = 8;
+        data.select();
+        if (document.execCommand('copy')) {
+            data.hidden = true;
+            status.textContent = 'Copied';
+        } else status.textContent = 'Press your copy shortcut to copy the selected findings.';
+    }
+});
+</script>)HTML";
     if (!report.findings.empty()) {
         std::map<string, unsigned> counts;
         for (const auto& issue : report.findings) ++counts[issue.severity];
@@ -357,8 +391,80 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         if (!report.findings.empty()) out << "<p><a href=\"#all-findings\">All findings</a></p>";
         out << "</section>";
     }
-    bool quality_visible = false;
+    std::set<string> passes, enhancements;
+    for (const auto& page : report.pages) {
+        const auto& result = page["delivery"];
+        if (result["enforced_csp"].asBool()) passes.insert("An enforced Content Security Policy was observed.");
+        if (result["https"].asBool()) passes.insert("An audited document was delivered over HTTPS.");
+        if (result["http_revalidated"].asBool() || result["validator_probe"]["outcome"].asString() == "revalidated") passes.insert("A saved HTTP response was revalidated successfully.");
+    }
     for (const auto& page : report.browsers) {
+        const auto& quality = page["quality"];
+        const auto& lab = quality["lab"];
+        if (lab["lcp_ms"].isNumeric() && lab["lcp_ms"].asDouble() <= 1800)
+            passes.insert("At least one sampled page met the strict 1.8 s LCP target.");
+        if (lab["cls"].isNumeric() && lab["cls"].asDouble() <= .03)
+            passes.insert("At least one sampled page stayed within the strict initial layout shift budget.");
+        for (const auto& asset : quality["cache"]["assets"])
+            if (asset["immutable"].asBool() && asset["versioned_filename"].asBool() &&
+                !asset["finding"].isString() && asset["issues"].empty()) {
+                passes.insert("Versioned immutable assets met the strict freshness target.");
+                break;
+            }
+        const auto& accessibility = quality["accessibility"];
+        if (accessibility["violations"].isArray() && accessibility["violations"].empty())
+            passes.insert("Axe found no automated violations in at least one sampled page state.");
+        const auto& deep = page["deep"]["observations"];
+        const auto& front = page["frontend"].isObject() ? page["frontend"] : deep["frontend"];
+        if (front["counts"]["variables"].asUInt() > 0)
+            passes.insert("First-party stylesheets define reusable CSS custom properties.");
+        if (front["visual_style"]["score"].isNumeric() &&
+            front["visual_style"]["score"].asUInt() >= 90)
+            passes.insert("At least one sampled page had a compact visual style scale and few CSS maintenance issues.");
+        if (!front["repeated_adjacent_selectors"].empty())
+            enhancements.insert("Review repeated selectors with different declarations for intentional cascade overrides.");
+        if (accessibility["incomplete"].isArray() && !accessibility["incomplete"].empty())
+            enhancements.insert("Complete the manual accessibility checks listed under the affected pages.");
+        if (deep["interactions"]["status"].asString() == "no eligible controls")
+            enhancements.insert("Mark read-only search and filter controls to measure how they respond during a scan.");
+    }
+    const auto& setup = report.diagnostics["site_setup"];
+    if (setup["favicon_verified"].asBool()) passes.insert("A working browser favicon was found.");
+    if (setup["apple_touch_verified"].asBool()) passes.insert("An Apple touch PNG was found.");
+    if (setup["manifest"]["icon_192"].asBool() && setup["manifest"]["icon_512"].asBool())
+        passes.insert("The app manifest has general-purpose icons at both required target sizes.");
+    for (const auto& enhancement : setup["enhancements"]) if (enhancement.isString())
+        enhancements.insert(enhancement.asString());
+    auto highlights = [&](const char* heading, const std::set<string>& items) {
+        if (items.empty()) return;
+        out << "<section><h2>" << heading << "</h2><ul>";
+        for (const auto& item : items) out << "<li>" << escape(item) << "</li>";
+        out << "</ul></section>";
+    };
+    highlights("What’s working", passes);
+    highlights("Enhancements to consider", enhancements);
+    struct MeasuredPage { unsigned index; string url; int score; };
+    std::vector<MeasuredPage> ordered;
+    unsigned browser_index = 0;
+    for (const auto& page : report.browsers) {
+        ++browser_index;
+        const auto& score = page["quality"]["lab"]["score"];
+        if (page["quality"].isObject())
+            ordered.push_back({browser_index, page["requested_url"].asString(), score.isNumeric() ? score.asInt() : -1});
+    }
+    if (ordered.size() > 1) {
+        std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.score < b.score; });
+        out << "<section><h2>Browser pages</h2><table><thead><tr><th>Page</th><th>Lab performance</th></tr></thead><tbody>";
+        for (const auto& page : ordered)
+            out << "<tr><td><a href=\"#page-" << page.index << "\"><code>"
+                << escape(visible_address(page.url, origin)) << "</code></a></td><td>"
+                << (page.score < 0 ? "Insufficient measurements" : std::to_string(page.score) + "/100") << "</td></tr>";
+        out << "</tbody></table></section>";
+    }
+    bool quality_visible = false;
+    browser_index = 0;
+    for (const auto& page : report.browsers) {
+        ++browser_index;
         const auto& quality = page["quality"];
         if (!quality.isObject()) continue;
         if (!quality_visible) {
@@ -366,17 +472,26 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                    "Automated accessibility results can require manual review.</p>";
             quality_visible = true;
         }
-        out << "<section><h3>";
+        out << "<section><h3 id=page-" << browser_index << ">";
         report_url(out, page["requested_url"].asString(), origin);
-        out << "</h3><dl class=finding-meta>";
-        for (const auto& [key, label] : std::map<string,string>{
-            {"lab", "Lab performance"}, {"cache", "Asset caching"}, {"accessibility", "Automated accessibility"}}) {
-            const auto& score = quality[key]["score"];
-            out << "<dt>" << label << "</dt><dd>";
-            if (score.isNumeric()) out << score.asInt() << "/100";
-            else out << "Insufficient measurements";
-            out << "</dd>";
-        }
+        out << "</h3><div class=score-cards>";
+        const auto score_card = [&](const char* label, const Value& score) {
+            if (score.isNumeric()) {
+                const auto grade = std::clamp(score.asInt(), 0, 100);
+                out << "<div class=score-card data-score=" << (grade >= 90 ? "good" : grade >= 50 ? "medium" : "low") << ">"
+                       "<svg viewBox=\"0 0 46 46\" aria-hidden=true><circle class=score-track cx=23 cy=23 r=19 fill=none stroke-width=3/>"
+                       "<circle class=score-indicator cx=23 cy=23 r=19 fill=none stroke-width=3 pathLength=100"
+                       " transform=\"rotate(-90 23 23)\" stroke-dasharray=\"" << grade << " 100\"/></svg><span><strong>"
+                    << grade << "/100</strong><small>" << label << "</small></span>";
+            } else out << "<div class=score-card><span aria-hidden=true>—</span><span>" << label << "<small>Insufficient coverage</small></span>";
+            out << "</div>";
+        };
+        score_card("Lab performance", quality["lab"]["score"]);
+        score_card("Asset caching", quality["cache"]["score"]);
+        score_card("Automated accessibility", quality["accessibility"]["score"]);
+        const auto& frontend = page["frontend"].isObject() ? page["frontend"] : page["deep"]["observations"]["frontend"];
+        if (frontend.isObject()) score_card("Visual style", frontend["visual_style"]["score"]);
+        out << "</div><dl class=finding-meta>";
         for (const auto& [key, label] : std::map<string,string>{{"lcp_ms", "LCP"}, {"cls", "CLS"},
                 {"ttfb_ms", "TTFB"}, {"blocking_ms", "Observed blocking"}}) {
             const auto& metric = quality["lab"][key];
@@ -385,6 +500,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         out << "</dl>";
         const auto& deep = page["deep"];
+        if (!deep.isObject() && frontend.isObject()) {
+            out << "<details><summary>CSS design tokens and DOM complexity</summary>";
+            readable_evidence(out, frontend, origin);
+            out << "</details>";
+        }
         if (deep.isObject()) {
             const auto& viewport = deep["viewport"];
             out << "<p class=muted>" << escape(page["browser"].asString()) << " · "
@@ -393,7 +513,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             const std::pair<const char*, const char*> labels[] = {
                 {"scroll", "Scrolling and late layout shifts"}, {"keyboard", "Keyboard focus"},
                 {"interactions", "Menu, search and filter interactions"}, {"layout", "Reflow and themes"},
-                {"accessibility", "Initial axe accessibility checks"}, {"coverage", "CSS, JavaScript and preloads in tested states"},
+                {"accessibility", "Initial axe accessibility checks"}, {"frontend", "CSS design tokens and DOM complexity"}, {"coverage", "CSS, JavaScript and preloads in tested states"},
                 {"navigation", "Back navigation"}, {"repeats", "Repeated cold measurements"}, {"warm-cache", "Warm cache revisit"}
             };
             for (const auto& [key, label] : labels) {
@@ -423,6 +543,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                 }
                 out << "</details>";
             }
+            if (frontend["visual_style"].isObject())
+                out << "<p class=muted>Visual style measures CSS and typography consistency. It evaluates the inspected sample.</p>";
+            const auto& offline = deep["observations"]["app-offline"];
+            if (offline.isObject()) {
+                out << "<details><summary>Web app offline launch · " << escape(offline["status"].asString()) << "</summary>";
+                readable_evidence(out, offline, origin);
+                out << "</details>";
+            }
             const auto& field = deep["field"];
             if (field.isObject()) {
                 out << "<details><summary>CrUX field data · " << escape(field["scope"].asString()) << "</summary>";
@@ -432,18 +560,86 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         }
         const auto& assets = quality["cache"]["assets"];
         if (!assets.empty()) {
-            out << "<details><summary>Asset cache policy (" << assets.size() << ")</summary>"
-                   "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Cache-Control</th><th>TTL</th></tr></thead><tbody>";
-            for (const auto& asset : assets) {
+            const auto flagged = [](const Value& asset) {
+                return !asset["issues"].empty() || asset["finding"].isString();
+            };
+            const auto needs_attention = std::count_if(assets.begin(), assets.end(), flagged);
+            out << "<details><summary>Asset cache policy · ";
+            if (needs_attention) out << needs_attention << " need attention / " << assets.size() << " checked";
+            else out << assets.size() << " checked · No issues";
+            out << "</summary><div class=table-scroll><table><thead><tr><th>Asset</th><th>Cache-Control</th>"
+                   "<th>Freshness</th><th>Result and next step</th></tr></thead><tbody>";
+            for (const bool show_issues : {true, false}) for (const auto& asset : assets) {
+                if (flagged(asset) != show_issues) continue;
                 out << "<tr><td>";
                 report_url(out, asset["url"].asString(), origin);
                 out << "</td><td><code>" << escape(asset["headers"]["cache-control"].asString())
                     << "</code></td><td>";
-                if (asset["freshness_seconds"].isNumeric()) out << asset["freshness_seconds"].asUInt() << " s";
-                else out << "Unspecified";
+                if (asset["freshness_seconds"].isNumeric()) {
+                    const auto value = asset["freshness_seconds"].asUInt();
+                    if (value && value % 86400 == 0) out << value / 86400 << " days";
+                    else if (value && value % 3600 == 0) out << value / 3600 << " h";
+                    else if (value && value % 60 == 0) out << value / 60 << " min";
+                    else out << value << " s";
+                } else out << "Unspecified";
+                out << "</td><td style=\"text-align:left\">";
+                if (asset["issues"].isArray()) {
+                    for (const auto& issue : asset["issues"])
+                        out << "<p><strong>" << escape(issue["reason"].asString()) << "</strong><br>"
+                            << escape(issue["fix"].asString()) << "</p>";
+                } else if (show_issues) {
+                    const auto rule = asset["finding"].asString();
+                    auto item = std::ranges::find_if(report.findings, [&](const auto& finding) {
+                        return finding.code == rule && finding.url == asset["url"].asString();
+                    });
+                    if (item != report.findings.end())
+                        out << "<strong>" << escape(item->message) << "</strong><br>" << escape(next_step(*item));
+                    else out << "Review " << escape(rule) << " in the findings.";
+                } else if (asset["versioned_filename"].asBool() &&
+                           (asset["immutable"].asBool() || asset["headers"]["cache-control"].asString().find("immutable") != string::npos)) {
+                    out << "Pass · Versioned URL and immutable cache. Keep the policy.";
+                } else out << "Pass · No cache policy finding.";
                 out << "</td></tr>";
             }
             out << "</tbody></table></div></details>";
+        }
+        out << "</section>";
+    }
+    if (setup.isObject()) {
+        out << "<section><h2>Site setup</h2><p>";
+        report_url(out, setup["page"].asString(), origin);
+        out << " · " << escape(setup["status"].asString()) << "</p>";
+        if (!setup["assets"].empty()) {
+            out << "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Purpose</th><th>Detected format</th>"
+                   "<th>Detected sizes</th><th>Result</th></tr></thead><tbody>";
+            for (const auto& row : setup["assets"]) {
+                out << "<tr><td>";
+                const auto preview = row["preview_png"].asString();
+                if (!preview.empty() && preview.size() <= 20'000 &&
+                    preview.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == string::npos)
+                    out << "<img width=32 height=32 alt=\"\" loading=lazy style=\"object-fit:contain;vertical-align:middle;margin-right:.5rem\""
+                           " src=\"data:image/png;base64," << preview << "\">";
+                report_url(out, row["url"].asString(), origin);
+                out << "</td><td>" << escape(row["role"].asString());
+                if (row["media"].isString()) out << "<br>" << escape(row["media"].asString());
+                if (row["purpose"].isString()) out << "<br>" << escape(row["purpose"].asString());
+                out << "</td><td>" << escape(row["format"].asString()) << "</td><td>";
+                for (const auto& size : row["detected_sizes"]) out << escape(size.asString()) << "<br>";
+                if (row["detected_sizes"].empty() && row["sizes"].isString())
+                    out << escape(row["sizes"].asString()) << " declared";
+                out << "</td><td>" << escape(row["status"].asString()) << "</td></tr>";
+            }
+            out << "</tbody></table></div>";
+        }
+        if (setup["manifest"].isObject()) {
+            out << "<details><summary>Web app manifest · " << escape(setup["manifest"]["status"].asString()) << "</summary>";
+            readable_evidence(out, setup["manifest"], origin);
+            out << "</details>";
+        }
+        if (setup["social_preview"].isObject()) {
+            out << "<details><summary>Sharing metadata</summary>";
+            readable_evidence(out, setup["social_preview"], origin);
+            out << "</details>";
         }
         out << "</section>";
     }
@@ -474,7 +670,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         out << "<h2>Diagnostics</h2>";
         const std::map<string, string> labels{{"fetch_probes", "Fetch observations"}, {"discovery", "Link crawl"},
             {"migration", "Site comparison"}, {"search_console", "Search Console"}, {"crawler_log", "Crawler logs"},
-            {"extension_assets", "Media checks"}};
+            {"extension_assets", "Media checks"}, {"site_graph", "Rendered link and indexing coverage"},
+            {"browser_engines", "Additional browser coverage"}, {"pagespeed", "Google PageSpeed by page and device"}};
         for (const auto& [key, label] : labels) {
             if (!report.diagnostics.isMember(key)) continue;
             out << "<details><summary>" << label << "</summary>";

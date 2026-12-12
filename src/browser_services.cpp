@@ -11,10 +11,11 @@ struct Reply {
     Value document;
 };
 
+struct Body { string output; size_t limit; };
 size_t receive(char* data, size_t width, size_t count, void* context) {
-    auto& output = *static_cast<string*>(context);
+    auto& [output, limit] = *static_cast<Body*>(context);
     const auto length = width * count;
-    if (length > 2 * 1024 * 1024 - output.size()) return 0;
+    if (length > limit - output.size()) return 0;
     try {
         output.append(data, length);
         return length;
@@ -22,16 +23,17 @@ size_t receive(char* data, size_t width, size_t count, void* context) {
 }
 
 Reply json_request(const string& address, const char* method, const Value& payload, unsigned timeout, bool local,
-                   const char* api_key = nullptr) {
+                   const char* api_key = nullptr, size_t limit = 2 * 1024 * 1024) {
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl) throw std::runtime_error("Could not initialize the HTTP client.");
-    string body;
+    Body body{{}, limit};
     Reply reply;
     auto* handle = curl.get();
     configure_system_trust(handle);
     curl_easy_setopt(handle, CURLOPT_URL, address.c_str());
     curl_easy_setopt(handle, CURLOPT_CUSTOMREQUEST, method);
     curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(handle, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(handle, CURLOPT_TIMEOUT, static_cast<long>(timeout));
     curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, receive);
@@ -65,7 +67,7 @@ Reply json_request(const string& address, const char* method, const Value& paylo
     parser["collectComments"] = false;
     std::unique_ptr<Json::CharReader> reader(parser.newCharReader());
     string errors;
-    if (!reader->parse(body.data(), body.data() + body.size(), &reply.document, &errors) || !reply.document.isObject())
+    if (!reader->parse(body.output.data(), body.output.data() + body.output.size(), &reply.document, &errors) || !reply.document.isObject())
         throw std::runtime_error("The endpoint did not return valid JSON.");
     return reply;
 }
@@ -74,6 +76,13 @@ string read(const Value& object, const char* key) {
     return object[key].isString() ? object[key].asString() : string();
 }
 
+bool public_report_url(const Url& url) {
+    const auto host = url.origin.substr(url.origin.find("://") + 3);
+    return url.origin.starts_with("https://") && host.find('.') != string::npos &&
+        host.find(':') == string::npos && !host.ends_with(".localhost") && !host.ends_with(".local") &&
+        !host.ends_with(".internal") && !host.ends_with(".test") && !host.ends_with(".invalid") &&
+        host.find_first_not_of("0123456789.") != string::npos;
+}
 class Driver {
     string service;
     string session;
@@ -130,10 +139,7 @@ Value field_vitals(const Url& url, unsigned timeout) {
         return value;
     }
     // CrUX is opt-in. Exclude credentials, query parameters and non-HTTPS/local targets.
-    const auto host = url.origin.substr(url.origin.find("://") + 3);
-    if (!url.origin.starts_with("https://") || host.find('.') == string::npos ||
-        host.find(':') != string::npos || host.ends_with(".localhost") || host.ends_with(".local") ||
-        host.ends_with(".internal") || host.find_first_not_of("0123456789.") == string::npos) {
+    if (!public_report_url(url)) {
         value["reason"] = "Field data is requested only for public HTTPS hostnames.";
         return value;
     }
@@ -163,6 +169,72 @@ Value field_vitals(const Url& url, unsigned timeout) {
         value["reason"] = error.what();
     }
     return value;
+}
+
+void audit_pagespeed(const Options& options, const std::vector<Url>& urls, Report& report) {
+    auto& results = report.diagnostics["pagespeed"];
+    results["selected_pages"] = static_cast<Json::UInt>(urls.size());
+    results["observations"] = Value(Json::arrayValue);
+    constexpr auto endpoint = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed";
+    const auto* key = std::getenv("SITE_AUDIT_PAGESPEED_KEY");
+    if (key && string(key).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != string::npos)
+        key = nullptr;
+    size_t i = 0;
+    for (const auto& url : urls) {
+        options.step("pagespeed", url.absolute, i++, urls.size());
+        for (const auto* strategy : {"mobile", "desktop"}) {
+            if (options.pagespeed != "both" && options.pagespeed != strategy) continue;
+            Value row;
+            row["url"] = url.origin + url.path;
+            row["strategy"] = strategy;
+            if (!public_report_url(url) || !url.query.empty()) {
+                row["status"] = "skipped";
+                row["reason"] = "Only HTTPS hostnames without query parameters are eligible for remote testing.";
+                results["observations"].append(row);
+                continue;
+            }
+            try {
+                const auto public_url = row["url"].asString();
+                std::unique_ptr<char, decltype(&curl_free)> encoded(
+                    curl_easy_escape(nullptr, public_url.c_str(), static_cast<int>(public_url.size())), curl_free);
+                if (!encoded) throw std::runtime_error("Could not encode the selected page URL.");
+                const auto request = string(endpoint) + "?url=" + encoded.get() + "&strategy=" + strategy +
+                    "&category=performance&category=accessibility&category=best-practices&category=seo";
+                const auto reply = json_request(request, "GET", {}, std::max(options.timeout, 75u), false, key, 8 * 1024 * 1024);
+                const auto& lighthouse = reply.document["lighthouseResult"];
+                if (reply.status != 200 || !lighthouse.isObject()) {
+                    row["status"] = "unavailable";
+                    row["reason"] = "PageSpeed returned HTTP " + std::to_string(reply.status) + ".";
+                } else {
+                    row["status"] = lighthouse["runtimeError"].isObject() ? "incomplete" : "measured";
+                    row["lighthouse_version"] = lighthouse["lighthouseVersion"];
+                    for (const auto* category : {"performance", "accessibility", "best-practices", "seo"}) {
+                        const auto& score = lighthouse["categories"][category]["score"];
+                        if (score.isNumeric()) row["scores"][category] = score.asDouble() * 100;
+                    }
+                    const auto& audits = lighthouse["audits"];
+                    for (const auto* metric : {"largest-contentful-paint", "cumulative-layout-shift", "first-contentful-paint",
+                        "speed-index", "total-blocking-time"}) {
+                        const auto& audit = audits[metric];
+                        if (audit["numericValue"].isNumeric()) row["lab"][metric] = audit["displayValue"];
+                    }
+                    for (const auto& id : audits.getMemberNames()) {
+                        const auto& audit = audits[id];
+                        if (!audit["score"].isNumeric() || audit["score"].asDouble() >= .9 || row["opportunities"].size() >= 35) continue;
+                        Value issue;
+                        issue["rule"] = id;
+                        issue["title"] = audit["title"];
+                        if (audit["displayValue"].isString()) issue["measurement"] = audit["displayValue"];
+                        row["opportunities"].append(issue);
+                    }
+                }
+            } catch (const std::exception& error) {
+                row["status"] = "unavailable";
+                row["reason"] = error.what();
+            }
+            results["observations"].append(std::move(row));
+        }
+    }
 }
 
 void audit_webdrivers(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report) {

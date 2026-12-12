@@ -35,6 +35,8 @@ Options
   --deep                Add scroll, keyboard, layout, interaction and revisit scenarios.
   --repeat N            Cold measurements in a deep scan (default 3, maximum 5).
   --webdriver ADDRESS   Local W3C endpoint, safari=URL or firefox=URL. Repeatable.
+  --pagespeed MODE      Opt in to Google PageSpeed (mobile, desktop or both).
+  --pagespeed-pages N   Maximum public pages to send (default 3, maximum 20).
   --crux                Fetch public field metrics using SITE_AUDIT_CRUX_KEY.
   --copy-style PATH     Trusted local JSON dictionary exceptions and preferred forms.
   --quality-pages N     Maximum default quality pages (default 3, maximum 20).
@@ -43,6 +45,7 @@ Options
   --date-format FORMAT  Require YYYY-MM-DD, DD/MM/YYYY, MM/DD/YYYY, or DD.MM.YYYY.
   --browser-wait N      Milliseconds to collect events after load (default 750).
   --json PATH           Save JSON. Use - for stdout with no text summary.
+  --agent PATH          Write compact grouped findings for an agent.
   --html PATH           Save a self-contained HTML report.
   --baseline PATH       Compare findings with a previous JSON report for this site.
   --new-only            Fail only for new or escalated findings. Requires --baseline.
@@ -54,6 +57,7 @@ Options
   --changed-since REF   Prioritize routes mapped to files changed since this Git ref.
   --expect-indexable    Treat Googlebot blocks and noindex on public routes as errors.
   --preview-origin URL  Flag sitemap, canonical and llms.txt links to this origin.
+  --delivery             Lint document security and HTTP cache response headers.
   --diagnose             Compare crawler user-agent, IP families and sitemap URL variants.
   --changed-only         HTTP-check only routes supplied with --changed or --changed-since.
   --crawl N              Compare a bounded same-origin link crawl with the sitemap.
@@ -105,6 +109,12 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--deep") options.deep = options.quality = true;
         else if (flag == "--repeat") options.repeat = integer(take(), 5, flag, 1);
         else if (flag == "--webdriver") options.webdriver.push_back(take());
+        else if (flag == "--pagespeed") {
+            options.pagespeed = take();
+            if (options.pagespeed != "mobile" && options.pagespeed != "desktop" && options.pagespeed != "both")
+                throw std::runtime_error("--pagespeed requires mobile, desktop or both");
+        }
+        else if (flag == "--pagespeed-pages") options.pagespeed_pages = integer(take(), 20, flag, 1);
         else if (flag == "--crux") options.crux = true;
         else if (flag == "--copy-style") options.copy_style = take();
         else if (flag == "--quality-pages") options.quality_pages = integer(take(), 20, flag, 1);
@@ -114,11 +124,13 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--browser-url") options.browser_urls.push_back(take());
         else if (flag == "--browser") options.browser = take();
         else if (flag == "--json") options.json_path = take();
+        else if (flag == "--agent") options.agent_path = take();
         else if (flag == "--html") options.html_path = take();
         else if (flag == "--fail-on") options.fail_on = take();
         else if (flag == "--baseline") options.baseline_path = take();
         else if (flag == "--progress") show_progress = true;
         else if (flag == "--new-only") options.new_only = true;
+        else if (flag == "--delivery") options.delivery = true;
         else if (flag == "--diagnose") options.diagnose = true;
         else if (flag == "--changed-only") options.changed_only = true;
         else if (flag == "--extension-fetches") options.extension_fetches = true;
@@ -218,6 +230,16 @@ Options parse_args(int argc, char** argv) {
           std::filesystem::equivalent(utf8_path(options.json_path), utf8_path(options.html_path))))) {
         throw std::runtime_error("JSON and HTML paths must identify different files");
     }
+    if (!options.agent_path.empty()) {
+        const auto agent = std::filesystem::weakly_canonical(utf8_path(options.agent_path));
+        for (const auto& other : {options.json_path, options.html_path, options.csv_path, options.baseline_path}) {
+            if (other.empty() || other == "-") continue;
+            const auto path = utf8_path(other);
+            if (agent == std::filesystem::weakly_canonical(path) ||
+                (std::filesystem::exists(agent) && std::filesystem::exists(path) && std::filesystem::equivalent(agent, path)))
+                throw std::runtime_error("--agent requires a distinct output file");
+        }
+    }
     if (show_progress) {
         options.progress = [stage = string(), last = std::chrono::steady_clock::time_point{}]
             (std::string_view name, std::string_view item, size_t completed, size_t total) mutable {
@@ -242,26 +264,29 @@ Options parse_args(int argc, char** argv) {
 int render_saved_report(int argc, char** argv) {
     if (argc < 3) throw std::runtime_error("report requires an input JSON path");
     const auto input = utf8_path(argv[2]);
-    std::filesystem::path html, csv, baseline;
+    std::filesystem::path html, csv, baseline, agent;
     for (int i = 3; i < argc; ++i) {
         const string option = argv[i];
         if (++i >= argc || !*argv[i]) throw std::runtime_error("Missing value for " + option);
         if (option == "--html") html = utf8_path(argv[i]);
+        else if (option == "--agent") agent = utf8_path(argv[i]);
         else if (option == "--csv") csv = utf8_path(argv[i]);
         else if (option == "--baseline") baseline = utf8_path(argv[i]);
         else throw std::runtime_error("Unknown report option: " + option);
     }
-    if (html.empty() && csv.empty()) throw std::runtime_error("report requires --html or --csv");
+    if (html.empty() && csv.empty() && agent.empty()) throw std::runtime_error("report requires --html, --csv or --agent");
     auto same = [](const auto& a, const auto& b) {
         return !a.empty() && !b.empty() && (std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b) ||
             (std::filesystem::exists(a) && std::filesystem::exists(b) && std::filesystem::equivalent(a, b)));
     };
-    if (same(input, html) || same(input, csv) || same(html, csv) || same(baseline, html) || same(baseline, csv))
+    if (same(input, html) || same(input, csv) || same(html, csv) || same(baseline, html) || same(baseline, csv) || same(agent, input) ||
+        same(agent, baseline) || same(agent, html) || same(agent, csv))
         throw std::runtime_error("Report inputs and outputs must identify different files");
     auto report = report_from_json(read_json(input));
     if (!baseline.empty()) report.compare(read_json(baseline));
     if (!html.empty()) write_html(html, report);
     if (!csv.empty()) write_csv(csv, report, {});
+    if (!agent.empty()) write_agent_findings(agent, report);
     return 0;
 }
 
@@ -307,6 +332,7 @@ int run_cli(int argc, char** argv) {
         options.step("writing");
         if (!options.baseline_path.empty()) report.compare(previous);
         if (!options.html_path.empty()) write_html(utf8_path(options.html_path), report);
+        if (!options.agent_path.empty()) write_agent_findings(utf8_path(options.agent_path), report);
         if (!options.csv_path.empty()) write_csv(utf8_path(options.csv_path), report, options.only_rule);
         if (!options.json_path.empty()) {
             Json::StreamWriterBuilder writer;
