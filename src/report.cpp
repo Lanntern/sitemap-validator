@@ -8,6 +8,7 @@
 #include <cctype>
 
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -223,6 +224,7 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
         out << "<dl class=evidence-fields>";
         for (const auto& name : value.getMemberNames()) {
             const auto& child = value[name];
+            if (name == "status" && child == "measured") continue;
             if (child.isNull() || ((child.isArray() || child.isObject()) && child.empty()) ||
                 (child.isString() && child.asString().empty())) continue;
             out << "<dt>" << escape(evidence_label(name)) << "</dt><dd>";
@@ -278,6 +280,27 @@ struct AuditRing {
     }
 };
 
+string badge(const string& label) {
+    if (label.empty() || label == "measured") return {};
+    return " <span class=badge>" + escape(label) + "</span>";
+}
+
+void score_ring(std::ostream& out, const char* label, unsigned samples, unsigned score,
+                const string& target = {}, const string& caption = {}) {
+    if (!samples) {
+        out << "<div class=dial><b>—</b>" << label << badge("Not measured") << "</div>";
+        return;
+    }
+    if (target.empty()) out << "<div class=dial>";
+    else out << "<a class=dial href='#" << target << "'>";
+    out << "<b style='--tone:var(--" << (score >= 90 ? "pass" : score >= 50 ? "review" : "fail") << ")'>"
+           "<svg viewBox='0 0 80 80' aria-hidden='true'><circle cx='40' cy='40' r='35' opacity='.14'/>"
+           "<circle class='arc' cx='40' cy='40' r='35' pathLength='100' stroke-dasharray='" << score
+        << " 100' transform='rotate(-90 40 40)'/></svg>" << score
+        << "<span class=sr> out of 100</span></b>" << label << badge(caption)
+        << (target.empty() ? "</div>" : "</a>");
+}
+
 void audit_overview(std::ostream& out, const Report& report) {
     AuditRing performance{"Performance"}, cache{"Caching"}, accessibility{"Accessibility"}, style{"Visual style"};
     unsigned index = 0, stable = 0, layouts = 0, worst = 0;
@@ -310,25 +333,13 @@ void audit_overview(std::ostream& out, const Report& report) {
     }
     if (!documents && !index && report.findings.empty()) return;
     out << "<section id=overview aria-label='Audit overview'><div class=rings>";
-    auto ring = [&](const char* label, unsigned n, unsigned score, const string& target, const string& caption) {
-        if (!n) {
-            out << "<div class=dial><b>—</b>" << label << "<small>Not measured</small></div>";
-            return;
-        }
-        out << "<a class=dial href='#" << target << "'><b style='--tone:var(--"
-            << (score >= 90 ? "pass" : score >= 50 ? "review" : "fail") << ")'>"
-               "<svg viewBox='0 0 80 80' aria-hidden=true><circle cx=40 cy=40 r=35 opacity='.14'/>"
-               "<circle class=arc cx=40 cy=40 r=35 pathLength=100 stroke-dasharray='" << score
-            << " 100' transform='rotate(-90 40 40)'/></svg>" << score
-            << "<span class=sr> out of 100</span></b>" << label << "<small>" << caption << "</small></a>";
-    };
     if (index || documents) {
         for (const auto& item : {performance, cache, accessibility, style})
-            ring(item.label, item.measured, item.score, "page-" + std::to_string(item.page),
-                 item.measured > 1 ? "Lowest of " + std::to_string(item.measured) : "1 sample");
-        ring("Stability", layouts, layouts ? 100 * stable / layouts : 0, "page-" + std::to_string(worst),
+            score_ring(out, item.label, item.measured, item.score, "page-" + std::to_string(item.page),
+                 item.measured > 1 ? "Lowest of " + std::to_string(item.measured) : "");
+        score_ring(out, "Stability", layouts, layouts ? 100 * stable / layouts : 0, "page-" + std::to_string(worst),
              std::to_string(stable) + "/" + std::to_string(layouts) + " CLS ≤ 0.03");
-        ring("Security basics", documents, documents ? 25 * (secure + csp + framing + mime) / documents : 0,
+        score_ring(out, "Security basics", documents, documents ? 25 * (secure + csp + framing + mime) / documents : 0,
              "controls", std::to_string(documents) + (documents == 1 ? " document" : " documents"));
         out << "</div><details id=controls><summary>How scores are measured</summary>"
                "<p>Open a score to inspect the weakest measured sample. Stability is the percentage of browser samples "
@@ -336,9 +347,9 @@ void audit_overview(std::ostream& out, const Report& report) {
                "axe for accessibility and deep checks for visual style.</p>";
         if (documents)
             out << "<p>Security basics measures four equally weighted checks across " << documents
-                << " documents. HTTPS " << secure << " · Enforced CSP present " << csp
-                << " · Framing restriction " << framing << " · MIME sniffing disabled " << mime
-                << ". Review header findings separately for policy weaknesses.</p>";
+                << " documents.</p><p><span class=badge>HTTPS " << secure << "</span> <span class=badge>Enforced CSP present " << csp
+                << "</span> <span class=badge>Framing restriction " << framing << "</span> <span class=badge>MIME sniffing disabled " << mime
+                << "</span></p><p>Review header findings separately for policy weaknesses.</p>";
         out << "</details>";
     } else out << "</div>";
     if (!report.findings.empty()) {
@@ -350,11 +361,11 @@ void audit_overview(std::ostream& out, const Report& report) {
             if (severity == "error" && report.findings[first].severity != "error") first = i;
             else if (severity == "warning" && report.findings[first].severity == "info") first = i;
         }
-        out << "<nav class=jump><a href='#all-findings'>All findings · " << report.findings.size() << "</a>";
+        out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(report.findings.size())) << "</a>";
         for (const auto* severity : {"error", "warning", "info"})
             if (totals.contains(severity))
                 out << "<a href='#all-findings' data-severity-link='" << severity << "'>"
-                    << severity_label(severity) << " · " << totals[severity] << "</a>";
+                    << severity_label(severity) << badge(std::to_string(totals[severity])) << "</a>";
         out << "</nav><a class=priority href='#finding-" << first << "'><strong>Review first</strong> "
             << escape(report.findings[first].message) << "</a>";
     }
@@ -367,8 +378,13 @@ void write_html(const std::filesystem::path& path, const Report& report) {
     const auto origin = target ? target->origin : string();
     std::ofstream out(path);
     out.exceptions(std::ios::badbit | std::ios::failbit);
+    std::random_device random;
+    string nonce;
+    for (unsigned i = 0; i < 32; ++i) nonce += "0123456789abcdef"[random() & 15];
     out << R"HTML(<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-)HTML" << nonce << R"HTML('; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
 <title>Site Audit</title>
 <style>
 :root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif}
@@ -392,16 +408,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .tag{font-family:monospace;text-transform:uppercase;margin-right:.6rem}
 [data-severity=error] .tag{font-weight:bold;text-decoration:underline}
 .muted{color:GrayText}
-.score-cards{display:flex;flex-wrap:wrap;gap:.8rem;margin:.75rem 0 1rem}
-.score-card{display:grid;grid-template-columns:3.6rem minmax(0,1fr);align-items:center;gap:.6rem;
-  padding:.4rem .8rem;border:1px solid GrayText;border-radius:.9rem}
-.score-card svg{width:3.5rem;height:3.5rem}
-.score-track{stroke:GrayText;opacity:.35}
-.score-indicator{stroke:currentColor}
-.score-card[data-score=good] .score-indicator{stroke:#168456}
-.score-card[data-score=medium] .score-indicator{stroke:#ca821c}
-.score-card[data-score=low] .score-indicator{stroke:#c95353}
-.score-card small{display:block;color:GrayText}
 .finding-meta{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem .8rem}
 .finding-meta dt{font-weight:600}.finding-meta dd{margin:0;overflow-wrap:anywhere}
 .evidence{margin:.5rem 0 0;padding:.4rem 0;border:0}
@@ -418,7 +424,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 body{font:normal .94rem/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
 a{color:var(--link);text-underline-offset:.18em}
 h2{font-size:1.26rem;letter-spacing:-.025em}
-details,td,th,.score-card{border-color:var(--line)}
+details,td,th{border-color:var(--line)}
 summary{font-weight:550;padding:.2rem 0}
 summary::marker{color:var(--link)}
 button,input,select,.jump a{background:var(--wash);border:1px solid var(--line);border-radius:.6rem;color:inherit;padding:.45rem .7rem;font:inherit}
@@ -427,7 +433,13 @@ button{cursor:pointer}
 .dial{display:flex;flex-direction:column;align-items:center;text-align:center;padding:.85rem 0;border-radius:1rem;color:inherit;font-weight:600;text-decoration:none;font-size:.86rem}
 .dial b{position:relative;display:grid;place-items:center;width:5rem;height:5rem;margin-bottom:.5rem;font:650 1.65rem system-ui;font-variant-numeric:tabular-nums;color:var(--tone,GrayText);background:var(--wash);border-radius:50%}
 .dial svg{position:absolute;inset:0;width:100%;stroke:currentColor;fill:none;stroke-width:6}
-.dial small{font-weight:400;opacity:.76;font-size:.75rem}
+.score-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr));gap:.5rem}
+.score-cards .dial{background:var(--wash);border:1px solid var(--line);justify-content:center}
+.score-cards .dial b{width:3.75rem;height:3.75rem;font-size:1.2rem}
+.badge{display:inline-block;vertical-align:middle;border:1px solid var(--line);border-radius:.55rem;padding:.12rem .52rem;background:var(--wash);font:500 .78rem/1.45 system-ui;color:CanvasText;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.dial .badge{margin-top:.4rem}
+summary .badge{margin-inline-start:.3rem}
+.badge.attention{color:var(--review);border-color:currentColor}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .jump{display:flex;flex-wrap:wrap;gap:.45rem;margin:1rem 0}
 .jump a{text-decoration:none;font-weight:550}
@@ -441,7 +453,7 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 .filters label{display:grid;flex:1 1 9rem}
 .filters input,.filters select{width:100%;margin:.3rem 0 0}
 :focus-visible{outline:3px solid var(--link);outline-offset:2px}
-@media(max-width:36rem){.finding-meta{grid-template-columns:1fr}.finding-meta dt{margin-top:.45rem}.score-card{width:100%}}
+@media(max-width:36rem){.finding-meta{grid-template-columns:1fr}.finding-meta dt{margin-top:.45rem}}
 @media(prefers-reduced-motion:no-preference){
  .arc{animation:draw .62s cubic-bezier(.2,.8,.2,1)}
  @keyframes draw{from{stroke-dasharray:0 100}}
@@ -458,9 +470,9 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 @media print{.filters,.jump,#copy-agent,.priority{display:none}.dial b{color:inherit}}
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
-        << escape(report.target) << "</code></p><p>" << report.discovered << " unique URLs · "
-        << report.pages.size() << " HTTP checks · " << report.browsers.size()
-        << " browser checks</p><p class=muted>"
+        << escape(report.target) << "</code></p><p><span class=badge>" << report.discovered << " unique URLs</span> <span class=badge>"
+        << report.pages.size() << " HTTP checks</span> <span class=badge>" << report.browsers.size()
+        << " browser checks</span></p><p class=muted>"
         << (report.complete ? "Configured checks completed." : "Coverage was limited. See findings for details.")
         << "</p>";
     out << R"HTML(<p><button id=copy-agent type=button><svg aria-hidden=true width=16 height=16 viewBox="0 0 24 24"
@@ -468,7 +480,7 @@ fill=none stroke=currentColor stroke-width=2><rect x=8 y=8 width=12 height=13 rx
 <path d="M16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h1"></path></svg>
 Copy Findings for Agent</button> <span id=copy-status role=status></span></p><textarea id=agent-findings hidden readonly
 aria-label="Findings for an agent">)HTML" << escape(agent_findings(report)) << R"HTML(</textarea>
-<script>
+<script nonce=")HTML" << nonce << R"HTML(">
 function showControls() {
     const panel = document.getElementById('controls');
     if (panel && location.hash === '#controls') panel.open = true;
@@ -576,7 +588,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         enhancements.insert(enhancement.asString());
     auto highlights = [&](const char* heading, const std::set<string>& items) {
         if (items.empty()) return;
-        out << "<details><summary>" << heading << " · " << items.size() << "</summary><ul>";
+        out << "<details><summary>" << heading << badge(std::to_string(items.size())) << "</summary><ul>";
         for (const auto& item : items) out << "<li>" << escape(item) << "</li>";
         out << "</ul></details>";
     };
@@ -615,15 +627,8 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         report_url(out, page["requested_url"].asString(), origin);
         out << "</h3><div class=score-cards>";
         const auto score_card = [&](const char* label, const Value& score) {
-            if (score.isNumeric()) {
-                const auto grade = std::clamp(score.asInt(), 0, 100);
-                out << "<div class=score-card data-score=" << (grade >= 90 ? "good" : grade >= 50 ? "medium" : "low") << ">"
-                       "<svg viewBox=\"0 0 46 46\" aria-hidden=true><circle class=score-track cx=23 cy=23 r=19 fill=none stroke-width=3/>"
-                       "<circle class=score-indicator cx=23 cy=23 r=19 fill=none stroke-width=3 pathLength=100"
-                       " transform=\"rotate(-90 23 23)\" stroke-dasharray=\"" << grade << " 100\"/></svg><span><strong>"
-                    << grade << "/100</strong><small>" << label << "</small></span>";
-            } else out << "<div class=score-card><span aria-hidden=true>—</span><span>" << label << "<small>Insufficient coverage</small></span>";
-            out << "</div>";
+            const bool valid = score.isNumeric() && score.asDouble() >= 0 && score.asDouble() <= 100;
+            score_ring(out, label, valid, valid ? score.asUInt() : 0);
         };
         score_card("Lab performance", quality["lab"]["score"]);
         score_card("Asset caching", quality["cache"]["score"]);
@@ -646,9 +651,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
         if (deep.isObject()) {
             const auto& viewport = deep["viewport"];
-            out << "<p class=muted>" << escape(page["browser"].asString()) << " · "
+            out << "<p class=muted>" << escape(page["browser"].asString()) << " <span class=badge>"
                 << viewport["width"].asUInt() << " × " << viewport["height"].asUInt()
-                << " CSS pixels · " << escape(deep["network_profile"].asString()) << "</p>";
+                << " CSS pixels</span>" << badge(deep["network_profile"].asString()) << "</p>";
             const std::pair<const char*, const char*> labels[] = {
                 {"scroll", "Scrolling and late layout shifts"}, {"keyboard", "Keyboard focus"},
                 {"interactions", "Menu, search and filter interactions"}, {"layout", "Reflow and themes"},
@@ -657,8 +662,8 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             };
             for (const auto& [key, label] : labels) {
                 const auto& step = deep["observations"][key];
-                out << "<details><summary>" << label << " · "
-                    << escape(step["status"].isString() ? step["status"].asString() : "not run") << "</summary>";
+                out << "<details><summary>" << label
+                    << badge(step["status"].isString() ? step["status"].asString() : "Not run") << "</summary>";
                 if (step.isObject()) {
                     auto detail = step;
                     detail.removeMember("status");
@@ -686,13 +691,13 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 out << "<p class=muted>Visual style measures CSS and typography consistency. It evaluates the inspected sample.</p>";
             const auto& offline = deep["observations"]["app-offline"];
             if (offline.isObject()) {
-                out << "<details><summary>Web app offline launch · " << escape(offline["status"].asString()) << "</summary>";
+                out << "<details><summary>Web app offline launch" << badge(offline["status"].asString()) << "</summary>";
                 readable_evidence(out, offline, origin);
                 out << "</details>";
             }
             const auto& field = deep["field"];
             if (field.isObject()) {
-                out << "<details><summary>CrUX field data · " << escape(field["scope"].asString()) << "</summary>";
+                out << "<details><summary>CrUX field data" << badge(field["scope"].asString()) << "</summary>";
                 readable_evidence(out, field, origin);
                 out << "</details>";
             }
@@ -703,9 +708,10 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 return !asset["issues"].empty() || asset["finding"].isString();
             };
             const auto needs_attention = std::count_if(assets.begin(), assets.end(), flagged);
-            out << "<details><summary>Asset cache policy · ";
-            if (needs_attention) out << needs_attention << " need attention / " << assets.size() << " checked";
-            else out << assets.size() << " checked · No issues";
+            out << "<details><summary>Asset cache policy" << badge(std::to_string(assets.size()) + " checked");
+            if (needs_attention)
+                out << " <span class='badge attention'>" << needs_attention
+                    << (needs_attention == 1 ? " needs attention" : " need attention") << "</span>";
             out << "</summary><div class=table-scroll><table><thead><tr><th>Asset</th><th>Cache-Control</th>"
                    "<th>Freshness</th><th>Result and next step</th></tr></thead><tbody>";
             for (const bool show_issues : {true, false}) for (const auto& asset : assets) {
@@ -736,8 +742,8 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                     else out << "Review " << escape(rule) << " in the findings.";
                 } else if (asset["versioned_filename"].asBool() &&
                            (asset["immutable"].asBool() || asset["headers"]["cache-control"].asString().find("immutable") != string::npos)) {
-                    out << "Pass · Versioned URL and immutable cache. Keep the policy.";
-                } else out << "Pass · No cache policy finding.";
+                    out << "<span class=badge>Pass</span> Versioned URL and immutable cache. Keep the policy.";
+                } else out << "<span class=badge>Pass</span>";
                 out << "</td></tr>";
             }
             out << "</tbody></table></div></details>";
@@ -747,7 +753,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
     if (setup.isObject()) {
         out << "<section><h2>Site setup</h2><p>";
         report_url(out, setup["page"].asString(), origin);
-        out << " · " << escape(setup["status"].asString()) << "</p>";
+        out << badge(setup["status"].asString()) << "</p>";
         if (!setup["assets"].empty()) {
             out << "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Purpose</th><th>Detected format</th>"
                    "<th>Detected sizes</th><th>Result</th></tr></thead><tbody>";
@@ -771,7 +777,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             out << "</tbody></table></div>";
         }
         if (setup["manifest"].isObject()) {
-            out << "<details><summary>Web app manifest · " << escape(setup["manifest"]["status"].asString()) << "</summary>";
+            out << "<details><summary>Web app manifest" << badge(setup["manifest"]["status"].asString()) << "</summary>";
             readable_evidence(out, setup["manifest"], origin);
             out << "</details>";
         }
@@ -819,10 +825,10 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
     }
     if (!report.baseline.isNull()) {
-        out << "<h2>Baseline comparison</h2><p>" << report.baseline["new"].size() << " new · "
-            << report.baseline["escalated"].size() << " escalated · " << report.baseline["recurring"].size()
-            << " recurring · " << report.baseline["fixed"].size() << " fixed · "
-            << report.baseline["unverified"].size() << " unverified</p>";
+        out << "<h2>Baseline comparison</h2><p><span class=badge>" << report.baseline["new"].size() << " new</span> <span class=badge>"
+            << report.baseline["escalated"].size() << " escalated</span> <span class=badge>" << report.baseline["recurring"].size()
+            << " recurring</span> <span class=badge>" << report.baseline["fixed"].size() << " fixed</span> <span class=badge>"
+            << report.baseline["unverified"].size() << " unverified</span></p>";
         for (const auto* state : {"fixed", "unverified"}) {
             if (report.baseline[state].empty()) continue;
             out << "<details><summary>" << state << "</summary><ul>";
@@ -834,9 +840,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
         if (report.baseline["inventory"].isObject()) {
             const auto& delta = report.baseline["inventory"];
-            out << "<details><summary>Sitemap URL changes</summary><p>" << delta["added"].size()
-                << " added · " << delta["absent"].size() << " absent from current inventory · "
-                << delta["date_changes"].asUInt() << " changed dates</p><ul>";
+            out << "<details><summary>Sitemap URL changes</summary><p><span class=badge>" << delta["added"].size()
+                << " added</span> <span class=badge>" << delta["absent"].size() << " absent from current inventory</span> <span class=badge>"
+                << delta["date_changes"].asUInt() << " changed dates</span></p><ul>";
             for (const auto* status : {"added", "absent"}) for (const auto& row : delta[status])
                 out << "<li>" << status << " <code>" << escape(visible_address(row["url"].asString(), origin)) << "</code></li>";
             out << "</ul></details>";
@@ -863,7 +869,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << "<details><summary>Counts by rule</summary><ul class=rule-list id=rule-counts>";
         for (const auto& [code, total] : counts)
             out << "<li><button type=button data-rule=\"" << escape(code) << "\">" << escape(code)
-                << " · " << total << "</button></li>";
+                << badge(std::to_string(total)) << "</button></li>";
         out << "</ul></details>";
     }
     out << "<p role=status id=count>" << report.findings.size() << " findings</p><section id=findings>";
@@ -882,7 +888,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         if (!issue.sitemap.empty()) {
             out << "<dt>Source</dt><dd>";
             report_url(out, issue.sitemap, origin);
-            if (issue.line) out << " · Line " << issue.line;
+            if (issue.line) out << badge("Line " + std::to_string(issue.line));
             out << "</dd>";
         }
         const bool cache_pages = is_asset_cache_finding(issue.code) && issue.evidence.isObject() &&
@@ -918,7 +924,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << "</details>";
     }
     out << R"HTML(</section></main>
-<script>
+<script nonce=")HTML" << nonce << R"HTML(">
 const search = document.querySelector('#search');
 const severity = document.querySelector('#severity');
 const rule = document.querySelector('#rule');

@@ -11,6 +11,7 @@ if sys.platform == "darwin":
     assert "--disable-default-apps" in sys.argv
     assert "--disable-sync" in sys.argv
 
+assert "AUDIT_TEST_PRIVATE_VALUE" not in os.environ
 incoming = os.fdopen(3, "rb", buffering=0)
 outgoing = os.fdopen(4, "wb", buffering=0)
 
@@ -25,6 +26,7 @@ def event(method, params):
 
 history_address = ""
 deep = False
+protected = set()
 navigate_counts = {}
 while packet := incoming.read(1):
     while packet[-1:] != b"\0":
@@ -35,6 +37,21 @@ while packet := incoming.read(1):
     command = json.loads(packet[:-1])
     method = command["method"]
     if method == "Target.createBrowserContext":
+        assert command["params"]["disposeOnDetach"]
+        protected.clear()
+    elif method == "Browser.setDownloadBehavior":
+        assert command["params"] == {"browserContextId": "fixture-context", "behavior": "deny"}
+        if os.path.basename(sys.argv[0]) == "reject-policy":
+            emit({"id": command["id"], "error": {"message": "Download policy rejected"}})
+            continue
+        protected.add("downloads")
+    elif method == "Browser.grantPermissions":
+        assert command["params"] == {"browserContextId": "fixture-context", "permissions": []}
+        protected.add("permissions")
+    elif method == "Target.createTarget":
+        assert command["params"]["browserContextId"] == "fixture-context"
+        assert protected == {"downloads", "permissions"}
+    elif method == "Network.setBypassServiceWorker":
         deep = True
     result = {
         "Browser.getVersion": {"product": "Chrome/fixture"},

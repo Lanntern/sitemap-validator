@@ -2,12 +2,14 @@ import binascii
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -613,12 +615,42 @@ class AuditTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "The fake browser uses POSIX descriptors; Windows runs real Chrome below")
     def test_browser_transport_and_classification(self):
-        report = self.browser_report(str(PROJECT / "tests/fake-chromium"))
+        with patch.dict(os.environ, {"AUDIT_TEST_PRIVATE_VALUE": "fixture"}):
+            report = self.browser_report(str(PROJECT / "tests/fake-chromium"))
         by_code = {item["code"] for item in report["findings"]}
         self.assertIn("browser.request_failed", by_code)
         self.assertIn("browser.xml_viewer_csp", by_code)
         viewer = [x["url"] for x in report["findings"] if x["code"] == "browser.xml_viewer_csp"]
         self.assertEqual([self.base + "/viewer-blocked.xml"], viewer)
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_browser_refuses_to_navigate_without_download_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            browser = Path(tmp) / "reject-policy"
+            browser.write_bytes((PROJECT / "tests/fake-chromium").read_bytes())
+            browser.chmod(0o700)
+            report = self.audit("--sitemap-only", "--browser", str(browser), "--browser-url", "/console",
+                                "--fail-on", "never", target="/viewer-fixed.xml")
+            self.assertFalse(report["coverage_complete"])
+            self.assertFalse(report["browser_pages"])
+            self.assertTrue(any("Download policy rejected" in issue["message"] for issue in report["findings"]))
+
+    def test_page_rings_match_overview_and_show_only_exception_status(self):
+        report = {"schema_version": 1, "summary": {}, "target": self.base, "coverage_complete": True,
+                  "findings": [], "browser_pages": [{"requested_url": self.base + "/base/",
+                  "quality": {"lab": {"score": 30}, "cache": {"score": 92},
+                              "accessibility": {"score": 100}},
+                  "deep": {"observations": {"frontend": {"status": "measured", "visual_style": {"score": 100}},
+                                            "keyboard": {"status": "incomplete"}}}}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, html = Path(tmp) / "scores.json", Path(tmp) / "scores.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            view = html.read_text(encoding="utf-8")
+            rings = re.findall(r"<circle class='arc'[^>]*stroke-dasharray='([0-9]+) 100'", view)
+            self.assertEqual(["30", "92", "100", "100"] * 2, rings)
+            self.assertNotIn(">measured<", view)
+            self.assertIn("<span class=badge>incomplete</span>", view)
 
     def test_site_setup_verifies_icon_formats_and_manifest_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -645,7 +677,7 @@ class AuditTest(unittest.TestCase):
             report = self.audit("--only", "sitemap", "--delivery", "--fail-on", "never",
                                 "--html", str(html), target="/delivery.xml")
             view = html.read_text(encoding="utf-8")
-            self.assertIn("Security basics<small>1 document", view)
+            self.assertIn("Security basics <span class=badge>1 document", view)
             self.assertIn("Enforced CSP present 0", view)
             self.assertIn("Framing restriction 0", view)
         page = report["pages"][0]["delivery"]
@@ -677,6 +709,10 @@ class AuditTest(unittest.TestCase):
             self.assertIn("id=copy-agent", rendered)
             self.assertIn("viewBox", rendered)
             self.assertNotIn("</textarea><script>window.injected", rendered)
+            self.assertIn("default-src 'none'", rendered)
+            nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", rendered)[1]
+            self.assertEqual(rendered.count(f'<script nonce="{nonce}">'), 2)
+            self.assertNotIn("<script>", rendered)
 
     @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
     def test_strict_audit_finds_cache_copy_and_accessibility_issues(self):
@@ -699,9 +735,15 @@ class AuditTest(unittest.TestCase):
             self.assertIn("0/1 CLS ≤ 0.03", view)
             self.assertIn("href='#page-1'", view)
             self.assertIn("Review first", view)
-            self.assertIn("Security basics<small>Not measured", view)
-            self.assertIn("3 need attention / 4 checked", view)
-            self.assertIn("Pass · Versioned URL and immutable cache", view)
+            self.assertIn("Security basics <span class=badge>Not measured", view)
+            self.assertIn("3 need attention</span>", view)
+            self.assertIn("4 checked</span>", view)
+            cards = view.split("<div class=score-cards>", 1)[1].split("<dl class=finding-meta>", 1)[0]
+            self.assertIn(f"stroke-dasharray='{audit['lab']['score']} 100'", cards)
+            self.assertNotIn("stroke-width=3/>", cards)
+            self.assertNotIn(" · ", view)
+            self.assertNotIn(">measured</span>", view)
+            self.assertIn("Pass</span> Versioned URL and immutable cache", view)
             self.assertIn("no-store prevents storing the asset", view)
             self.assertIn("365 days", view)
             self.assertIn("MMMM D, YYYY", audit["copy"]["date_formats"])
