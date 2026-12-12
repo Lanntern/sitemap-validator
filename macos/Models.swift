@@ -31,6 +31,11 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var mode: ScanMode = .standard
     var browser = false
     var strictQuality: Bool? = nil
+    var browserScenarios: Bool? = nil
+    var qualityRepeats: Int? = nil
+    var cruxFieldData: Bool? = nil
+    var copyStyle: String? = nil
+    var webDrivers: String? = nil
     var qualityDateFormat: String? = nil
     var typoDictionary: String? = nil
     var diagnostics = false
@@ -87,7 +92,14 @@ struct ScanOptions: Codable, Equatable, Sendable {
                 result += ["--browser", browserPath.path]
             }
             if strictQuality == true {
-                result += ["--quality"]
+                if browserScenarios == true {
+                    result += ["--deep", "--repeat", String(max(1, min(qualityRepeats ?? 3, 5)))]
+                    if cruxFieldData == true { result += ["--crux"] }
+                    appendLines(webDrivers ?? "", as: "--webdriver", to: &result)
+                } else {
+                    result += ["--quality"]
+                }
+                if let copyStyle, !copyStyle.isEmpty { result += ["--copy-style", copyStyle] }
                 if let format = qualityDateFormat, !format.isEmpty { result += ["--date-format", format] }
                 if let dictionary = typoDictionary, !dictionary.isEmpty { result += ["--typo-dictionary", dictionary] }
             }

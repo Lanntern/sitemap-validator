@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "browser_scenarios.hpp"
 #include "child_environment.hpp"
 
 #include <algorithm>
@@ -290,7 +291,10 @@ constexpr auto quality_observer = R"JS((() => {
     state.observers.push([observer, record]);
     return true;
   };
-  observe('largest-contentful-paint', e => state.lcp_ms = e.startTime);
+  observe('largest-contentful-paint', e => {
+    state.lcp_ms = e.startTime;
+    state.lcp_url = e.url;
+  });
   if (observe('layout-shift', e => {
     if (e.hadRecentInput) return;
     if (!session || e.startTime - last >= 1000 || e.startTime - first >= 5000) {
@@ -310,7 +314,7 @@ constexpr auto quality_snapshot = R"JS((() => {
   const nav = performance.getEntriesByType('navigation')[0];
   return {lcp_ms: state?.lcp_ms ?? null, cls: state?.cls ?? null, blocking_ms: state?.blocking_ms ?? null,
     ttfb_ms: nav ? nav.responseStart - nav.startTime : null,
-    page_origin: location.origin, language: document.documentElement.lang,
+    lcp_url: state?.lcp_url || '', page_origin: location.origin, language: document.documentElement.lang,
     text: (document.body?.innerText || '').slice(0, 180000)};
 })())JS";
 
@@ -335,6 +339,18 @@ string field(const Value& object, const char* key) {
 class PageAudit {
     const Url& url;
     Report& report;
+    const std::set<string>& origins;
+    string scenario;
+    struct Transfer {
+        string address;
+        bool browser_cache = false, service_worker = false;
+        int status = 0, wire_status = 0;
+        std::optional<Json::UInt64> bytes;
+    };
+    std::map<string, Transfer> transfers;
+    std::map<string, string> stylesheet_urls;
+    Value bfcache_reasons;
+    bool warm = false;
     std::set<std::pair<string, string>> seen;
     std::map<string, string> requests;
     unsigned emitted = 0;
@@ -345,12 +361,13 @@ class PageAudit {
     std::map<string, Value> quality_assets;
 
 public:
-    PageAudit(const Url& url, Report& report) : url(url), report(report) {}
+    PageAudit(const Url& url, Report& report, const std::set<string>& origins) : url(url), report(report), origins(origins) {}
     void finding(string severity, string code, string message, Value evidence = Value(Json::objectValue)) {
         if (message.size() > 2000) {
             message.resize(2000);
             message += " [truncated]";
         }
+        if (!scenario.empty() && evidence.isObject()) evidence["scenario"] = scenario;
         const auto key = std::make_pair(code, message);
         if (seen.contains(key)) return;
         if (emitted == 200) {
@@ -365,13 +382,35 @@ public:
     }
 
     void event(const Value& event) {
-        if (!started) return;
         auto name = field(event, "method");
         const auto& params = event["params"];
-        if (name == "Page.loadEventFired") {
+        if (name == "CSS.styleSheetAdded" && stylesheet_urls.size() < 1500) {
+            const auto& header = params["header"];
+            stylesheet_urls[field(header, "styleSheetId")] = field(header, "sourceURL");
+        }
+        if (!started) return;
+        const auto request_id = field(params, "requestId");
+        auto transfer = transfers.find(request_id);
+        if (name == "Page.backForwardCacheNotUsed") {
+            bfcache_reasons = params["notRestoredExplanations"];
+        } else if (name == "Network.requestServedFromCache" && transfer != transfers.end()) {
+            transfer->second.browser_cache = true;
+        } else if (name == "Network.responseReceivedExtraInfo" && transfer != transfers.end()) {
+            transfer->second.wire_status = params["statusCode"].asInt();
+        } else if (name == "Network.loadingFinished" && transfer != transfers.end()) {
+            const auto& bytes = params["encodedDataLength"];
+            if (bytes.isNumeric() && bytes.asDouble() >= 0 && bytes.asDouble() < 1e15)
+                transfer->second.bytes = static_cast<Json::UInt64>(bytes.asDouble());
+        } else if (name == "Page.loadEventFired") {
             loaded = true;
         } else if (name == "Network.requestWillBeSent") {
-            if (requests.size() < 10'000) requests[field(params, "requestId")] = field(params["request"], "url");
+            const auto address = field(params["request"], "url");
+            if (requests.size() < 10'000) requests[request_id] = address;
+            if ((inspect_quality || warm) && !request_id.empty() && transfers.size() < 4000) {
+                auto& row = transfers[request_id];
+                row = {};
+                row.address = address;
+            }
         } else if (name == "Network.loadingFailed" && !params["canceled"].asBool()) {
             auto url = requests.find(field(params, "requestId"));
             if (url == requests.end()) return;
@@ -382,6 +421,13 @@ public:
         } else if (name == "Network.responseReceived") {
             const auto& response = params["response"];
             const int status = response["status"].asInt();
+            if (transfer != transfers.end()) {
+                auto& row = transfer->second;
+                row.status = status;
+                row.browser_cache = row.browser_cache || response["fromDiskCache"].asBool() ||
+                                    response["fromPrefetchCache"].asBool();
+                row.service_worker = response["fromServiceWorker"].asBool();
+            }
             if (inspect_quality && status >= 200 && status < 300 && quality_assets.size() < 1500) {
                 const auto type = field(params, "type");
                 if (type == "Script" || type == "Stylesheet" || type == "Font" || type == "Image" || type == "Media") {
@@ -395,7 +441,8 @@ public:
                         for (const auto& name : headers.getMemberNames()) {
                             const auto key = lower(name);
                             if (key == "cache-control" || key == "age" || key == "expires" || key == "date" ||
-                                key == "etag" || key == "last-modified" || key == "vary")
+                                key == "etag" || key == "last-modified" || key == "vary" ||
+                                key == "cf-cache-status" || key == "x-cache" || key == "cache-status")
                                 asset["headers"][key] = headers[name];
                         }
                         quality_assets.insert_or_assign(address, std::move(asset));
@@ -429,7 +476,12 @@ public:
                 if (value.isConvertibleTo(Json::stringValue) && !value.isNull()) message += value.asString();
                 else message += field(arg, "description");
             }
-            finding(type == "warning" ? "warning" : "error", "browser.console_" + type, message);
+            const auto normalized = lower(message);
+            if (normalized.find("hydration failed") != string::npos || normalized.find("hydration mismatch") != string::npos ||
+                normalized.find("text content did not match") != string::npos)
+                finding("error", "browser.hydration_mismatch", message);
+            else
+                finding(type == "warning" ? "warning" : "error", "browser.console_" + type, message);
         } else if (name == "Log.entryAdded") {
             const auto& entry = params["entry"];
             auto level = field(entry, "level");
@@ -451,38 +503,86 @@ public:
         inspect_quality = options.quality;
         auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
         auto handle = [&](const Value& message) {
-            if (field(message, "sessionId") == session) event(message);
+            if (field(message, "sessionId") != session) return;
+            if (field(message, "method") == "Fetch.requestPaused") {
+                const auto& params = message["params"];
+                const auto address = field(params["request"], "url");
+                const auto destination = parse_url(address);
+                const auto frame = field(params, "frameId");
+                const bool main_document = (frame_id.empty() || frame == frame_id) && address != "about:blank";
+                const bool allowed = !main_document || (destination && origins.contains(destination->origin));
+                Value reply;
+                reply["requestId"] = params["requestId"];
+                if (!allowed) {
+                    reply["errorReason"] = "BlockedByClient";
+                    Value evidence;
+                    evidence["destination"] = address;
+                    finding("error", "browser.out_of_scope_navigation", "Browser navigation left the allowed site scope.", evidence);
+                }
+                cdp.send(allowed ? "Fetch.continueRequest" : "Fetch.failRequest", reply, session, deadline);
+            } else {
+                event(message);
+            }
         };
         auto call = [&](const string& method, Value params = Value(Json::objectValue)) {
             return cdp.command(method, std::move(params), session, deadline, handle);
         };
         for (const auto* domain : {"Page.enable", "Runtime.enable", "Log.enable", "Network.enable"}) call(domain);
         frame_id = field(call("Page.getFrameTree")["frameTree"]["frame"], "id");
-        if (options.quality) {
+        Value interception;
+        interception["patterns"][0]["resourceType"] = "Document";
+        call("Fetch.enable", interception);
+        auto add_script = [&](const char* source) {
             Value observer;
-            observer["source"] = quality_observer;
+            observer["source"] = source;
             observer["worldName"] = "SiteAuditQuality";
             call("Page.addScriptToEvaluateOnNewDocument", observer);
+        };
+        auto set_cache = [&](bool cold) {
             Value cache;
-            cache["cacheDisabled"] = true;
+            cache["cacheDisabled"] = cold;
             call("Network.setCacheDisabled", cache);
+            Value worker;
+            worker["bypass"] = cold;
+            call("Network.setBypassServiceWorker", worker);
+        };
+        auto wait_events = [&](unsigned milliseconds) {
+            auto stop = std::min(deadline, Clock::now() + std::chrono::milliseconds(milliseconds));
+            while (Clock::now() < stop) {
+                auto message = cdp.receive(stop);
+                if (!message) break;
+                handle(*message);
+            }
+        };
+        auto navigate = [&](const string& address) {
+            loaded = false;
+            Value input;
+            input["url"] = address;
+            auto nav = call("Page.navigate", input);
+            if (nav.isMember("errorText")) throw std::runtime_error(nav["errorText"].asString());
+            if (!nav.isMember("loaderId") && address != url.absolute) return nav; // Same-document history changes.
+            while (!loaded) {
+                auto message = cdp.receive(deadline);
+                if (!message) throw std::runtime_error("Timed out waiting for the page load event");
+                handle(*message);
+            }
+            return nav;
+        };
+        if (options.quality) {
+            add_script(quality_observer);
+            set_cache(true);
         }
-        Value navigate;
-        navigate["url"] = url.absolute;
+        if (options.deep) {
+            add_script(scenarios::boot);
+            for (const auto* command : {"DOM.enable", "CSS.enable", "Profiler.enable", "CSS.startRuleUsageTracking"})
+                call(command);
+            Value coverage;
+            coverage["detailed"] = true;
+            call("Profiler.startPreciseCoverage", coverage);
+        }
         started = true;
-        auto nav = call("Page.navigate", navigate);
-        if (nav.isMember("errorText")) throw std::runtime_error(nav["errorText"].asString());
-        while (!loaded) {
-            auto message = cdp.receive(deadline);
-            if (!message) throw std::runtime_error("Timed out waiting for the page load event");
-            handle(*message);
-        }
-        auto settle = std::min(deadline, Clock::now() + std::chrono::milliseconds(options.browser_wait));
-        while (Clock::now() < settle) {
-            auto message = cdp.receive(settle);
-            if (!message) break;
-            handle(*message);
-        }
+        auto nav = navigate(url.absolute);
+        wait_events(options.browser_wait);
         Value evaluation;
         evaluation["expression"] = inspection;
         evaluation["returnByValue"] = true;
@@ -499,6 +599,34 @@ public:
             if (options.quality) {
                 options.step("quality", url.absolute);
                 auto assets = Value(Json::arrayValue);
+                deadline = Clock::now() + std::chrono::seconds(options.timeout);
+                unsigned sampled_files = 0;
+                const auto final_address = parse_url(field(metadata, "url"));
+                for (const auto& [request, transfer] : transfers) {
+                    const auto it = quality_assets.find(transfer.address);
+                    if (it == quality_assets.end() || !transfer.bytes) continue;
+                    auto& asset = it->second;
+                    asset["cold_transfer_bytes"] = *transfer.bytes;
+                    const auto address = parse_url(transfer.address);
+                    if (!options.deep || sampled_files >= 24 || *transfer.bytes > 256 * 1024 ||
+                        !final_address || !address || address->origin != final_address->origin ||
+                        lower(field(asset["headers"], "cache-control")).find("immutable") == string::npos ||
+                        !asset["body_fingerprint"].isNull()) continue;
+                    ++sampled_files;
+                    Value input;
+                    input["requestId"] = request;
+                    try {
+                        const auto response = call("Network.getResponseBody", input);
+                        const auto body = field(response, "body");
+                        if (response["body"].isString() && body.size() <= 384 * 1024) {
+                            asset["body_fingerprint"] = body_fingerprint(body);
+                            asset["fingerprint_base64"] = response["base64Encoded"].asBool();
+                        }
+                    } catch (const std::exception&) {
+                        // Large or expired browser buffers can make an individual asset unavailable.
+                        if (Clock::now() >= deadline) break;
+                    }
+                }
                 for (const auto& [address, asset] : quality_assets) assets.append(asset);
                 inspect_quality = false;
                 Value vitals, accessibility;
@@ -520,12 +648,318 @@ public:
                     };
                     evaluate(quality_observer);
                     vitals = evaluate(quality_snapshot);
-                    if (!axe_source.empty()) {
+                    if (options.deep) {
+                        auto& deep = metadata["deep"];
+                        deep["browser_wait_ms"] = options.browser_wait;
+                        deep["network_profile"] = "unthrottled";
+                        deep["viewport"] = evaluate("({width:innerWidth,height:innerHeight,device_scale:devicePixelRatio})");
+                        deep["observations"] = Value(Json::objectValue);
+                        deep["baseline"] = vitals;
+                        deep["baseline"].removeMember("text");
+                        deep["index"] = evaluate(scenarios::index);
+                        for (const auto& issue : deep["index"]["invalid_json_ld"]) {
+                            report.add("warning", "seo.invalid_json_ld", url.absolute, "A rendered JSON-LD block is invalid.", {}, 0,
+                                       "Correct the indicated script block and verify it against the vocabulary you use.", issue);
+                        }
+                        auto& steps = deep["observations"];
+                        auto run = [&](const string& name, auto&& action) {
+                            scenario = name;
+                            deadline = Clock::now() + std::chrono::seconds(options.timeout);
+                            options.step(name, url.absolute);
+                            try {
+                                auto result = action();
+                                if (!result.isObject()) throw std::runtime_error("The browser did not return scenario evidence.");
+                                auto& step = steps[name];
+                                step = std::move(result);
+                                if (!step.isMember("status")) step["status"] = "measured";
+                            } catch (const std::exception& error) {
+                                steps[name]["status"] = "incomplete";
+                                steps[name]["reason"] = error.what();
+                                report.incomplete_urls.insert(url.absolute);
+                                report.complete = false;
+                                steps[name]["scenario"] = name;
+                                report.add("warning", "scenario.incomplete", url.absolute, "A browser scenario did not finish.", {}, 0,
+                                           "Inspect the named scenario and retry with a longer timeout.", steps[name]);
+                            }
+                        };
+                        auto capture = [&] {
+                            Value input;
+                            input["format"] = "jpeg";
+                            input["quality"] = 44;
+                            const auto data = field(call("Page.captureScreenshot", input), "data");
+                            return data.size() <= 180'000 ? data : string{};
+                        };
+                        // Keep initial axe before keyboard actions or viewport changes.
+                        run("accessibility", [&] {
+                            Value status;
+                            if (axe_source.empty()) { status["status"] = "unavailable"; return status; }
+                            evaluate(axe_source);
+                            accessibility = evaluate(axe_audit, true);
+                            status["rules_needing_review"] = accessibility["incomplete"].size();
+                            return status;
+                        });
+                        run("scroll", [&] {
+                            Value result;
+                            const auto before = capture();
+                            evaluate("siteAudit.phase='scroll'; siteAudit.shifts=[]; siteAudit.scrollEnd=false");
+                            for (unsigned step = 1; step <= 6; ++step) {
+                                if (!evaluate("(async()=>{siteAudit.scrollStep=" + std::to_string(step) +
+                                    "; const y=scrollY; scrollBy({top:Math.max(240,innerHeight*.8),behavior:'instant'});"
+                                    " await siteAudit.wait(190); siteAudit.scrollEnd=scrollY===y; return !siteAudit.scrollEnd})()", true).asBool()) break;
+                            }
+                            evaluate("siteAudit.phase=''");
+                            result["shifts"] = evaluate("siteAudit.shifts");
+                            double maximum = 0, window = 0, first = 0, last = 0;
+                            for (const auto& shift : result["shifts"]) {
+                                const auto now = shift["at_ms"].asDouble();
+                                if (now - last >= 1000 || now - first >= 5000 || window == 0) { first = now; window = 0; }
+                                last = now;
+                                window += shift["value"].asDouble();
+                                maximum = std::max(maximum, window);
+                            }
+                            result["post_load_cls"] = maximum;
+                            result["scroll_steps"] = evaluate("siteAudit.scrollStep ?? 0");
+                            result["reached_end"] = evaluate("siteAudit.scrollEnd");
+                            if (maximum > .03) {
+                                result["before_jpeg"] = before;
+                                result["after_jpeg"] = capture();
+                                finding(maximum > .10 ? "error" : "warning", "performance.post_load_cls",
+                                        "Content shifted while scrolling after load.", result);
+                            }
+                            evaluate("scrollTo({top:0,behavior:'instant'})");
+                            return result;
+                        });
+                        auto key = [&](const string& name, unsigned code, unsigned modifiers = 0) {
+                            Value input;
+                            input["key"] = name;
+                            input["code"] = name;
+                            input["windowsVirtualKeyCode"] = code;
+                            input["modifiers"] = modifiers;
+                            input["type"] = "rawKeyDown";
+                            call("Input.dispatchKeyEvent", input);
+                            input["type"] = "keyUp";
+                            call("Input.dispatchKeyEvent", input);
+                        };
+                        run("keyboard", [&] {
+                            Value result;
+                            result["focus"] = Value(Json::arrayValue);
+                            std::set<string> visited;
+                            for (unsigned i = 0; i < 16; ++i) {
+                                key("Tab", 9);
+                                auto focused = evaluate(scenarios::focus);
+                                const auto selector = field(focused, "selector");
+                                if (selector.empty()) continue;
+                                if (!visited.insert(selector).second) break;
+                                result["focus"].append(focused);
+                                if (focused["visible_cue"].isBool() && !focused["visible_cue"].asBool())
+                                    result["focus_indicator_review"].append(focused["selector"]);
+                                if (focused["skip_link"].isBool() && focused["skip_link"].asBool() &&
+                                    !result.isMember("skip_link")) {
+                                    key("Enter", 13);
+                                    const auto outcome = evaluate(R"JS((() => {
+                                      let target;
+                                      try { target = document.getElementById(decodeURIComponent(location.hash.slice(1))); }
+                                      catch { return false; }
+                                      return Boolean(target && (target === document.activeElement || target.contains(document.activeElement)));
+                                    })())JS");
+                                    result["skip_link"]["focus_moved"] = outcome;
+                                    result["skip_link"]["selector"] = selector;
+                                    if (outcome.isBool() && !outcome.asBool())
+                                        report.add("warning", "a11y.skip_link_focus", url.absolute,
+                                                   "The skip link did not move keyboard focus to its destination.", {}, 0,
+                                                   "Give the destination a focusable target and confirm that Tab continues in the main content.",
+                                                   result["skip_link"]);
+                                }
+                                if (focused["covered"].asBool() || focused["outside_modal"].asBool())
+                                    report.add("warning", "a11y.focus_obscured", url.absolute,
+                                        "A keyboard focus target appears obscured or outside the active modal.", {}, 0,
+                                        "Check the focused control while tabbing and move overlays or focus as needed.", focused);
+                            }
+                            key("Tab", 9, 8);
+                            result["reverse_focus"] = evaluate(scenarios::focus);
+                            result["focus_targets"] = static_cast<Json::UInt>(visited.size());
+                            result["maximum_forward_steps"] = 16;
+                            result["status"] = visited.empty() ? "needs review" : "measured";
+                            return result;
+                        });
+                        run("interactions", [&] {
+                            Value result;
+                            const auto actions = evaluate(scenarios::safe_actions);
+                            result["actions"] = Value(Json::arrayValue);
+                            for (Json::ArrayIndex i = 0; i < actions.size(); ++i) {
+                                auto action = actions[i];
+                                auto kind = field(action, "action");
+                                const auto ref = "siteAudit.actions[" + std::to_string(i) + "].element";
+                                evaluate("siteAudit.phase='interaction:" + kind + "'; " + ref + ".focus({preventScroll:true})");
+                                evaluate("siteAudit.actionBefore=performance.now()");
+                                if (kind == "search") {
+                                    Value input;
+                                    input["text"] = "audit";
+                                    call("Input.insertText", input);
+                                } else {
+                                    key("Enter", 13);
+                                }
+                                const auto paint = evaluate("(async()=>{await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));"
+                                    " return performance.now()-siteAudit.actionBefore})()", true);
+                                action["next_paint_probe_ms"] = paint;
+                                wait_events(180);
+                                if (kind == "menu") {
+                                    if (!axe_source.empty()) {
+                                        auto opened = evaluate(axe_audit, true);
+                                        Value initial(Json::objectValue);
+                                        for (const auto& rule : accessibility["violations"]) initial[field(rule, "id")] = rule["count"];
+                                        for (const auto& rule : opened["violations"]) {
+                                            const auto name = field(rule, "id");
+                                            if (rule["count"].asUInt() > initial[name].asUInt())
+                                                report.add("warning", "a11y.open_state." + name, url.absolute, field(rule, "help"), {}, 0,
+                                                           "Open the indicated component and review the new axe violations.", rule);
+                                        }
+                                        action["manual_rules"] = opened["incomplete"].size();
+                                    }
+                                    const auto modal_focus = evaluate(scenarios::focus);
+                                    if (modal_focus["outside_modal"].asBool())
+                                        report.add("warning", "a11y.modal_initial_focus", url.absolute,
+                                                   "Keyboard focus remained outside the open modal.", {}, 0,
+                                                   "Move focus inside the modal when opening it.", modal_focus);
+                                    const auto modal_open = evaluate("Boolean(document.querySelector('dialog:modal,[aria-modal=true]:not([hidden])')?.getClientRects().length)");
+                                    if (modal_open.isBool() && modal_open.asBool()) {
+                                        key("Tab", 9);
+                                        const auto tab = evaluate(scenarios::focus);
+                                        if (tab["outside_modal"].asBool())
+                                            report.add("warning", "a11y.modal_focus_escape", url.absolute,
+                                                       "Tab moved focus outside the open modal.", {}, 0,
+                                                       "Keep keyboard focus inside the modal until it closes.", tab);
+                                        action["modal_tested"] = true;
+                                    }
+                                }
+                                auto before = evaluate(scenarios::focus);
+                                key("Escape", 27);
+                                action["focus_before_escape"] = before;
+                                action["focus_after_escape"] = evaluate(scenarios::focus);
+                                if (action["modal_tested"].asBool()) {
+                                    const auto open = evaluate("Boolean(document.querySelector('dialog:modal,[aria-modal=true]:not([hidden])')?.getClientRects().length)");
+                                    if (open.isBool() && open.asBool())
+                                        finding("warning", "a11y.modal_escape", "The modal remained open after pressing Escape.", action);
+                                    else if (field(action["focus_after_escape"], "selector") != field(action, "selector"))
+                                        finding("warning", "a11y.modal_focus_return", "Closing the modal did not restore focus to the opener.", action);
+                                }
+                                if (kind == "search")
+                                    evaluate(ref + ".value=''; " + ref + ".dispatchEvent(new Event('input',{bubbles:true}))");
+                                result["actions"].append(action);
+                            }
+                            evaluate("siteAudit.phase=''");
+                            result["event_timings"] = evaluate("siteAudit.events");
+                            for (const auto& timing : result["event_timings"])
+                                if (timing["duration_ms"].asDouble() > 200)
+                                    finding("warning", "performance.slow_interaction", "An audited interaction exceeded 200 ms.", timing);
+                            if (actions.empty()) result["status"] = "no eligible controls";
+                            return result;
+                        });
+                        run("layout", [&] {
+                            Value result;
+                            const auto apply = [&](int width, int height, double dpr) {
+                                Value screen;
+                                screen["width"] = width; screen["height"] = height;
+                                screen["deviceScaleFactor"] = dpr; screen["mobile"] = false;
+                                call("Emulation.setDeviceMetricsOverride", screen);
+                            };
+                            apply(320, 780, 1);
+                            evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
+                            result["reflow"] = evaluate(scenarios::layout);
+                            const auto& reflow = result["reflow"];
+                            if (reflow["document_width"].asInt() > reflow["viewport_width"].asInt() + 4 ||
+                                !reflow["clipped_controls"].empty()) {
+                                result["screenshot_jpeg"] = capture();
+                                finding("warning", "a11y.narrow_reflow", "The page appears to overflow at 320 CSS pixels.", result);
+                            }
+                            call("Emulation.clearDeviceMetricsOverride");
+                            if (!axe_source.empty()) {
+                                const auto theme = [&](const string& value) {
+                                    Value media;
+                                    media["features"][0]["name"] = "prefers-color-scheme";
+                                    media["features"][0]["value"] = value;
+                                    call("Emulation.setEmulatedMedia", media);
+                                    evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
+                                    auto checks = evaluate(axe_audit, true);
+                                    for (const auto& item : checks["violations"]) {
+                                        if (field(item, "id") != "color-contrast") continue;
+                                        auto evidence = item;
+                                        evidence["theme"] = value;
+                                        report.add("warning", "a11y.theme_contrast", url.absolute,
+                                                   "Text contrast fails in the " + value + " theme.", {}, 0,
+                                                   "Check the reported colors in the selected theme.", evidence);
+                                    }
+                                    return checks;
+                                };
+                                for (const auto* value : {"light", "dark"}) {
+                                    auto checks = theme(value);
+                                    result[value]["violations"] = checks["violations"].size();
+                                    result[value]["needs_review"] = checks["incomplete"];
+                                }
+                                call("Emulation.setEmulatedMedia");
+                            }
+                            return result;
+                        });
+                        run("coverage", [&] {
+                            Value result;
+                            const auto styles = call("CSS.stopRuleUsageTracking")["ruleUsage"];
+                            std::map<string, std::pair<unsigned, unsigned>> css;
+                            for (const auto& range : styles) {
+                                const auto it = stylesheet_urls.find(field(range, "styleSheetId"));
+                                if (it == stylesheet_urls.end() || it->second.empty()) continue;
+                                auto& [seen, used] = css[it->second];
+                                ++seen;
+                                if (range["used"].asBool()) ++used;
+                            }
+                            for (const auto& [address, counts] : css) {
+                                Value row;
+                                row["url"] = address; row["rules"] = counts.first; row["used_rules"] = counts.second;
+                                result["stylesheets"].append(row);
+                            }
+                            const auto scripts = call("Profiler.takePreciseCoverage")["result"];
+                            for (const auto& script : scripts) {
+                                const auto address = field(script, "url");
+                                if (!parse_url(address) || result["scripts"].size() >= 150) continue;
+                                unsigned count = 0, used = 0;
+                                for (const auto& function : script["functions"]) {
+                                    if (function["ranges"].empty()) continue;
+                                    ++count;
+                                    if (function["ranges"][0]["count"].asUInt64() > 0) ++used;
+                                }
+                                Value row;
+                                row["url"] = address; row["functions"] = count; row["called_functions"] = used;
+                                result["scripts"].append(row);
+                            }
+                            call("Profiler.stopPreciseCoverage");
+                            result["preloads"] = evaluate(scenarios::preload);
+                            for (const auto& preload : result["preloads"])
+                                if (preload["transfers"].asUInt() > 1)
+                                    report.add("warning", "performance.preload_repeat_transfer", url.absolute,
+                                               "A preloaded URL transferred more than once in the tested scenarios.", {}, 0,
+                                               "Check matching credentials, resource type and cache policy.", preload);
+                            return result;
+                        });
+                        // Finish document-local scenarios before leaving this execution context.
+                        run("navigation", [&] {
+                            return check_history(call, evaluate, wait_events, url, report);
+                        });
+                        const auto cold_vitals = vitals;
+                        run("repeats", [&] {
+                            return check_repeats(call, navigate, wait_events, set_cache, options, cold_vitals);
+                        });
+                        run("warm-cache", [&] {
+                            return check_revisit(navigate, wait_events, set_cache, options, assets);
+                        });
+                        if (options.crux) deep["field"] = field_vitals(url, options.timeout);
+                        scenario.clear();
+                    } else if (!axe_source.empty()) {
                         options.step("accessibility", url.absolute);
                         evaluate(axe_source);
                         accessibility = evaluate(axe_audit, true);
                     }
                 } catch (const std::exception& error) {
+                    report.complete = false;
+                    report.incomplete_urls.insert(url.absolute);
                     report.add("warning", "quality.browser_incomplete", url.absolute, error.what(), {}, 0,
                                "Retry with a longer browser timeout and check whether the page finishes loading.");
                 }
@@ -535,6 +969,148 @@ public:
         metadata["findings"] = emitted;
         metadata["requested_url"] = url.absolute;
         return metadata;
+    }
+
+    Value check_history(auto& call, auto& evaluate, auto& wait_events, const Url& page, Report& output) {
+        Value result;
+        const auto initial_history = call("Page.getNavigationHistory");
+        const auto index = initial_history["currentIndex"].asUInt();
+        const auto& entries = initial_history["entries"];
+        if (entries.size() <= index) {
+            result["status"] = "unavailable";
+            return result;
+        }
+        // Use an explicitly marked read-only link on a test deployment when available.
+        const auto before = evaluate(scenarios::history_state);
+        const auto probe = evaluate("document.querySelector('a[data-site-audit-navigation][href]')?.href || ''");
+        const auto destination = probe.isString() ? parse_url(probe.asString()) : std::nullopt;
+        Value away;
+        const auto current = parse_url(field(before, "url"));
+        away["url"] = destination && current && destination->origin == current->origin &&
+                      destination->absolute != current->absolute && !destination->fragment ?
+                      destination->absolute : "about:blank";
+        result["visited"] = away["url"];
+        const auto navigation = call("Page.navigate", away);
+        if (navigation.isMember("errorText")) throw std::runtime_error("Could not leave the page to test Back.");
+        wait_events(150);
+        bfcache_reasons = {};
+        Value back;
+        back["entryId"] = entries[index]["id"];
+        call("Page.navigateToHistoryEntry", back);
+        wait_events(300);
+        const auto frame = call("Page.getFrameTree")["frameTree"]["frame"];
+        Value world;
+        world["frameId"] = frame["id"];
+        world["worldName"] = "SiteAuditQuality";
+        Value input;
+        input["contextId"] = call("Page.createIsolatedWorld", world)["executionContextId"];
+        input["expression"] = scenarios::history_state;
+        input["returnByValue"] = true;
+        const auto response = call("Runtime.evaluate", input);
+        const auto& after = response["result"]["value"];
+        if (!after.isObject() || field(before, "url") != field(after, "url"))
+            throw std::runtime_error("Could not observe the original document after Back.");
+        result["restored_from_bfcache"] = after["restored"];
+        result["had_saved_scroll"] = before["x"].asDouble() != 0 || before["y"].asDouble() != 0;
+        result["controls_observed"] = before["controls"].size();
+        result["reasons"] = bfcache_reasons;
+        result["scroll_restored"] = std::abs(before["x"].asDouble() - after["x"].asDouble()) <= 3 &&
+                                    std::abs(before["y"].asDouble() - after["y"].asDouble()) <= 3;
+        result["focus_restored"] = before["focus"] == after["focus"];
+        result["control_state_restored"] = before["controls"] == after["controls"];
+        if (!result["scroll_restored"].asBool() || !result["control_state_restored"].asBool())
+            output.add("warning", "browser.back_state_changed", page.absolute,
+                       "Going Back changed the page’s scroll position or form control state.", {}, 0,
+                       "Check history restoration and avoid discarding user input when the page loads again.", result);
+        else if (!bfcache_reasons.empty())
+            output.add("info", "browser.bfcache_ineligible", page.absolute, "The browser reloaded the page on Back.", {}, 0,
+                       "Review the browser’s eligibility reasons for this navigation.", result);
+        return result;
+    }
+
+    Value check_repeats(auto& call, auto& navigate, auto& wait_events, auto& set_cache,
+                        const Options& options, const Value& first) {
+        Value result;
+        set_cache(true);
+        std::vector<Value> samples{first};
+        for (unsigned i = 1; i < options.repeat; ++i) {
+            navigate("about:blank");
+            navigate(url.absolute);
+            wait_events(options.browser_wait);
+            Value world;
+            world["frameId"] = call("Page.getFrameTree")["frameTree"]["frame"]["id"];
+            world["worldName"] = "SiteAuditQuality";
+            Value input;
+            input["contextId"] = call("Page.createIsolatedWorld", world)["executionContextId"];
+            input["expression"] = quality_snapshot;
+            input["returnByValue"] = true;
+            const auto response = call("Runtime.evaluate", input);
+            const auto& sample = response["result"]["value"];
+            if (!sample.isObject()) throw std::runtime_error("Cold repeat did not produce browser timings.");
+            samples.push_back(sample);
+        }
+        result["runs"] = static_cast<unsigned>(samples.size());
+        for (const auto* metric : {"lcp_ms", "ttfb_ms", "cls", "blocking_ms"}) {
+            std::vector<double> values;
+            for (const auto& sample : samples)
+                if (sample[metric].isNumeric()) values.push_back(sample[metric].asDouble());
+            if (values.empty()) continue;
+            std::ranges::sort(values);
+            auto& row = result["metrics"][metric];
+            row["samples"] = static_cast<unsigned>(values.size());
+            row["minimum"] = values.front();
+            row["maximum"] = values.back();
+            row["median"] = (values[(values.size() - 1) / 2] + values[values.size() / 2]) / 2;
+        }
+        return result;
+    }
+
+    Value check_revisit(auto& navigate, auto& wait_events, auto& set_cache,
+                        const Options& options, const Value& assets) {
+        Value result;
+        set_cache(false);
+        navigate("about:blank");
+        navigate(url.absolute);
+        wait_events(options.browser_wait);
+        navigate("about:blank");
+        transfers.clear();
+        warm = true;
+        try {
+            navigate(url.absolute);
+            wait_events(options.browser_wait);
+        } catch (...) {
+            warm = false;
+            throw;
+        }
+        warm = false;
+        std::map<string, Value> observed;
+        for (const auto& [id, request] : transfers) {
+            if (!request.status) continue;
+            auto& row = observed[request.address];
+            const auto cached = request.wire_status == 304 ? "revalidated" : request.service_worker ? "service worker" :
+                                request.browser_cache ? "browser cache" : request.bytes ? "network" : "unknown";
+            if (!row.isMember("delivery") || (request.bytes && *request.bytes > 0) || request.wire_status == 304)
+                row["delivery"] = cached;
+            if (request.bytes) row["transfer_bytes"] = row["transfer_bytes"].asUInt64() + *request.bytes;
+        }
+        Json::UInt64 total = 0;
+        result["assets"] = Value(Json::arrayValue);
+        for (const auto& cold : assets) {
+            const auto address = field(cold, "url");
+            auto row = observed.contains(address) ? observed.at(address) : Value(Json::objectValue);
+            if (!row.isMember("delivery")) row["delivery"] = "unobserved";
+            row["url"] = address;
+            row["cold_transfer_bytes"] = cold["cold_transfer_bytes"];
+            row["cdn_cache"] = field(cold["headers"], "cf-cache-status");
+            if (field(row, "cdn_cache").empty()) row["cdn_cache"] = field(cold["headers"], "cache-status");
+            if (field(row, "cdn_cache").empty()) row["cdn_cache"] = field(cold["headers"], "x-cache");
+            total += row["transfer_bytes"].asUInt64();
+            result["assets"].append(std::move(row));
+        }
+        result["observed_transfer_bytes"] = total;
+        result["assets_sampled"] = result["assets"].size();
+        result["status"] = result["assets"].empty() ? "no eligible assets" : "measured";
+        return result;
     }
 
     void check_html(const Value& metadata, const Options& options) {
@@ -577,7 +1153,7 @@ public:
 };
 }
 
-void run_browser(const Options& options, const std::vector<Url>& urls, Report& report) {
+void run_browser(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report) {
     try {
         string axe_source;
         if (options.quality && !options.axe_script.empty()) {
@@ -609,24 +1185,34 @@ void run_browser(const Options& options, const std::vector<Url>& urls, Report& r
         size_t completed = 0;
         for (const auto& url : urls) {
             options.step("browser", url.absolute, completed, urls.size());
-            Value close;
+            Value close, context;
             try {
                 Value target;
                 target["url"] = "about:blank";
+                if (options.deep) {
+                    context["browserContextId"] = call("Target.createBrowserContext")["browserContextId"];
+                    if (!context["browserContextId"].isString()) throw std::runtime_error("Chromium did not create an isolated browser context.");
+                    target["browserContextId"] = context["browserContextId"];
+                }
                 target["targetId"] = call("Target.createTarget", target)["targetId"];
                 close["targetId"] = target["targetId"];
                 Value attach;
                 attach["targetId"] = target["targetId"];
                 attach["flatten"] = true;
                 string session = call("Target.attachToTarget", attach)["sessionId"].asString();
-                auto result = PageAudit(url, report).scan(browser, session, options, axe_source);
+                auto result = PageAudit(url, report, origins).scan(browser, session, options, axe_source);
                 result["browser"] = version["product"];
                 report.browsers.append(result);
             } catch (const std::exception& error) {
                 report.complete = false;
                 report.add("error", "browser.scan_failed", url.absolute, error.what());
             }
-            if (!close.isNull()) call("Target.closeTarget", close);
+            try {
+                if (context["browserContextId"].isString()) call("Target.disposeBrowserContext", context);
+                else if (!close.isNull()) call("Target.closeTarget", close);
+            } catch (const std::exception& error) {
+                report.add("warning", "browser.cleanup_failed", url.absolute, error.what());
+            }
             options.step("browser", {}, ++completed, urls.size());
         }
     } catch (const std::exception& error) {

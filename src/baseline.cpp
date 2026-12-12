@@ -38,6 +38,13 @@ Value audit_profile(const Options& options) {
     if (options.quality) {
         profile["quality"] = true;
         profile["quality_pages"] = options.quality_pages;
+        if (options.deep) {
+            profile["deep"] = true;
+            profile["repeat"] = options.repeat;
+            profile["crux"] = options.crux;
+            profile["webdriver"] = list(options.webdriver);
+        }
+        if (!options.copy_style.empty()) profile["custom_copy_style"] = true;
         profile["axe_script"] = !options.axe_script.empty();
         profile["typo_dictionary"] = options.typo_dictionary;
         profile["date_format"] = options.date_format;
@@ -85,7 +92,7 @@ Identity identity(const Value& value) {
         variant = message.substr(0, message.find('\n'));
     }
     if (evidence.isObject()) {
-        for (const auto* key : {"agent", "alternate_url", "hreflang", "resource_url", "source_url"}) {
+        for (const auto* key : {"agent", "alternate_url", "hreflang", "resource_url", "source_url", "selector", "scenario", "destination", "anchor", "preferred", "metric"}) {
             if (evidence[key].isString()) variant += "\n" + evidence[key].asString();
         }
     }
@@ -160,6 +167,56 @@ void Report::compare(const Value& previous) {
                                        previous["coverage_complete"].asBool();
     }
     const bool comparable = previous.isMember("audit_profile") && previous["audit_profile"] == profile;
+    const bool deep_profile = profile.isMember("deep") && profile["deep"].asBool();
+    if (comparable && deep_profile && previous["browser_pages"].isArray()) {
+        std::map<string, const Value*> old_pages;
+        std::map<string, std::set<std::pair<string, bool>>> old_assets, new_assets;
+        auto assets = [](const Value& page, auto& collected) {
+            for (const auto& asset : page["quality"]["cache"]["assets"]) {
+                const auto vary = lower(asset["headers"]["vary"].asString());
+                if (asset["immutable"].asBool() && asset["body_fingerprint"].isString() &&
+                    (vary.empty() || vary == "accept-encoding") && asset["url"].isString()) {
+                    collected[asset["url"].asString()].emplace(asset["body_fingerprint"].asString(),
+                        asset["fingerprint_base64"].asBool());
+                }
+            }
+        };
+        for (const auto& page : previous["browser_pages"]) {
+            old_pages.emplace(page["requested_url"].asString(), &page);
+            assets(page, old_assets);
+        }
+        for (const auto& page : browsers) {
+            assets(page, new_assets);
+            const auto address = page["requested_url"].asString();
+            const auto match = old_pages.find(address);
+            if (match == old_pages.end() || (*match->second)["browser"] != page["browser"] ||
+                (*match->second)["deep"]["viewport"] != page["deep"]["viewport"]) continue;
+            const auto& before = (*match->second)["deep"]["observations"]["repeats"]["metrics"];
+            const auto& after = page["deep"]["observations"]["repeats"]["metrics"];
+            for (const auto* metric : {"lcp_ms", "ttfb_ms", "cls", "blocking_ms"}) {
+                const auto& a = before[metric];
+                const auto& b = after[metric];
+                if (a["samples"].asUInt() < 3 || b["samples"].asUInt() < 3 ||
+                    !a["maximum"].isNumeric() || !b["minimum"].isNumeric()) continue;
+                const auto gap = b["minimum"].asDouble() - a["maximum"].asDouble();
+                const auto floor = string(metric) == "cls" ? .02 : 60.0;
+                if (gap <= floor || b["median"].asDouble() <= a["median"].asDouble() * 1.15) continue;
+                Value evidence;
+                evidence["metric"] = metric;
+                evidence["before"] = a;
+                evidence["after"] = b;
+                add("warning", "performance.repeat_regression", address, "Repeated measurements show a slower result than the baseline.",
+                    {}, 0, "Inspect the metric and compare the affected page under the same test conditions.", evidence);
+            }
+        }
+        for (const auto& [address, observed] : new_assets) {
+            const auto former = old_assets.find(address);
+            if (former == old_assets.end() || former->second.size() != 1 || observed.size() != 1 ||
+                former->second.begin()->second != observed.begin()->second || former->second == observed) continue;
+            add("error", "cache.immutable_bytes_changed", address, "A long-lived immutable asset changed without a new URL.",
+                {}, 0, "Publish changed bytes at a new fingerprinted URL and update references.");
+        }
+    }
     const bool can_resolve = comparable && complete;
     baseline["comparable_scope"] = comparable;
     baseline["fixed_eligible"] = can_resolve;
@@ -199,8 +256,14 @@ void Report::compare(const Value& previous) {
             auto url = item["url"].asString();
             auto sitemap = item["sitemap"].asString();
             bool verified = can_resolve && !incomplete_urls.contains(url) && !incomplete_urls.contains(sitemap);
-            if (code.starts_with("browser.") || code.starts_with("html.") || code.starts_with("policy.rendered_"))
+            if (code.starts_with("browser.") || code.starts_with("html.") || code.starts_with("policy.rendered_") ||
+                code.starts_with("a11y.") || code.starts_with("performance.") || code.starts_with("copy.") || code.starts_with("seo."))
                 verified = verified && observed_browser.contains(url);
+            // The scan's configuration alone cannot prove a particular interaction, target or asset was re-observed.
+            if (deep_profile && (code.starts_with("scenario.") || code.starts_with("cross_browser.") ||
+                code.starts_with("a11y.") || code.starts_with("seo.") || code.starts_with("performance.") ||
+                code == "cache.immutable_bytes_changed"))
+                verified = false;
             if (sitemap.empty() && (code.starts_with("page.") || code == "policy.noindex" ||
                 code == "policy.robots_disallowed" || code == "policy.preview_canonical"))
                 verified = verified && observed_pages.contains(url);

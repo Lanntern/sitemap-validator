@@ -68,9 +68,10 @@ struct Options {
     string gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
-    bool sitemap_only = false, quality = false;
-    unsigned quality_pages = 3;
-    string axe_script, typo_dictionary, date_format;
+    bool sitemap_only = false, quality = false, deep = false, crux = false;
+    unsigned quality_pages = 3, repeat = 3;
+    string axe_script, typo_dictionary, date_format, copy_style;
+    std::vector<string> webdriver;
     std::function<void(std::string_view, std::string_view, size_t, size_t)> progress;
 
     void step(std::string_view stage, std::string_view item = {}, size_t completed = 0, size_t total = 0) const {
@@ -149,7 +150,10 @@ void advanced_audit(const Options& options, const Url& root, const std::set<stri
 void audit_extensions(const Options& options, const std::set<string>& origins, const Value& media, Report& report);
 void write_csv(const std::filesystem::path& path, const Report& report, const string& rule);
 Report run_audit(const Options& options);
-void run_browser(const Options& options, const std::vector<Url>& urls, Report& report);
+void run_browser(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report);
+void audit_webdrivers(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report);
+Value field_vitals(const Url& url, unsigned timeout);
+void audit_site_graph(const Options& options, const std::set<string>& origins, Report& report);
 void audit_date_consistency(const Options& options, Report& report);
 Value audit_quality(const Options& options, const Url& url, const Value& rendered, const Value& assets,
                     const Value& axe, Report& report);

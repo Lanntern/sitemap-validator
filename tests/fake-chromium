@@ -23,6 +23,9 @@ def event(method, params):
     emit({"sessionId": "session", "method": method, "params": params})
 
 
+history_address = ""
+deep = False
+navigate_counts = {}
 while packet := incoming.read(1):
     while packet[-1:] != b"\0":
         chunk = incoming.read(1)
@@ -31,15 +34,25 @@ while packet := incoming.read(1):
         packet += chunk
     command = json.loads(packet[:-1])
     method = command["method"]
+    if method == "Target.createBrowserContext":
+        deep = True
     result = {
         "Browser.getVersion": {"product": "Chrome/fixture"},
+        "Target.createBrowserContext": {"browserContextId": "fixture-context"},
         "Target.createTarget": {"targetId": "target"},
         "Target.attachToTarget": {"sessionId": "session"},
         "Page.getFrameTree": {"frameTree": {"frame": {"id": "frame"}}},
+        "Page.getNavigationHistory": {"currentIndex": 0, "entries": [{"id": 10}]},
         "Page.createIsolatedWorld": {"executionContextId": 2},
     }.get(method, {})
+    if method == "Page.navigateToHistoryEntry":
+        address = history_address
     if method == "Page.navigate":
         address = command["params"]["url"]
+        if address != "about:blank":
+            history_address = address
+            navigate_counts[address] = navigate_counts.get(address, 0) + 1
+        result = {"loaderId": "loader", "frameId": "frame"}
         xml = "/viewer-" in address
         event("Network.responseReceived", {
             "frameId": "frame", "type": "Document",
@@ -68,9 +81,18 @@ while packet := incoming.read(1):
             for resource, policy in [("/uncached.js", "no-store"), ("/brief.js", "public,max-age=600"),
                                      ("/mutable.js", "max-age=31536000,immutable"),
                                      ("/asset.0123abcd.js", "max-age=31536000,immutable")]:
-                event("Network.responseReceived", {"type": "Script", "response": {
-                    "url": urljoin(address, resource), "status": 200, "headers": {"Cache-Control": policy}
+                asset_url = urljoin(address, resource)
+                event("Network.requestWillBeSent", {"requestId": resource, "request": {"url": asset_url}})
+                revisit = deep and navigate_counts.get(address, 0) >= 3
+                if revisit and "0123abcd" in resource:
+                    event("Network.requestServedFromCache", {"requestId": resource})
+                event("Network.responseReceived", {"type": "Script", "requestId": resource, "response": {
+                    "url": asset_url, "status": 200, "headers": {"Cache-Control": policy}
                 }})
+                if revisit and resource == "/brief.js":
+                    event("Network.responseReceivedExtraInfo", {"requestId": resource, "statusCode": 304})
+                event("Network.loadingFinished", {"requestId": resource, "encodedDataLength":
+                      0 if revisit and "0123abcd" in resource else 200})
         event("Page.loadEventFired", {})
     if method == "Runtime.evaluate":
         result = {"result": {"value": {
@@ -82,6 +104,31 @@ while packet := incoming.read(1):
         if "blocking_ms: state" in expression:
             result = {"result": {"value": {"language": "en", "text": "Definately 2025-01-19, 21/01/2025 and January 22, 2025.",
                       "ttfb_ms": 600, "lcp_ms": 2800, "cls": 0.2, "blocking_ms": 10}}}
+        elif deep and "invalid_json_ld" in expression:
+            result = {"result": {"value": {"links": [address + "#missing", urljoin(address, "/missing-deep")],
+                "anchors": ["present"], "alternates": [], "capped": False,
+                "invalid_json_ld": [{"block": 1, "reason": "Invalid JSON syntax."}]}}}
+        elif deep and "siteAudit.scrollStep=" in expression:
+            result = {"result": {"value": True}}
+        elif deep and expression == "siteAudit.shifts":
+            result = {"result": {"value": [{"at_ms": 1000, "value": .12, "step": 2, "elements": []}]}}
+        elif deep and "=== 'checkbox'" in expression:
+            result = {"result": {"value": {"url": address, "x": 0, "y": 120, "focus": "#search",
+                                           "controls": ["test"], "restored": True}}}
+        elif deep and "const rows = [];" in expression:
+            result = {"result": {"value": []}}
+        elif deep and "clipped_controls" in expression:
+            result = {"result": {"value": {"viewport_width": 320, "document_width": 460, "clipped_controls": []}}}
+        elif deep and "distinct_consumer_observed" in expression:
+            result = {"result": {"value": []}}
+        elif deep and expression == "siteAudit.scrollStep ?? 0":
+            result = {"result": {"value": 6}}
+        elif deep and expression == "siteAudit.events":
+            result = {"result": {"value": []}}
+        elif deep and "covered:" in expression:
+            result = {"result": {"value": {"selector": "#focused", "covered": False}}}
+        elif deep and "device_scale" in expression:
+            result = {"result": {"value": {"width": 800, "height": 600, "device_scale": 1}}}
         elif "await axe.run()" in expression:
             result = {"result": {"value": {"version": "fixture", "violations": [
                 {"id": "image-alt", "impact": "critical", "help": "Image alternatives", "nodes": [{"selector": ["img"]}]}

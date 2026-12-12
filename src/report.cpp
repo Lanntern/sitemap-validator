@@ -32,7 +32,7 @@ void Report::add(string severity, string code, string url, string message, strin
 
 bool is_asset_cache_finding(std::string_view code) {
     return code == "cache.asset_not_fresh" || code == "cache.asset_short_ttl" ||
-           code == "cache.long_ttl_unversioned" || code == "cache.versioned_without_immutable";
+           code == "cache.long_ttl_unversioned" || code == "cache.versioned_without_immutable" || code == "cache.high_cardinality_vary";
 }
 
 void Report::coalesce_cache_findings() {
@@ -185,11 +185,13 @@ void report_url(std::ostream& out, std::string_view url, const string& origin = 
 string evidence_label(const string& key) {
     static const std::map<string, string> labels{
         {"attempted", "URLs checked"}, {"crawl_complete", "Crawl status"}, {"expected_urls", "URLs expected"},
-        {"reached_urls", "URLs reached"}, {"remaining", "URLs remaining"}, {"url", "URL"}, {"status", "HTTP status"},
+        {"reached_urls", "URLs reached"}, {"remaining", "URLs remaining"}, {"url", "URL"},
         {"help_url", "Rule guidance"}, {"id", "Rule"}, {"html", "Element HTML"}, {"nodes", "Affected elements"},
         {"observed_on", "Observed on"}, {"resource_url", "Resource URL"}, {"source_url", "Source URL"},
         {"freshness_seconds", "Freshness lifetime"}, {"remaining_freshness_seconds", "Freshness remaining"},
-        {"etag", "ETag"}, {"cache-control", "Cache-Control"}, {"selector", "Element selector"}
+        {"scenario", "Scenario"}, {"before_jpeg", "Before scrolling"}, {"after_jpeg", "After scrolling"},
+        {"screenshot_jpeg", "Screenshot"}, {"destination", "Destination"}, {"post_load_cls", "Post-load CLS"},
+        {"status", "Status"}, {"etag", "ETag"}, {"cache-control", "Cache-Control"}, {"selector", "Element selector"}
     };
     if (auto match = labels.find(key); match != labels.end()) return match->second;
     string label;
@@ -242,7 +244,11 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
         else out << (value.asBool() ? "Yes" : "No");
     } else if (value.isString()) {
         const auto raw = value.asString();
-        if (raw.starts_with("https://") || raw.starts_with("http://")) report_url(out, raw, origin);
+        if (key.ends_with("_jpeg")) {
+            if (raw.size() <= 180'000 && raw.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == string::npos)
+                out << "<img loading=lazy alt=\"" << escape(evidence_label(string(key)))
+                    << "\" style=\"max-width:100%;height:auto\" src=\"data:image/jpeg;base64," << raw << "\">";
+        } else if (raw.starts_with("https://") || raw.starts_with("http://")) report_url(out, raw, origin);
         else if (key == "html" || raw.find('\n') != string::npos) out << "<pre>" << escape(raw) << "</pre>";
         else out << escape(raw);
     } else if (value.isNumeric()) {
@@ -303,7 +309,19 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         << report.pages.size() << " HTTP checks · " << report.browsers.size()
         << " browser checks</p><p class=muted>"
         << (report.complete ? "Configured checks completed." : "Coverage was limited. See findings for details.")
-        << "</p></header>";
+        << "</p>";
+    if (!report.findings.empty()) {
+        std::map<string, unsigned> counts;
+        for (const auto& issue : report.findings) ++counts[issue.severity];
+        out << "<nav aria-label=\"Finding counts\">";
+        for (const auto* severity : {"error", "warning", "info"}) {
+            if (!counts.contains(severity)) continue;
+            out << "<a href=\"#all-findings\" data-severity-link=\"" << severity << "\">"
+                << counts[severity] << " " << severity_label(severity) << (counts[severity] == 1 ? "" : "s") << "</a> ";
+        }
+        out << "</nav>";
+    }
+    out << "</header>";
     if (report.findings.empty() && report.baseline.isNull())
         out << "<p role=status>No findings in the checks that ran.</p>";
     if (!report.baseline.isNull()) {
@@ -366,6 +384,52 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                                         << (key == "cls" ? "" : " ms") << "</dd>";
         }
         out << "</dl>";
+        const auto& deep = page["deep"];
+        if (deep.isObject()) {
+            const auto& viewport = deep["viewport"];
+            out << "<p class=muted>" << escape(page["browser"].asString()) << " · "
+                << viewport["width"].asUInt() << " × " << viewport["height"].asUInt()
+                << " CSS pixels · " << escape(deep["network_profile"].asString()) << "</p>";
+            const std::pair<const char*, const char*> labels[] = {
+                {"scroll", "Scrolling and late layout shifts"}, {"keyboard", "Keyboard focus"},
+                {"interactions", "Menu, search and filter interactions"}, {"layout", "Reflow and themes"},
+                {"accessibility", "Initial axe accessibility checks"}, {"coverage", "CSS, JavaScript and preloads in tested states"},
+                {"navigation", "Back navigation"}, {"repeats", "Repeated cold measurements"}, {"warm-cache", "Warm cache revisit"}
+            };
+            for (const auto& [key, label] : labels) {
+                const auto& step = deep["observations"][key];
+                out << "<details><summary>" << label << " · "
+                    << escape(step["status"].isString() ? step["status"].asString() : "not run") << "</summary>";
+                if (step.isObject()) {
+                    auto detail = step;
+                    detail.removeMember("status");
+                    detail.removeMember("before_jpeg");
+                    detail.removeMember("after_jpeg");
+                    detail.removeMember("screenshot_jpeg");
+                    const auto& cache = std::as_const(detail)["assets"];
+                    if (cache.isArray()) {
+                        out << "<p>" << detail["observed_transfer_bytes"].asUInt64() << " bytes transferred across sampled assets.</p>"
+                               "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Warm delivery</th>"
+                               "<th>Warm bytes</th><th>Cold CDN status</th></tr></thead><tbody>";
+                        for (const auto& asset : cache) {
+                            out << "<tr><td>";
+                            report_url(out, asset["url"].asString(), origin);
+                            out << "</td><td>" << escape(asset["delivery"].asString()) << "</td><td>"
+                                << (asset["transfer_bytes"].isNumeric() ? asset["transfer_bytes"].asString() : "Unobserved")
+                                << "</td><td>" << escape(asset["cdn_cache"].asString()) << "</td></tr>";
+                        }
+                        out << "</tbody></table></div>";
+                    } else if (!detail.empty()) readable_evidence(out, detail, origin);
+                }
+                out << "</details>";
+            }
+            const auto& field = deep["field"];
+            if (field.isObject()) {
+                out << "<details><summary>CrUX field data · " << escape(field["scope"].asString()) << "</summary>";
+                readable_evidence(out, field, origin);
+                out << "</details>";
+            }
+        }
         const auto& assets = quality["cache"]["assets"];
         if (!assets.empty()) {
             out << "<details><summary>Asset cache policy (" << assets.size() << ")</summary>"
@@ -575,6 +639,14 @@ document.querySelector('#rule-counts')?.addEventListener('click', event => {
   const value = event.target.closest('button')?.dataset.rule;
   if (value) { rule.value = value; filter(); }
 });
+document.querySelectorAll('[data-severity-link]').forEach(link => link.addEventListener('click', event => {
+    event.preventDefault();
+    search.value = '';
+    rule.value = '';
+    severity.value = link.dataset.severityLink;
+    filter();
+    document.getElementById('all-findings').scrollIntoView();
+}));
 </script>
 </html>
 )HTML";

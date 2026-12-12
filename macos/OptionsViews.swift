@@ -29,6 +29,19 @@ struct AuditOptionsView: View {
                 ))
                 .help("Measure browser performance, inspect cache headers, run axe, and check visible copy.")
                 if options.strictQuality == true {
+                    Toggle("Test interactions and repeat visits", isOn: Binding(
+                        get: { options.browserScenarios == true },
+                        set: { options.browserScenarios = $0 ? true : nil }
+                    ))
+                    .help("Scroll pages, check keyboard focus and layout, and compare cold and warm visits.")
+                    if options.browserScenarios == true {
+                        Picker("Cold runs per page", selection: Binding(
+                            get: { options.qualityRepeats ?? 3 },
+                            set: { options.qualityRepeats = $0 }
+                        )) {
+                            ForEach(1...5, id: \.self) { Text(String($0)).tag($0) }
+                        }
+                    }
                     Picker("Date format", selection: Binding(
                         get: { options.qualityDateFormat ?? "" },
                         set: { options.qualityDateFormat = $0.isEmpty ? nil : $0 }
@@ -39,6 +52,7 @@ struct AuditOptionsView: View {
                         }
                     }
                     fileRow("Typo dictionary", $options.typoDictionary, types: [.plainText])
+                    fileRow("Editorial style", $options.copyStyle, types: [.json])
                 }
                 if (options.browser || options.strictQuality == true) && !browserAvailable {
                     Text("Select an installed browser in Settings → General.").foregroundStyle(.secondary)
@@ -53,6 +67,18 @@ struct AuditOptionsView: View {
             }) {
                 if options.mode.supportsBrowser {
                     Toggle("Compare fetch and delivery behavior", isOn: $options.diagnostics)
+                    if options.strictQuality == true && options.browserScenarios == true {
+                        Toggle("Include Chrome UX Report data", isOn: Binding(
+                            get: { options.cruxFieldData == true },
+                            set: { options.cruxFieldData = $0 ? true : nil }
+                        ))
+                        .help("Sends the page address to Google. Save an API key in Settings → General.")
+                        TextField("Local WebDriver endpoints", text: Binding(
+                            get: { options.webDrivers ?? "" },
+                            set: { options.webDrivers = $0.isEmpty ? nil : $0 }
+                        ), axis: .vertical)
+                        .help("Enter one engine and local endpoint per line, such as safari=http://127.0.0.1:4444.")
+                    }
                     Toggle("Flag pages that should be indexable", isOn: $options.requireIndexable)
                     Toggle("Check media URLs from sitemaps", isOn: $options.checkMedia)
                     Toggle("Compare internal links with the sitemap", isOn: $options.followLinks)
@@ -148,6 +174,9 @@ struct ApplicationSettings: View {
     @State private var token = ""
     @State private var tokenStored = false
     @State private var tokenStatus: String?
+    @State private var cruxKey = ""
+    @State private var cruxKeyStored = false
+    @State private var cruxStatus: String?
     @State private var requestingNotifications = false
     @State private var browserSelectionError: String?
 
@@ -181,7 +210,7 @@ struct ApplicationSettings: View {
                                         }
                                     }
                                 } else {
-                                    Button("Safari · Unsupported") {}
+                                    Button("Safari · WebDriver only") {}
                                         .disabled(true)
                                 }
                             }
@@ -201,7 +230,7 @@ struct ApplicationSettings: View {
                             .foregroundStyle(.secondary)
                     }
                     if installed.contains(where: { $0.id == "com.apple.Safari" }) {
-                        Text("Safari uses a different browser protocol.")
+                        Text("Add a local Safari WebDriver under Advanced scan options.")
                             .foregroundStyle(.secondary)
                     }
                     if !installed.contains(where: { $0.executable != nil }),
@@ -240,6 +269,20 @@ struct ApplicationSettings: View {
                     }
                     if let tokenStatus { Text(tokenStatus).foregroundStyle(.secondary) }
                 }
+                Section("Chrome UX Report") {
+                    SecureField("API key", text: $cruxKey)
+                    HStack {
+                        Button(cruxKeyStored ? "Replace Key" : "Save in Keychain") {
+                            updateCruxKey { try AuditKeychain.save(cruxKey.trimmingCharacters(in: .whitespacesAndNewlines), for: .crux) }
+                            cruxKey = ""
+                        }
+                        .disabled(cruxKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if cruxKeyStored {
+                            Button("Remove Key", role: .destructive) { updateCruxKey { try AuditKeychain.remove(.crux) } }
+                        }
+                    }
+                    if let cruxStatus { Text(cruxStatus).foregroundStyle(.secondary) }
+                }
                 Section("Reports") {
                     Button("Show Report Folder in Finder", systemImage: "folder") {
                         NSWorkspace.shared.open(workspace.disk.history)
@@ -248,7 +291,10 @@ struct ApplicationSettings: View {
             }
             .formStyle(.grouped)
             .tabItem { Label("General", systemImage: "gearshape") }
-            .task { keychainAction {} }
+            .task {
+                keychainAction {}
+                updateCruxKey {}
+            }
             Form {
                 AuditOptionsView(options: $defaults, browserAvailable: workspace.configuredBrowser() != nil)
                 Button("Restore Defaults") { defaults = ScanOptions() }
@@ -267,6 +313,14 @@ struct ApplicationSettings: View {
             tokenStored = try AuditKeychain.exists()
             tokenStatus = tokenStored ? "Saved in Keychain." : nil
         } catch { tokenStatus = error.localizedDescription }
+    }
+
+    private func updateCruxKey(_ action: () throws -> Void) {
+        do {
+            try action()
+            cruxKeyStored = try AuditKeychain.exists(.crux)
+            cruxStatus = cruxKeyStored ? "Saved in Keychain." : nil
+        } catch { cruxStatus = error.localizedDescription }
     }
 
     private func selectBrowser() {

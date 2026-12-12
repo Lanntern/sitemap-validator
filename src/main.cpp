@@ -32,6 +32,11 @@ Options
   --browser EXECUTABLE  Enable Chrome/Chromium checks using this path or PATH command.
   --browser-url URL     Browser start URL, repeatable. Defaults to SITE and first XML sitemap.
   --quality             Strict browser audit for speed, asset caching, accessibility and copy.
+  --deep                Add scroll, keyboard, layout, interaction and revisit scenarios.
+  --repeat N            Cold measurements in a deep scan (default 3, maximum 5).
+  --webdriver ADDRESS   Local W3C endpoint, safari=URL or firefox=URL. Repeatable.
+  --crux                Fetch public field metrics using SITE_AUDIT_CRUX_KEY.
+  --copy-style PATH     Trusted local JSON dictionary exceptions and preferred forms.
   --quality-pages N     Maximum default quality pages (default 3, maximum 20).
   --axe-script PATH     Trusted local axe-core script for --quality.
   --typo-dictionary P   Add a local codespell-format dictionary for --quality.
@@ -97,6 +102,11 @@ Options parse_args(int argc, char** argv) {
         if (flag == "--sitemap") options.sitemaps.push_back(take());
         else if (flag == "--allow-origin") options.allow_origins.push_back(take());
         else if (flag == "--quality") options.quality = true;
+        else if (flag == "--deep") options.deep = options.quality = true;
+        else if (flag == "--repeat") options.repeat = integer(take(), 5, flag, 1);
+        else if (flag == "--webdriver") options.webdriver.push_back(take());
+        else if (flag == "--crux") options.crux = true;
+        else if (flag == "--copy-style") options.copy_style = take();
         else if (flag == "--quality-pages") options.quality_pages = integer(take(), 20, flag, 1);
         else if (flag == "--axe-script") options.axe_script = take();
         else if (flag == "--typo-dictionary") options.typo_dictionary = take();
@@ -191,8 +201,10 @@ Options parse_args(int argc, char** argv) {
         throw std::runtime_error("--llms requires the llms check");
     if (!options.robots_probes.empty() && (options.only == "llms" || options.only == "sitemap" || options.sitemap_only))
         throw std::runtime_error("--robots-path requires the robots check");
+    if ((options.repeat != 3 || options.crux || !options.webdriver.empty()) && !options.deep)
+        throw std::runtime_error("Specify --deep with repeat, field data or WebDriver options");
     if (options.quality && options.browser.empty()) throw std::runtime_error("--quality requires --browser");
-    if ((!options.axe_script.empty() || !options.typo_dictionary.empty() || !options.date_format.empty()) && !options.quality)
+    if ((!options.axe_script.empty() || !options.typo_dictionary.empty() || !options.date_format.empty() || !options.copy_style.empty()) && !options.quality)
         throw std::runtime_error("Specify --quality with its accessibility, typo or date configuration");
     if (!options.date_format.empty() && options.date_format != "YYYY-MM-DD" &&
         options.date_format != "DD/MM/YYYY" && options.date_format != "MM/DD/YYYY" && options.date_format != "DD.MM.YYYY")

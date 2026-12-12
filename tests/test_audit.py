@@ -139,7 +139,7 @@ A brief introduction.
         elif self.path == "/feeds.txt":
             content_type = "text/plain"
             body = f"{base}/good\n\n{base}/other?x=3\n"
-        elif self.path == "/gone":
+        elif self.path in {"/gone", "/missing-deep"}:
             status = 404
         elif self.path in {"/jump", "/loop", "/external"}:
             status = 302
@@ -568,6 +568,44 @@ class AuditTest(unittest.TestCase):
             self.assertIn("<dt>Crawl status</dt><dd>Incomplete</dd>", rendered)
             self.assertIn("<dt>URLs remaining</dt><dd>36</dd>", rendered)
             self.assertNotIn("&quot;crawl_complete&quot;", rendered)
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_deep_audit_covers_states_and_distinguishes_warm_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            html, style = directory / "report.html", directory / "style.json"
+            style.write_text(json.dumps({"language": "en", "ignore": ["definately"],
+                                         "preferred": {"January": "Jan"}}), encoding="utf-8")
+            report = self.audit("--browser", str(PROJECT / "tests/fake-chromium"),
+                                "--deep", "--repeat", "2", "--browser-url", "/quality",
+                                "--browser-wait", "0", "--copy-style", str(style),
+                                "--html", str(html), "--fail-on", "never")
+            self.assertEqual(len(report["browser_pages"]), 1, report["findings"])
+            steps = report["browser_pages"][0]["deep"]["observations"]
+            self.assertEqual(0.12, steps["scroll"]["post_load_cls"])
+            self.assertEqual("measured", steps["keyboard"]["status"])
+            self.assertEqual("no eligible controls", steps["interactions"]["status"])
+            self.assertEqual(2, steps["repeats"]["runs"])
+            self.assertTrue(steps["navigation"]["restored_from_bfcache"])
+            deliveries = {item["url"].split("/")[-1]: item["delivery"] for item in steps["warm-cache"]["assets"]}
+            self.assertEqual("browser cache", deliveries["asset.0123abcd.js"])
+            self.assertEqual("revalidated", deliveries["brief.js"])
+            codes = {item["code"] for item in report["findings"]}
+            self.assertTrue({"performance.post_load_cls", "a11y.narrow_reflow", "seo.invalid_json_ld",
+                             "seo.broken_anchor", "seo.broken_internal_link", "copy.preferred_form"}.issubset(codes), codes)
+            self.assertNotIn("copy.possible_typo", codes)
+            self.assertIn("Warm cache revisit", html.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
+    def test_real_deep_browser_capture(self):
+        report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
+                            "--deep", "--repeat", "2", "--browser-url", "/quality",
+                            "--browser-wait", "250", "--timeout", "12", "--fail-on", "never")
+        self.assertEqual(1, len(report["browser_pages"]), report["findings"])
+        steps = report["browser_pages"][0]["deep"]["observations"]
+        self.assertEqual("measured", steps["scroll"]["status"], steps["scroll"])
+        self.assertEqual(2, steps["repeats"]["runs"], steps["repeats"])
+        self.assertEqual("measured", steps["warm-cache"]["status"], steps["warm-cache"])
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME") and os.environ.get("SITE_AUDIT_AXE_PATH"),
                          "Set SITE_AUDIT_CHROME and SITE_AUDIT_AXE_PATH for a real axe run")
