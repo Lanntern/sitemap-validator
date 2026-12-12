@@ -22,7 +22,7 @@ struct AuditOptionsView: View {
             if options.mode.supportsBrowser {
                 Toggle("Browser checks", isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
-                            "Choose Chrome for Testing or chrome-headless-shell in Settings.")
+                            "Pick an installed Chromium browser in Settings.")
                 Toggle("Strict page audit", isOn: Binding(
                     get: { options.strictQuality ?? false },
                     set: { options.strictQuality = $0 ? true : nil }
@@ -41,7 +41,7 @@ struct AuditOptionsView: View {
                     fileRow("Typo dictionary", $options.typoDictionary, types: [.plainText])
                 }
                 if (options.browser || options.strictQuality == true) && !browserAvailable {
-                    Text("Select a testing browser in Settings → General.").foregroundStyle(.secondary)
+                    Text("Select an installed browser in Settings → General.").foregroundStyle(.secondary)
                 }
             }
         }
@@ -160,26 +160,51 @@ struct ApplicationSettings: View {
         TabView {
             Form {
                 Section("Browser") {
-                    LabeledContent("Testing browser") {
-                        Text(workspace.configuredBrowser()?.lastPathComponent ?? "Unavailable")
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack {
-                        Button("Choose Browser…", action: selectBrowser)
-                        if !browserPath.isEmpty {
-                            Button("Use Automatic Detection") {
-                                browserPath = ""
+                    let installed = workspace.installedBrowsers()
+                    LabeledContent("Browser for scans") {
+                        Menu {
+                            Button("Automatic · Chrome for Testing") {
+                                workspace.selectBrowser(nil)
                                 browserSelectionError = nil
                             }
+                            if !installed.isEmpty { Divider() }
+                            ForEach(installed) { browser in
+                                if let executable = browser.executable {
+                                    Button {
+                                        browserSelectionError = workspace.selectBrowser(executable, allowPersonal: true) ?
+                                            nil : "This browser could not be selected."
+                                    } label: {
+                                        if browserPath == executable.path {
+                                            Label(browser.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(browser.name)
+                                        }
+                                    }
+                                } else {
+                                    Button("Safari · Unsupported") {}
+                                        .disabled(true)
+                                }
+                            }
+                            Divider()
+                            Button("Locate Testing Browser…", action: selectBrowser)
+                        } label: {
+                            Text(workspace.configuredBrowser()?.lastPathComponent ?? "Choose Browser…")
                         }
                     }
                     if let browserSelectionError {
                         Text(browserSelectionError).foregroundStyle(.secondary)
-                    } else if !browserPath.isEmpty && workspace.configuredBrowser() == nil {
-                        Text("Choose a testing browser to replace the previous browser selection.")
+                    } else if workspace.usesPersonalBrowser {
+                        Text("Scans use a temporary profile. macOS may still show an App Management warning for this browser.")
+                            .foregroundStyle(.secondary)
+                    } else if workspace.configuredBrowser() == nil && installed.contains(where: { $0.executable != nil }) {
+                        Text("Pick an installed browser from the menu.")
                             .foregroundStyle(.secondary)
                     }
-                    if workspace.configuredBrowser() == nil,
+                    if installed.contains(where: { $0.id == "com.apple.Safari" }) {
+                        Text("Safari uses a different browser protocol.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if !installed.contains(where: { $0.executable != nil }),
                        let address = URL(string: "https://googlechromelabs.github.io/chrome-for-testing/") {
                         Link("Download Chrome for Testing", destination: address)
                     }
@@ -251,12 +276,8 @@ struct ApplicationSettings: View {
         panel.prompt = "Choose"
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
-            guard let executable = Workspace.testingBrowserExecutable(at: url) else {
-                browserSelectionError = "Choose Chrome for Testing or chrome-headless-shell."
-                return
-            }
-            browserPath = executable.path
-            browserSelectionError = nil
+            browserSelectionError = workspace.selectBrowser(url) ?
+                nil : "Choose Chrome for Testing or chrome-headless-shell."
         }
     }
 }

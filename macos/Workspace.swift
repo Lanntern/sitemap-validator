@@ -767,39 +767,115 @@ final class Workspace: ObservableObject {
         exportWork = nil
     }
 
-    static func testingBrowserExecutable(at location: URL) -> URL? {
-        let path = location.standardizedFileURL.resolvingSymlinksInPath()
-        let files = FileManager.default
-        if path.lastPathComponent == "chrome-headless-shell",
-           !path.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
-           (try? path.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-           files.isExecutableFile(atPath: path.path) {
-            return path
-        }
+    struct InstalledBrowser: Identifiable {
+        let id: String
+        let name: String
+        let executable: URL?
+    }
 
+    private static let testingBrowserID = "com.google.chrome.for.testing"
+    private static let personalBrowserIDs = ["com.google.chrome", "com.microsoft.edgemac",
+                                             "com.brave.browser", "org.chromium.chromium"]
+
+    private static func browserBundle(at location: URL) -> (Bundle, URL)? {
+        let path = location.standardizedFileURL.resolvingSymlinksInPath()
         let isBundle = path.pathExtension.lowercased() == "app"
         let bundleURL = isBundle ? path : path.deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         guard bundleURL.pathExtension.lowercased() == "app",
               let bundle = Bundle(url: bundleURL),
-              bundle.bundleIdentifier?.lowercased() == "com.google.chrome.for.testing",
               let executable = bundle.executableURL?.standardizedFileURL.resolvingSymlinksInPath(),
               executable.path.hasPrefix(bundleURL.path + "/Contents/MacOS/"),
               (isBundle || executable == path),
-              files.isExecutableFile(atPath: executable.path) else { return nil }
+              (try? executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+        return (bundle, executable)
+    }
+
+    static func testingBrowserExecutable(at location: URL) -> URL? {
+        let path = location.standardizedFileURL.resolvingSymlinksInPath()
+        if path.lastPathComponent == "chrome-headless-shell",
+           !path.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
+           (try? path.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+           FileManager.default.isExecutableFile(atPath: path.path) {
+            return path
+        }
+        guard let (bundle, executable) = browserBundle(at: path),
+              bundle.bundleIdentifier?.lowercased() == testingBrowserID else { return nil }
         return executable
+    }
+
+    private func installedBundleLocations(_ name: String, registered: [URL]) -> [URL] {
+        let directories = [URL(fileURLWithPath: "/Applications"), URL.homeDirectory.appendingPathComponent("Applications")]
+        return registered + directories.map { $0.appendingPathComponent(name + ".app", isDirectory: true) }
+    }
+
+    func installedBrowsers(registered: ((String) -> [URL])? = nil) -> [InstalledBrowser] {
+        let browsers = [
+            ("Google Chrome for Testing", Self.testingBrowserID),
+            ("Google Chrome", "com.google.Chrome"),
+            ("Chromium", "org.chromium.Chromium"),
+            ("Microsoft Edge", "com.microsoft.edgemac"),
+            ("Brave Browser", "com.brave.Browser"),
+            ("Safari", "com.apple.Safari"),
+        ]
+        return browsers.compactMap { name, identifier in
+            let matches = registered?(identifier) ?? NSWorkspace.shared.urlsForApplications(withBundleIdentifier: identifier)
+            let locations = installedBundleLocations(name, registered: matches)
+            if identifier == "com.apple.Safari" {
+                guard locations.contains(where: { Bundle(url: $0)?.bundleIdentifier == identifier }) else { return nil }
+                return InstalledBrowser(id: identifier, name: name, executable: nil)
+            }
+            for location in locations {
+                if let (bundle, executable) = Self.browserBundle(at: location),
+                   bundle.bundleIdentifier?.lowercased() == identifier.lowercased() {
+                    return InstalledBrowser(id: identifier, name: name, executable: executable)
+                }
+            }
+            return nil
+        }
+    }
+
+    var usesPersonalBrowser: Bool {
+        guard let browser = configuredBrowser() else { return false }
+        return defaults.string(forKey: "ExplicitPersonalBrowserPath") == browser.path
+    }
+
+    @discardableResult
+    func selectBrowser(_ location: URL?, allowPersonal: Bool = false) -> Bool {
+        if let location {
+            if let testing = Self.testingBrowserExecutable(at: location) {
+                defaults.removeObject(forKey: "ExplicitPersonalBrowserPath")
+                defaults.set(testing.path, forKey: "BrowserPath")
+            } else if allowPersonal, let (bundle, executable) = Self.browserBundle(at: location),
+                      let identifier = bundle.bundleIdentifier?.lowercased(), Self.personalBrowserIDs.contains(identifier) {
+                defaults.set(executable.path, forKey: "ExplicitPersonalBrowserPath")
+                defaults.set(executable.path, forKey: "BrowserPath")
+            } else {
+                return false
+            }
+        } else {
+            defaults.removeObject(forKey: "ExplicitPersonalBrowserPath")
+            defaults.removeObject(forKey: "BrowserPath")
+        }
+        objectWillChange.send()
+        return true
     }
 
     func configuredBrowser() -> URL? {
         if let custom = defaults.string(forKey: "BrowserPath"), !custom.isEmpty {
-            return Self.testingBrowserExecutable(at: URL(fileURLWithPath: custom))
+            let location = URL(fileURLWithPath: custom)
+            if let browser = Self.testingBrowserExecutable(at: location) { return browser }
+            if custom == defaults.string(forKey: "ExplicitPersonalBrowserPath"),
+               let (bundle, executable) = Self.browserBundle(at: location), executable.path == custom,
+               let identifier = bundle.bundleIdentifier?.lowercased(), Self.personalBrowserIDs.contains(identifier) {
+                return executable
+            }
+            return nil
         }
-        let directories = [URL(fileURLWithPath: "/Applications"), URL.homeDirectory.appendingPathComponent("Applications")]
-        for directory in directories {
-            let bundle = directory.appendingPathComponent("Google Chrome for Testing.app", isDirectory: true)
-            if let browser = Self.testingBrowserExecutable(at: bundle) { return browser }
-        }
-        return nil
+        let registered = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: Self.testingBrowserID)
+        return installedBundleLocations("Google Chrome for Testing", registered: registered)
+            .lazy.compactMap { Self.testingBrowserExecutable(at: $0) }.first
     }
 
     private func notify(_ record: ReportRecord, scheduled: Bool) {
