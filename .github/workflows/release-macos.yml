@@ -1,0 +1,113 @@
+name: Publish macOS release
+
+on:
+  push:
+    branches: [release/macos]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/release/macos'
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
+    steps:
+      - name: Match the repository Git object format
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Read version
+        id: version
+        run: |
+          version=$(cat macos/VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Prepare native build
+        run: brew install pkgconf curl expat jsoncpp zlib
+      - name: Fetch and verify Sparkle
+        if: env.SITE_AUDIT_SPARKLE_PUBLIC_KEY != ''
+        run: |
+          archive="$RUNNER_TEMP/sparkle.zip"
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+            -o "$archive" https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-for-Swift-Package-Manager.zip
+          echo "4c2e48a3e50ebcc2c88a58a4c7264a1a99c3c31857ce754357afb9cdb323022a  $archive" | shasum -a 256 -c
+          ditto -x -k "$archive" "$RUNNER_TEMP/sparkle"
+          framework=$(find "$RUNNER_TEMP/sparkle" -type d -name Sparkle.framework -print -quit)
+          test -d "$framework"
+          echo "SITE_AUDIT_SPARKLE_FRAMEWORK=$framework" >> "$GITHUB_ENV"
+          echo "SITE_AUDIT_SPARKLE_FEED=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast-arm64.xml" >> "$GITHUB_ENV"
+      - name: Package and smoke test
+        env:
+          SITE_AUDIT_MAC_VERSION: ${{ steps.version.outputs.value }}
+          SITE_AUDIT_MAC_SMOKE: '1'
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
+          bash macos/package.sh build/release
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos-package
+          path: build/release/Site-Audit-macOS-arm64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Match the repository Git object format
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: macos-package
+          path: dist
+      - name: Sign, checksum, and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+          SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$VERSION"
+          archive=dist/Site-Audit-macOS-arm64.zip
+          assets=("$archive" dist/SHA256SUMS)
+          if [[ -n "$SITE_AUDIT_SPARKLE_PUBLIC_KEY" ]]; then
+            python3 macos/release.py appcast "$archive" dist/appcast-arm64.xml "$VERSION"
+            assets+=(dist/appcast-arm64.xml)
+          elif [[ -n "$SPARKLE_PRIVATE_KEY" ]]; then
+            echo 'The update public key is missing.' >&2
+            exit 1
+          fi
+          (cd dist && sha256sum Site-Audit-macOS-arm64.zip > SHA256SUMS)
+          if gh release view "$tag" --json isDraft --jq '.isDraft' >/dev/null 2>&1; then
+            echo "Release $tag already exists. Inspect it before publishing again." >&2
+            exit 1
+          fi
+          gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --draft \
+            --title "Site Audit $VERSION" --notes-file macos/ReleaseNotes.md
+          gh release edit "$tag" --draft=false --latest

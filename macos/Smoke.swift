@@ -1,0 +1,145 @@
+import Foundation
+
+struct SmokeFailure: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+@main
+struct MacSmoke {
+    @MainActor
+    static func main() async throws {
+        let input = CommandLine.arguments
+        let engine = URL(fileURLWithPath: input[1])
+        let target = input[2]
+        let root = URL(fileURLWithPath: input[3], isDirectory: true)
+        let suite = "site-audit.fixture." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw SmokeFailure("Cannot create isolated preferences") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let workspace = Workspace(disk: ReportDisk(root: root), defaults: defaults, engineOverride: engine)
+        await workspace.load()
+        try check(workspace.records.isEmpty, "A new library should be empty")
+        try check(try ScanTarget.parse("HTTPS://EXAMPLE.com:443").absoluteString == "https://example.com/",
+                  "Address normalization")
+        do {
+            _ = try ScanTarget.parse("https://user@example.com")
+            throw SmokeFailure("Unexpected credentialed URL")
+        } catch AppError.invalidAddress {}
+        var robots = ScanOptions()
+        robots.mode = .robots
+        robots.browser = true
+        robots.diagnostics = true
+        try check(try robots.arguments(browserPath: nil) == ["--only", "robots"],
+                  "Mode-specific options must not leak")
+
+        workspace.address = target
+        workspace.saveSite(name: "Fixture")
+        try check(workspace.sites.count == 1, "Saved site did not persist")
+        workspace.startComposedScan()
+        try await finish(workspace)
+        try check(workspace.records.count == 1, "First scan did not publish")
+        let iconKey = ReportArchive.siteKey(target)
+        let iconDeadline = ContinuousClock.now + .seconds(4)
+        while workspace.favicons.images[iconKey] == nil && ContinuousClock.now < iconDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try check(workspace.favicons.images[iconKey] != nil, "The site-declared favicon was not loaded")
+        workspace.startComposedScan()
+        try await finish(workspace)
+        let recent = workspace.records[0]
+        guard let old = workspace.previous(for: recent).first else { throw SmokeFailure("Previous scan missing") }
+        await workspace.display(recent)
+        guard let changes = workspace.comparison, changes.previousID == old.id else {
+            throw SmokeFailure("Repeat scan did not open on its prior compatible baseline")
+        }
+        let changesHTML = try String(contentsOf: changes.html, encoding: .utf8)
+        try check(changesHTML.contains("New and worsened findings"), "Regression overview missing")
+        workspace.removeComparison()
+        workspace.compare(recent, with: old)
+        try await finish(workspace)
+        try check(workspace.comparison.map { FileManager.default.fileExists(atPath: $0.html.path) } == true,
+                  "Comparison report did not render")
+        workspace.prepareExport(.csv, record: recent)
+        try await finish(workspace)
+        guard let csv = workspace.exportCandidate else { throw SmokeFailure("CSV path missing") }
+        let contents = try String(contentsOf: csv, encoding: .utf8)
+        try check(contents.hasPrefix("severity,code,url"), "CSV failed")
+        workspace.finishExport()
+        workspace.updateNote(recent, note: "Saved observation")
+        let portable = root.appendingPathComponent("roundtrip.siteaudit")
+        try workspace.disk.restore(old, to: portable)
+        workspace.importReport(portable)
+        try await finish(workspace)
+        try check(workspace.records.count == 3, "Imported report did not publish")
+        let imported = workspace.records[0]
+        let roundtrip = root.appendingPathComponent("restored.json")
+        try workspace.disk.restore(imported, to: roundtrip)
+        try check(try Data(contentsOf: portable) == Data(contentsOf: roundtrip), "Archive changed the report bytes")
+        let oldIndex = try ReportArchive.open(old.directory)
+        let importedIndex = try ReportArchive.open(imported.directory)
+        try check(oldIndex.chunks == importedIndex.chunks, "Identical scans have different chunk indexes")
+        let shared = oldIndex.chunks[0]
+        let oldChunk = old.directory.appendingPathComponent("Chunks/" + shared)
+        let importedChunk = imported.directory.appendingPathComponent("Chunks/" + shared)
+        let oldAttrs = try FileManager.default.attributesOfItem(atPath: oldChunk.path)
+        let importedAttrs = try FileManager.default.attributesOfItem(atPath: importedChunk.path)
+        try check(oldAttrs[.systemFileNumber] as? NSNumber == importedAttrs[.systemFileNumber] as? NSNumber,
+                  "Identical content should share one inode")
+        try FileManager.default.removeItem(at: old.directory)
+        let remaining = root.appendingPathComponent("remaining.json")
+        try workspace.disk.restore(imported, to: remaining)
+        try check(try Data(contentsOf: remaining) == Data(contentsOf: portable), "Removing an older scan broke history")
+
+        let legacy = ReportMetadata(id: UUID(), created: Date(timeIntervalSince1970: 0), title: "Legacy",
+                                    options: nil, note: "Preserved")
+        let folder = workspace.disk.history.appendingPathComponent(legacy.id.uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try workspace.disk.write(legacy, to: folder)
+        try FileManager.default.copyItem(at: portable, to: folder.appendingPathComponent("report.json"))
+
+        workspace.address = target + "slow.xml"
+        workspace.startComposedScan()
+        let deadline = ContinuousClock.now + .seconds(3)
+        while workspace.progress.stage != "sitemaps" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try check(workspace.progress.stage == "sitemaps" && workspace.progress.item?.hasSuffix("slow.xml") == true,
+                  "A slow fetch did not report the stage and URL before it finished")
+        await workspace.cancelAndWait()
+        try check(workspace.records.count == 3, "A cancelled scan was published")
+        try check(!workspace.phase.isBusy, "Cancelled scan did not release its state")
+
+        let reopened = Workspace(disk: ReportDisk(root: root), defaults: defaults, engineOverride: engine)
+        await reopened.load()
+        try check(reopened.records.count == 3 && reopened.sites.count == 1, "History or saved site not restored")
+        try check(reopened.records.first(where: { $0.id == recent.id })?.metadata.note == "Saved observation",
+                  "Report note was not restored")
+        guard let migrated = reopened.records.first(where: { $0.id == legacy.id }) else {
+            throw SmokeFailure("Legacy report was lost")
+        }
+        try check(migrated.metadata.note == "Preserved", "Legacy migration lost metadata")
+        let migratedJSON = root.appendingPathComponent("migrated.json")
+        try reopened.disk.restore(migrated, to: migratedJSON)
+        try check(try Data(contentsOf: migratedJSON) == Data(contentsOf: portable), "Legacy migration lost report content")
+
+        reopened.selection = .report(imported.id)
+        await reopened.display(imported)
+        try check(reopened.availableHTML(imported) != nil, "Reopened report did not render from archived data")
+        print("macOS scan progress, cancellation, comparison, export, import, deduplication, and migration passed")
+    }
+
+    private static func check(_ condition: Bool, _ message: String) throws {
+        if !condition { throw SmokeFailure(message) }
+    }
+
+    @MainActor
+    private static func finish(_ workspace: Workspace) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(25)
+        while workspace.phase.isBusy && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try check(!workspace.phase.isBusy, "The operation did not finish")
+        if let message = workspace.issue { throw SmokeFailure(message) }
+    }
+}

@@ -1,0 +1,656 @@
+import AppKit
+import QuickLook
+import SwiftUI
+import UniformTypeIdentifiers
+
+extension UTType {
+    static let siteAuditReport = UTType(exportedAs: "com.lanntern.site-audit.report", conformingTo: .json)
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var workspace: Workspace?
+    private var waitingForQuit = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if waitingForQuit { return .terminateLater }
+        guard let workspace, workspace.phase.isBusy else { return .terminateNow }
+        waitingForQuit = true
+        Task { @MainActor in
+            await workspace.cancelAndWait()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+@main
+struct SiteAuditApplication: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var workspace = Workspace()
+    @StateObject private var updates = AppUpdates()
+
+    var body: some Scene {
+        Window("Site Audit", id: "workspace") {
+            WorkspaceView(workspace: workspace)
+                .task {
+                    appDelegate.workspace = workspace
+                    await workspace.load()
+                }
+                .task { await updates.scheduledChecks() }
+                .alert("Software Update", isPresented: Binding(
+                    get: { updates.message != nil }, set: { if !$0 { updates.message = nil } }
+                )) {
+                    Button("OK") { updates.message = nil }
+                    Button("Open Releases") { updates.openReleases(); updates.message = nil }
+                } message: { Text(updates.message ?? "") }
+                .onOpenURL { url in
+                    if url.isFileURL { workspace.importReport(url) }
+                }
+        }
+        .defaultSize(width: 1080, height: 752)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updates.checkNow() }
+                    .disabled(updates.checking)
+                if let version = updates.version {
+                    Button("Download Site Audit \(version)…") { updates.openReleases() }
+                }
+            }
+            CommandGroup(replacing: .newItem) {
+                Button("New Scan") { workspace.newScan() }
+                    .keyboardShortcut("n")
+                Button("Import Report…", action: openReport)
+                    .keyboardShortcut("o")
+                    .disabled(workspace.phase.isBusy)
+            }
+            CommandMenu("Audit") {
+                Button("Run Scan") { runCurrent() }
+                    .keyboardShortcut("r")
+                    .disabled(workspace.phase.isBusy)
+                Button("Cancel Operation") { workspace.cancel() }
+                    .keyboardShortcut(".", modifiers: .command)
+                    .disabled(!workspace.phase.canCancel)
+                Divider()
+                Button("Quick Look Report") {
+                    if let report = workspace.selectedReport { workspace.previewURL = workspace.availableHTML(report) }
+                }
+                    .keyboardShortcut("y")
+                    .disabled(workspace.selectedReport == nil)
+                Menu("Export Report") {
+                    ForEach(ReportFormat.allCases) { format in
+                        Button(format.title + "…") {
+                            if let record = workspace.selectedReport { workspace.prepareExport(format, record: record) }
+                        }
+                    }
+                }
+                .disabled(workspace.selectedReport == nil || workspace.phase.isBusy)
+                Button("Reveal Report in Finder") {
+                    if let record = workspace.selectedReport {
+                        NSWorkspace.shared.activateFileViewerSelecting([record.directory])
+                    }
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(workspace.selectedReport == nil)
+            }
+        }
+        Settings {
+            TabView {
+                ApplicationSettings(workspace: workspace)
+                    .tabItem { Label("General", systemImage: "gearshape") }
+                Form {
+                    Button("Check for Updates…") { updates.checkNow() }
+                        .disabled(updates.checking)
+                    if updates.hasSignedChannel {
+                        Toggle("Install updates automatically", isOn: $updates.automaticallyInstall)
+                    }
+                    if let version = updates.version {
+                        Button("Download Site Audit \(version)…") { updates.openReleases() }
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(minWidth: 430, minHeight: 230)
+                .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
+            }
+        }
+    }
+
+    private func runCurrent() {
+        if let site = workspace.selectedSite { workspace.startSavedSite(site) }
+        else if let record = workspace.selectedReport { workspace.rescan(record) }
+        else { workspace.startComposedScan() }
+    }
+
+    private func openReport() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.siteAuditReport, .json]
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            if response == .OK, let url = panel.url { workspace.importReport(url) }
+        }
+    }
+}
+
+struct WorkspaceView: View {
+    @ObservedObject var workspace: Workspace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var collapsedHistory = Set<String>()
+    @State private var inspector = false
+    @State private var saveSite = false
+    @State private var siteName = ""
+    @State private var removeReport: ReportRecord?
+    @FocusState private var focusURL: Bool
+
+    var body: some View {
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 190, ideal: 222, max: 310)
+        } detail: {
+            detail
+                .frame(minWidth: 450, minHeight: 440)
+                .inspector(isPresented: $inspector) {
+                    if let report = workspace.selectedReport {
+                        ReportInspector(workspace: workspace, report: report)
+                            .id(report.id)
+                            .inspectorColumnWidth(min: 228, ideal: 254, max: 320)
+                    } else {
+                        ContentUnavailableView("No report selected", systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+                .toolbar { toolbar }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if workspace.phase.isBusy {
+                        ScanStatusView(workspace: workspace)
+                    } else if workspace.completedInBackground != nil {
+                        HStack {
+                            Label("Scan complete", systemImage: "checkmark.circle")
+                            Spacer()
+                            Button("View Report") { workspace.acknowledgeCompletion(open: true) }
+                            Button("Dismiss", systemImage: "xmark.circle") {
+                                workspace.acknowledgeCompletion(open: false)
+                            }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless)
+                        }
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        .background(.bar)
+                    }
+                }
+        }
+        .frame(minWidth: 740, minHeight: 480)
+        .onChange(of: workspace.selection) { _, selected in
+            if selected == .compose { focusURL = true }
+            if let report = workspace.selectedReport { collapsedHistory.remove(report.siteKey) }
+            else { inspector = false }
+        }
+        .quickLookPreview($workspace.previewURL)
+        .onChange(of: workspace.exportCandidate) { _, candidate in
+            if let candidate { export(candidate) }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let url = urls.first, !workspace.phase.isBusy else { return false }
+            if url.isFileURL { workspace.importReport(url); return true }
+            guard (try? ScanTarget.parse(url.absoluteString)) != nil else { return false }
+            workspace.newScan(address: url.absoluteString)
+            return true
+        }
+        .alert("Site Audit", isPresented: Binding(
+            get: { workspace.issue != nil }, set: { if !$0 { workspace.issue = nil } }
+        )) {
+            Button("OK") { workspace.issue = nil }
+        } message: { Text(workspace.issue ?? "") }
+        .alert("Save Site", isPresented: $saveSite) {
+            TextField("Name", text: $siteName)
+            Button("Save") { workspace.saveSite(name: siteName) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Save this address and its scan options.")
+        }
+        .confirmationDialog("Move Report to Trash?", isPresented: Binding(
+            get: { removeReport != nil }, set: { if !$0 { removeReport = nil } }
+        ), titleVisibility: .visible) {
+            Button("Move to Trash", role: .destructive) {
+                if let removeReport { workspace.moveToTrash(removeReport) }
+                removeReport = nil
+            }
+        } message: {
+            if let removeReport { Text(removeReport.title) }
+        }
+    }
+
+    private var sidebar: some View {
+        List(selection: $workspace.selection) {
+            Label("New Scan", systemImage: "plus.circle").tag(SidebarSelection.compose)
+            if !workspace.filteredSites.isEmpty {
+                Section("Saved Sites") {
+                    ForEach(workspace.filteredSites) { site in
+                        Label {
+                            Text(site.name).lineLimit(1)
+                        } icon: {
+                            SiteBadge(store: workspace.favicons, target: site.target)
+                        }
+                            .tag(SidebarSelection.site(site.id))
+                            .contextMenu {
+                                Button("Scan") { workspace.startSavedSite(site) }
+                                    .disabled(workspace.phase.isBusy)
+                                Button("Edit Options") { workspace.edit(site) }
+                                Divider()
+                                Button("Remove Saved Site", role: .destructive) { workspace.removeSite(site) }
+                            }
+                    }
+                }
+            }
+            if !workspace.filteredRecords.isEmpty {
+                Section("History") {
+                    ForEach(historyGroups) { group in
+                        DisclosureGroup(isExpanded: historyExpansion(group.id)) {
+                            ForEach(group.reports) { report in
+                                historyRow(report)
+                            }
+                        } label: {
+                            Label {
+                                HStack {
+                                    Text(group.name).lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text(group.reports.count, format: .number)
+                                        .monospacedDigit().foregroundStyle(.secondary)
+                                }
+                            } icon: {
+                                SiteBadge(store: workspace.favicons, target: URL(string: group.id))
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .searchable(text: $workspace.search, placement: .sidebar, prompt: "Search reports and sites")
+        .navigationTitle("Site Audit")
+        .overlay {
+            if workspace.loaded && !workspace.search.isEmpty &&
+                workspace.filteredRecords.isEmpty && workspace.filteredSites.isEmpty {
+                ContentUnavailableView.search(text: workspace.search)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private struct HistoryGroup: Identifiable {
+        let id: String
+        let reports: [ReportRecord]
+        var name: String { URL(string: id)?.host(percentEncoded: false) ?? id }
+    }
+
+    private var historyGroups: [HistoryGroup] {
+        let groups = Dictionary(grouping: workspace.filteredRecords, by: \.siteKey)
+        return groups.map { HistoryGroup(id: $0.key, reports: $0.value) }.sorted {
+            ReportDisk.newestFirst($0.reports[0], $1.reports[0])
+        }
+    }
+
+    private func historyExpansion(_ origin: String) -> Binding<Bool> {
+        Binding {
+            !collapsedHistory.contains(origin) || !workspace.search.isEmpty
+        } set: { expanded in
+            guard workspace.search.isEmpty else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+                if expanded { collapsedHistory.remove(origin) }
+                else { collapsedHistory.insert(origin) }
+            }
+        }
+    }
+
+    private func historyRow(_ report: ReportRecord) -> some View {
+        let url = URL(string: report.snapshot.target)
+        let path = url?.path ?? "/"
+        return VStack(alignment: .leading, spacing: 2) {
+            if path != "/" || url?.query != nil {
+                Text(path + (url?.query.map { "?" + $0 } ?? "")).lineLimit(1).truncationMode(.middle)
+            }
+            Text(report.metadata.created, format: .dateTime.year().month(.abbreviated).day().hour().minute())
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .combine)
+        .tag(SidebarSelection.report(report.id))
+        .contextMenu { reportActions(report) }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if let report = workspace.selectedReport {
+            ReportDetail(workspace: workspace, report: report).id(report.id)
+        } else if let site = workspace.selectedSite {
+            Form {
+                Section {
+                    Text(site.target.absoluteString).textSelection(.enabled).font(.title3)
+                    LabeledContent("Scope", value: site.options.mode.title)
+                    Button("Scan", systemImage: "play.fill") { workspace.startSelectedSite() }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(workspace.phase.isBusy || !workspace.loaded)
+                    Button("Edit Scan Options") { workspace.edit(site) }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle(site.name)
+        } else {
+            Form {
+                Section {
+                    HStack(alignment: .center, spacing: 10) {
+                        TextField("Website URL", text: $workspace.address, prompt: Text("example.com"))
+                            .textFieldStyle(.roundedBorder)
+                            .focused($focusURL)
+                            .onSubmit { workspace.startComposedScan() }
+                            .accessibilityIdentifier("scan-address")
+                        Button("Scan", systemImage: "play.fill") { workspace.startComposedScan() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(workspace.phase.isBusy || !workspace.loaded || validAddress == nil)
+                            .accessibilityIdentifier("start-scan")
+                    }
+                    if !workspace.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && validAddress == nil {
+                        Label("Enter a website address such as example.com", systemImage: "info.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil)
+            }
+            .formStyle(.grouped)
+            .navigationTitle("New Scan")
+            .onAppear { focusURL = true }
+            .onAppear { focusURL = true }
+        }
+    }
+
+    private var validAddress: URL? { try? ScanTarget.parse(workspace.address) }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem {
+            Button("New Scan", systemImage: "plus") {
+                workspace.newScan()
+                focusURL = true
+            }
+            .help("New Scan")
+        }
+        if let report = workspace.selectedReport {
+            ToolbarItem {
+                Menu {
+                    reportActions(report)
+                } label: { Label("Report Actions", systemImage: "ellipsis.circle") }
+                .help("Report Actions")
+            }
+            ToolbarItem {
+                Button("Inspector", systemImage: "sidebar.right") { inspector.toggle() }
+                    .help("Show or Hide Inspector")
+            }
+        } else if workspace.selection == .compose {
+            ToolbarItem {
+                Button("Save Site", systemImage: "bookmark") {
+                    siteName = (try? ScanTarget.parse(workspace.address))?.host ?? ""
+                    saveSite = true
+                }
+                .disabled((try? ScanTarget.parse(workspace.address)) == nil)
+                .help("Save Site and Scan Options")
+            }
+        }
+    }
+
+    @ViewBuilder private func reportActions(_ report: ReportRecord) -> some View {
+        Button("Scan Again", systemImage: "arrow.clockwise") { workspace.rescan(report) }
+            .disabled(workspace.phase.isBusy)
+        if let html = workspace.availableHTML(report) {
+            Button("Quick Look", systemImage: "eye") { workspace.previewURL = html }
+            Button("Open in Browser", systemImage: "safari") { NSWorkspace.shared.open(html) }
+        }
+        Button("Reveal in Finder", systemImage: "folder") {
+            NSWorkspace.shared.activateFileViewerSelecting([report.directory])
+        }
+        Menu("Export") {
+            ForEach(ReportFormat.allCases) { format in
+                Button(format.title + "…") { workspace.prepareExport(format, record: report) }
+            }
+        }
+        .disabled(workspace.phase.isBusy)
+        if let html = workspace.availableHTML(report) {
+            ShareLink(item: html) { Label("Share Report", systemImage: "square.and.arrow.up") }
+        }
+        Divider()
+        Button(role: .destructive) { removeReport = report } label: {
+            Label("Move to Trash…", systemImage: "trash")
+        }
+        .disabled(workspace.phase.isBusy)
+    }
+
+    private func export(_ input: URL) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = workspace.exportName
+        switch workspace.exportFormat {
+        case .html: panel.allowedContentTypes = [.html]
+        case .csv: panel.allowedContentTypes = [.commaSeparatedText]
+        case .siteaudit: panel.allowedContentTypes = [.siteAuditReport]
+        }
+        panel.begin { response in
+            guard response == .OK, let destination = panel.url else { workspace.finishExport(); return }
+            Task { @MainActor in
+                defer { workspace.finishExport() }
+                do {
+                    try await Task.detached {
+                        let data = try Data(contentsOf: input, options: .mappedIfSafe)
+                        let scoped = destination.startAccessingSecurityScopedResource()
+                        defer { if scoped { destination.stopAccessingSecurityScopedResource() } }
+                        try data.write(to: destination, options: .atomic)
+                    }.value
+                } catch { workspace.issue = error.localizedDescription }
+            }
+        }
+    }
+}
+
+struct ReportDetail: View {
+    @ObservedObject var workspace: Workspace
+    let report: ReportRecord
+    @State private var compareSheet = false
+    @State private var previousID: UUID?
+
+    private var activeComparison: Workspace.Comparison? {
+        guard workspace.comparison?.currentID == report.id else { return nil }
+        return workspace.comparison
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center) {
+                    overview
+                    Spacer(minLength: 10)
+                    compareButton
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    overview
+                    compareButton
+                }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            Divider()
+            if let html = activeComparison?.html ?? workspace.availableHTML(report) {
+                LocalReportView(url: html)
+            } else if let result = workspace.displayedReport, result.id == report.id,
+                      case let .failure(error) = result.content {
+                ContentUnavailableView("Couldn’t open report", systemImage: "exclamationmark.triangle",
+                                       description: Text(error.localizedDescription))
+            } else {
+                ProgressView("Opening report").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .navigationTitle(report.title)
+        .task(id: report.id) { await workspace.display(report) }
+        .sheet(isPresented: $compareSheet) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Compare Reports").font(.title2.bold())
+                Picker("Earlier scan", selection: $previousID) {
+                    Text("Choose a scan").tag(UUID?.none)
+                    ForEach(workspace.previous(for: report)) { earlier in
+                        Text(earlier.metadata.created.formatted(date: .abbreviated, time: .standard))
+                            .tag(Optional(earlier.id))
+                    }
+                }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { compareSheet = false }.keyboardShortcut(.cancelAction)
+                    Button("Compare") {
+                        if let earlier = workspace.previous(for: report).first(where: { $0.id == previousID }) {
+                            compareSheet = false
+                            workspace.compare(report, with: earlier)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!workspace.previous(for: report).contains(where: { $0.id == previousID }))
+                }
+            }
+            .padding(22)
+            .frame(width: 415)
+        }
+    }
+
+    private var overview: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(report.snapshot.target).font(.callout).textSelection(.enabled).lineLimit(1)
+            HStack(spacing: 12) {
+                Label("\(report.snapshot.summary.errors) errors", systemImage: "xmark.octagon")
+                Label("\(report.snapshot.summary.warnings) warnings", systemImage: "exclamationmark.triangle")
+                if !report.snapshot.coverageComplete { Text("Limited coverage") }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private var compareButton: some View {
+        Group {
+            if activeComparison != nil {
+                Button("Show Current Scan", systemImage: "arrow.uturn.backward") { workspace.removeComparison() }
+            } else {
+                Button("Compare…", systemImage: "rectangle.split.2x1") {
+                    previousID = workspace.previous(for: report).first?.id
+                    compareSheet = true
+                }
+                .disabled(workspace.phase.isBusy || workspace.previous(for: report).isEmpty)
+                .help("Compare with an earlier scan of this address.")
+            }
+        }
+    }
+}
+
+struct ReportInspector: View {
+    @ObservedObject var workspace: Workspace
+    let report: ReportRecord
+    @State private var note: String
+
+    init(workspace: Workspace, report: ReportRecord) {
+        self.workspace = workspace
+        self.report = report
+        _note = State(initialValue: report.metadata.note ?? "")
+    }
+
+    var body: some View {
+        Form {
+            Section("Details") {
+                LabeledContent("Scanned", value: report.metadata.created.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent("Sitemap URLs", value: report.snapshot.summary.uniquePageURLs.formatted())
+                LabeledContent("HTTP checks", value: report.snapshot.summary.pageHTTPChecks.formatted())
+                LabeledContent("Browser checks", value: report.snapshot.summary.browserChecks.formatted())
+                if let options = report.metadata.options { LabeledContent("Scope", value: options.mode.title) }
+            }
+            Section("Notes") {
+                TextEditor(text: $note)
+                    .frame(minHeight: 108)
+                    .accessibilityLabel("Report notes")
+                Button("Save Note") {
+                    workspace.updateNote(report, note: note.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines) == (report.metadata.note ?? ""))
+            }
+        }
+        .formStyle(.grouped)
+        .padding(.vertical, 4)
+    }
+}
+
+private struct SiteBadge: View {
+    @ObservedObject var store: FaviconStore
+    let target: URL?
+
+    var body: some View {
+        Group {
+            if let target, let icon = store.images[FaviconStore.key(target)] {
+                Image(nsImage: icon).resizable().scaledToFit()
+            } else {
+                Image(systemName: "globe").foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 16, height: 16)
+        .accessibilityHidden(true)
+        .task(id: target) { if let target { store.refresh(target) } }
+    }
+}
+
+private struct ScanStatusView: View {
+    @ObservedObject var workspace: Workspace
+
+    var body: some View {
+        let progress = workspace.progress
+        let scanning = workspace.phase.isScan
+        let title = scanning ? progress.title : (workspace.phase.activity ?? "")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text(title).font(.callout.weight(.semibold))
+                if scanning, let host = workspace.scanTarget?.host {
+                    Text(host).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if let started = workspace.phase.started {
+                    TimelineView(.periodic(from: started, by: 1)) { context in
+                        let elapsed = max(0, Int(context.date.timeIntervalSince(started)))
+                        Text(Duration.seconds(elapsed).formatted(.time(pattern: .minuteSecond)))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Elapsed time")
+                    }
+                }
+                Button("Cancel", systemImage: "xmark.circle") { workspace.cancel() }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .disabled(!workspace.phase.canCancel)
+                    .help("Cancel the current operation")
+            }
+            if scanning, let total = progress.total, total > 0 {
+                ProgressView(value: Double(min(max(progress.completed, 0), total)), total: Double(total))
+                    .accessibilityLabel(title)
+                Text("\(progress.completed.formatted()) of \(total.formatted()) checked")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            } else {
+                ProgressView().progressViewStyle(.linear).accessibilityLabel(title)
+                if scanning && progress.completed > 0 {
+                    Text("\(progress.completed.formatted()) checked")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            if scanning, let item = progress.detail {
+                Text(item).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).help(item)
+            }
+            if scanning {
+                TimelineView(.periodic(from: workspace.lastProgress, by: 1)) { context in
+                    let quiet = Int(context.date.timeIntervalSince(workspace.lastProgress))
+                    if quiet >= 5 {
+                        Text("No progress update for \(Duration.seconds(quiet).formatted(.time(pattern: .minuteSecond)))")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(.bar)
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityElement(children: .contain)
+    }
+}

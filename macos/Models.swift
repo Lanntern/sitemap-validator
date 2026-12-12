@@ -1,0 +1,240 @@
+import Foundation
+
+enum ScanMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case standard, deep, sitemap, robots, llms
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .standard: "Standard"
+        case .deep: "Full Site"
+        case .sitemap: "Sitemaps Only"
+        case .robots: "Robots.txt"
+        case .llms: "LLMs.txt"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .standard: "Sitemaps, crawler files, and a sample of listed pages."
+        case .deep: "Refresh responses and increase the sitemap, page, and resource limits."
+        case .sitemap: "Validate sitemap files without checking their listed pages."
+        case .robots: "Inspect crawler directives and test whether paths are allowed."
+        case .llms: "Validate the agent index and check its resources."
+        }
+    }
+
+    var supportsBrowser: Bool { self == .standard || self == .deep }
+}
+
+struct ScanOptions: Codable, Equatable, Sendable {
+    var mode: ScanMode = .standard
+    var browser = false
+    var diagnostics = false
+    var requireIndexable = false
+    var checkMedia = false
+    var followLinks = false
+    var crawlBudget = 100
+    var limitPages = false
+    var pageBudget = 100
+    var extraOrigins = ""
+    var sitemapURLs = ""
+    var crawlerPaths = ""
+    var crawlerAgents = ""
+    var llmsURLs = ""
+    var previewOrigins = ""
+    var changedRoutes: String?
+    var sourceMap: String?
+    var sourceRepository: String?
+    var changedSince: String?
+    var routeManifest: String?
+    var compareSite: String?
+    var redirectMap: String?
+    var searchConsoleExport: String?
+    var liveSearchConsole: Bool?
+    var searchConsoleProperty: String?
+    var inspectURLs: Int?
+    var crawlerLog: String?
+
+    private func appendLines(_ value: String, as flag: String, to result: inout [String]) {
+        for line in value.split(whereSeparator: \.isNewline) {
+            let item = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !item.isEmpty { result += [flag, item] }
+        }
+    }
+
+    func arguments(browserPath: URL?) throws -> [String] {
+        var result: [String] = []
+        switch mode {
+        case .standard: break
+        case .deep: result += ["--full"]
+        case .sitemap: result += ["--sitemap-only"]
+        case .robots: result += ["--only", "robots"]
+        case .llms: result += ["--only", "llms"]
+        }
+        appendLines(extraOrigins, as: "--allow-origin", to: &result)
+        if mode == .robots || mode.supportsBrowser { appendLines(crawlerPaths, as: "--robots-path", to: &result) }
+        if mode != .sitemap { appendLines(crawlerAgents, as: "--bot", to: &result) }
+        if mode == .llms || mode.supportsBrowser { appendLines(llmsURLs, as: "--llms", to: &result) }
+        if mode == .sitemap || mode.supportsBrowser { appendLines(sitemapURLs, as: "--sitemap", to: &result) }
+        if mode.supportsBrowser {
+            appendLines(previewOrigins, as: "--preview-origin", to: &result)
+            if browser {
+                guard let browserPath else { throw AppError.browserMissing }
+                result += ["--browser", browserPath.path]
+            }
+            if diagnostics { result += ["--diagnose"] }
+            if requireIndexable { result += ["--expect-indexable"] }
+            if checkMedia { result += ["--extension-fetches"] }
+            if followLinks { result += ["--crawl", String(max(1, min(crawlBudget, 250_000)))] }
+            if limitPages { result += ["--max-pages", String(max(1, min(pageBudget, 250_000)))] }
+            appendLines(changedRoutes ?? "", as: "--changed", to: &result)
+            if let sourceMap, !sourceMap.isEmpty {
+                result += ["--source-map", sourceMap, "--source-repo",
+                           sourceRepository ?? URL(fileURLWithPath: sourceMap).deletingLastPathComponent().path]
+                if let changedSince, !changedSince.isEmpty { result += ["--changed-since", changedSince] }
+            }
+            if liveSearchConsole == true {
+                let property = searchConsoleProperty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !property.isEmpty else { throw AppError.missingProperty }
+                result += ["--gsc-property", property, "--gsc-inspect", String(max(0, min(inspectURLs ?? 0, 200)))]
+            } else if let searchConsoleExport, !searchConsoleExport.isEmpty {
+                result += ["--gsc-export", searchConsoleExport]
+            }
+            for (flag, value) in [
+                ("--route-manifest", routeManifest),
+                ("--compare-site", compareSite), ("--redirect-map", redirectMap), ("--crawler-log", crawlerLog)
+            ] {
+                if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    result += [flag, value]
+                }
+            }
+        }
+        return result
+    }
+}
+
+struct SavedSite: Codable, Identifiable, Hashable, Sendable {
+    let id: UUID
+    var name: String
+    var target: URL
+    var options: ScanOptions
+    static func == (left: Self, right: Self) -> Bool { left.id == right.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+enum SidebarSelection: Hashable {
+    case compose, site(UUID), report(UUID)
+}
+
+struct ReportMetadata: Codable, Equatable, Sendable {
+    let id: UUID
+    let created: Date
+    let title: String?
+    let options: ScanOptions?
+    var note: String?
+}
+
+struct ReportSummary: Codable, Equatable, Sendable {
+    let uniquePageURLs: Int
+    let pageHTTPChecks: Int
+    let browserChecks: Int
+    let crawlFileChecks: Int
+    let severityCounts: [String: Int]
+
+    enum CodingKeys: String, CodingKey {
+        case uniquePageURLs = "unique_page_urls"
+        case pageHTTPChecks = "page_http_checks"
+        case browserChecks = "browser_checks"
+        case crawlFileChecks = "crawl_file_checks"
+        case severityCounts = "severity_counts"
+    }
+
+    var errors: Int { severityCounts["error", default: 0] }
+    var warnings: Int { severityCounts["warning", default: 0] }
+    var info: Int { severityCounts["info", default: 0] }
+}
+
+struct ReportSnapshot: Codable, Equatable, Sendable {
+    let schemaVersion: Int
+    let target: String
+    let coverageComplete: Bool
+    let summary: ReportSummary
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version", target, coverageComplete = "coverage_complete", summary
+    }
+
+    static func read(from file: URL) throws -> Self {
+        guard let dataSize = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              dataSize <= 256 * 1024 * 1024 else { throw AppError.invalidReport }
+        let value = try JSONDecoder().decode(Self.self, from: Data(contentsOf: file, options: .mappedIfSafe))
+        guard value.schemaVersion == 1, (try? ScanTarget.parse(value.target)) != nil,
+              value.summary.uniquePageURLs >= 0, value.summary.pageHTTPChecks >= 0,
+              value.summary.browserChecks >= 0, value.summary.crawlFileChecks >= 0,
+              value.summary.severityCounts.values.allSatisfy({ (0...1_000_000).contains($0) })
+        else { throw AppError.invalidReport }
+        return value
+    }
+}
+
+struct ReportRecord: Identifiable, Equatable, Sendable {
+    var metadata: ReportMetadata
+    let snapshot: ReportSnapshot
+    let directory: URL
+    var id: UUID { metadata.id }
+    var title: String { metadata.title ?? URL(string: snapshot.target)?.host ?? snapshot.target }
+    var siteKey: String { ReportArchive.siteKey(snapshot.target) }
+}
+
+enum ScanTarget {
+    static func parse(_ raw: String) throws -> URL {
+        let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty, input.utf8.count < 2048,
+              input.unicodeScalars.allSatisfy({ !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0) }),
+              !input.contains("\\")
+        else { throw AppError.invalidAddress }
+        let address = input.contains("://") ? input : "https://" + input
+        guard var parts = URLComponents(string: address),
+              let scheme = parts.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil,
+              parts.password == nil, parts.fragment == nil else { throw AppError.invalidAddress }
+        parts.scheme = scheme
+        parts.host = host.lowercased()
+        if (scheme == "https" && parts.port == 443) || (scheme == "http" && parts.port == 80) { parts.port = nil }
+        if parts.path.isEmpty { parts.path = "/" }
+        guard let normalized = parts.url else { throw AppError.invalidAddress }
+        return normalized
+    }
+}
+
+enum ReportFormat: String, CaseIterable, Identifiable {
+    case siteaudit, html, csv
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .siteaudit: "Site Audit Report"
+        case .html: "HTML Report"
+        case .csv: "Findings as CSV"
+        }
+    }
+}
+
+enum AppError: LocalizedError {
+    case invalidAddress, invalidReport, engineMissing, browserMissing, needsPrevious, processFailed(String), launchFailed
+    case missingProperty, missingToken, invalidToken
+    var errorDescription: String? {
+        switch self {
+        case .invalidAddress: "Enter an HTTP or HTTPS address without a sign-in or fragment."
+        case .invalidReport: "This file is not a supported Site Audit report."
+        case .engineMissing: "The audit engine is missing from this copy of Site Audit."
+        case .browserMissing: "Choose an installed Chrome, Chromium, Edge, or Brave browser in Settings."
+        case .missingProperty: "Enter the Search Console property for this site."
+        case .missingToken: "Save a read-only Search Console access token in Settings."
+        case .invalidToken: "Paste a valid access token without whitespace."
+        case .needsPrevious: "Choose an earlier report for the same URL."
+        case let .processFailed(message): message
+        case .launchFailed: "The audit engine could not be started."
+        }
+    }
+}

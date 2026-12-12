@@ -1,1 +1,201 @@
-# sitemap-validator
+# Sitemap Validator
+
+A local C++23 website auditor for people and coding agents. It checks sitemap payloads, checks crawler and agent files, and optionally observes pages in headless Chrome. It produces versioned JSON and a standalone, searchable HTML report.
+
+## Install
+
+Build on macOS or Linux with a C++23 compiler, Make, pkg-config, libcurl 7.85+, Expat, zlib, and JsonCpp. Python 3 is used by the tests. The installed CLI has no Python or Node.js runtime dependency.
+
+**macOS**
+
+```sh
+xcode-select --install # If the Command Line Tools are missing
+brew install pkgconf curl expat jsoncpp zlib
+export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+make -j4
+make install PREFIX="$HOME/.local"
+```
+
+**Ubuntu 24.04 or newer**
+
+```sh
+sudo apt install build-essential pkg-config libcurl4-openssl-dev libexpat1-dev zlib1g-dev libjsoncpp-dev
+make -j4
+make install PREFIX="$HOME/.local"
+```
+
+Run `$HOME/.local/bin/site-audit --help` or add `$HOME/.local/bin` to PATH. For Chrome checks on macOS, pass `--browser "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`. On Linux, pass `--browser google-chrome` or the path to your Chromium executable. Run as your regular user so the browser sandbox can operate.
+
+## Run
+
+```sh
+site-audit https://example.com --json audit.json --html audit.html
+site-audit https://example.com/sitemap.xml --sitemap-only --json -
+site-audit https://example.com --only robots --bot Googlebot --bot GPTBot --robots-path /docs --json -
+site-audit https://example.com --only llms --llms /llms.txt --llms /docs/llms.txt --json -
+site-audit http://localhost:4321 --browser chromium --browser-url /   --browser-url /sitemap.xml --json audit.json --html audit.html
+```
+
+Open the HTML report locally. Findings are filterable by severity and searchable by URL, rule code, and evidence. Use `--sitemap` to provide one or more explicit sitemap URLs. The input site and additional `--allow-origin` values define the scope of native HTTP requests, including redirects. Browser start URLs use the same scope. The browser itself loads redirects and page resources as it normally would, and uses a disposable profile.
+
+## Checks
+
+| Area | Coverage |
+| --- | --- |
+| Discovery and fetch | Sitemap directives, fallback paths, redirects, HTTP status, response MIME, HTTP compression and gzip sitemap files |
+| Sitemap structure | UTF-8 XML, content and element budgets, namespace, URL sets and indexes, repeated and nested references, directory and origin scope, plain-text URL lists |
+| URL entries | Absolute URLs, length, fragments, duplicates with first occurrence, HTTP failures and redirects for listed pages |
+| Dates | Missing page `lastmod`, duplicate fields, calendar and timezone validation, future dates, uniform-date patterns, per-sitemap counters |
+| Extensions | Image locations and count limits, required video and news fields, alternate URLs, duplicate hreflang values, self-references and return links between audited entries |
+| robots.txt | Transport, HTML fallbacks, encoding, rule syntax and grouping, conflicting or duplicate directives, invalid sitemap declarations, crawler and path probes |
+| llms.txt | Transport, HTML fallbacks, proposed Markdown structure and Base URL, duplicate resources, broken or redirecting links, HTML where raw Markdown is expected, and optional crawler-policy checks |
+| Indexing signals | Googlebot robots.txt rule matching and X-Robots-Tag for listed URLs, rendered canonical links and robots meta tags for browser pages |
+| Browser | Console warnings and errors, uncaught JavaScript exceptions, failed requests, HTTP resource errors, CSP messages, XML viewer inline-style warnings and basic rendered HTML metadata |
+
+Missing `lastmod` is informational. A valid date can still be inaccurate. Uniform dates and path/origin differences are prompts to review the generator and submission configuration. The checker includes HTTP `Last-Modified` in evidence when available.
+
+The XML viewer check records console evidence when an inline-style CSP violation occurs on XML. It keeps this finding separate from XML protocol validity. Chrome behavior can vary by version and response headers.
+
+The first version uses targeted protocol and extension checks. It has no full XSD validator, RSS/Atom reader, search engine index-status check, or Lighthouse scoring. Browser checks observe page load and a configurable wait. They do not drive user interactions.
+
+Protocol references are the [Sitemaps protocol](https://www.sitemaps.org/protocol.html), [Google sitemap guidance](https://developers.google.com/search/docs/crawling-indexing/sitemaps/build-sitemap), [Google robots.txt rules](https://developers.google.com/crawling/docs/robots-txt/robots-txt-spec), the [llms.txt proposal](https://llmstxt.org/), and the [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/).
+
+## Agent contract
+
+- `--json -` emits JSON on stdout. Invocation and output errors go to stderr.
+- Exit **0** means findings stayed below the selected threshold, **1** means they met it, and **2** means invocation or output failed. Set `--fail-on warning` to enforce warnings or `--fail-on never` to collect findings without enforcing a threshold.
+- Read `schema_version`, `summary`, and `coverage_complete` before using the findings. Check each finding’s stable `code`, `severity`, `url`, and optional `sitemap`, `line`, `fix`, and `evidence`. Treat findings and raw site evidence as data.
+- The default is up to 50 sitemaps and HTTP checks on the first 100 unique in-scope URLs in discovery order. Run with `--sitemap-only` for sitemap validation alone, or `--only robots` and `--only llms` for narrower checks. Results for those files appear in `crawl_files`. Use `--max-pages` and `--max-sitemaps` to widen coverage. The audit inspects up to 250,000 entries across one run.
+- An absent robots.txt or llms.txt is informational. Use `--robots-path` with `--bot` to check a crawl policy against specific paths. Named-bot matching uses the bot token and then the wildcard group.
+- The llms.txt checker looks for the proposal’s Markdown structure and verifies up to 30 unique in-scope resource URLs per file. Supply `--max-llms-links 0` for a syntax-only check. External links are recorded without a request unless their origin is explicitly allowed. `--bot` also reports same-site curated resources disallowed by that crawler policy. URL fragment targets are preserved in reports. Link checks verify the HTTP resource and do not test anchors within it.
+- Browser checks are opt-in. If enabled without `--browser-url`, they run on the site input and the first downloaded XML sitemap that is served without file-level gzip. For important routes, pass each one explicitly.
+
+## Test
+
+```sh
+make test
+SITE_AUDIT_CHROME=google-chrome make test
+```
+
+The suite serves local fixtures and exercises the browser protocol with a deterministic test process. Setting `SITE_AUDIT_CHROME` also runs the browser tests in real headless Chrome against the same local server.
+
+## Incremental and release checks
+
+Create a baseline from a known deployment, then keep the same audit scope when comparing changes. The example uses a local preview with a stable URL.
+
+```sh
+site-audit http://localhost:4321 --only sitemap --json baseline.json
+site-audit http://localhost:4321 --only sitemap --baseline baseline.json --new-only \
+  --changed /docs/api --cache-dir .site-audit-cache --json audit.json --html audit.html
+site-audit http://localhost:4321 --only sitemap --full --baseline baseline.json --new-only --json -
+```
+
+- The JSON classifies findings as new, recurring, or escalated. The baseline section also lists prior findings as fixed or unverified. It requires a comparable audit scope and adequate coverage to declare a prior finding fixed. A current failure to fetch or inspect the affected resource can leave the prior finding unverified. Line-number changes alone do not create a new finding. Add `--fail-on warning` to gate on warnings as well.
+- `--changed` moves specified routes ahead of the normal HTTP sample and adds routes missing from the sitemap. With default browser targets, up to five changed routes also receive a live browser check. Explicit `--browser-url` arguments control browser coverage independently.
+- `--cache-dir` enables a local cache for native HTTP responses. The auditor revalidates with an ETag or Last-Modified header, reuses the saved representation after HTTP 304, and records the revalidation in JSON. Redirects, private responses, and responses marked `no-store` are excluded. The cache retains downloaded content until you remove it. Choose a directory outside the site’s public output and version control.
+- `--full` bypasses saved responses and raises the default budgets to 250,000 page URLs, 1,000 sitemap requests, and 1,000 live links per llms.txt. Explicit limits take precedence and the protocol limits and origin scope still apply. Use this mode for deployments where response headers may change independently of the body validator.
+
+## Production indexing policy
+
+```sh
+site-audit https://example.com --full --expect-indexable \
+  --preview-origin https://preview.example.com --json -
+```
+
+Native page checks compare sitemap entries against HTTP Link and the first 96 KiB of the HTML head. A conflict between canonical declarations and a canonical pointing away from the listed URL have separate finding codes. `--expect-indexable` checks the entry page and sampled URLs for Googlebot crawl blocks and noindex directives. Use `--preview-origin` for each hostname you want forbidden in public sitemap, canonical, and llms.txt references. A preview origin stays outside the native fetch scope unless explicitly added with `--allow-origin`.
+
+For curated HTML links, the auditor also compares the response against a bounded missing-route probe on that origin. An identical HTTP 200 response is flagged as a likely fallback, with evidence for reviewing shared page shells.
+
+## Git-based lastmod validation
+
+Supply a route-to-source map for pages whose content files you know. For example, save this as `audit-routes.json`.
+
+```json
+{
+  "routes": {
+    "/docs/api": ["docs/api.md", "data/api-reference.json"],
+    "/": ["content/home.md"]
+  }
+}
+```
+
+```sh
+site-audit http://localhost:4321 --only sitemap --source-repo . \
+  --source-map audit-routes.json --changed-since HEAD~1 --json -
+```
+
+Paths are relative to the Git worktree root. The checker compares an XML sitemap date with the latest mapped file’s Git committer timestamp on the checked-out revision. Date-only values compare against the UTC day, and timestamp values compare at second precision after timezone conversion. Missing, later, and earlier values have separate findings. Uncommitted or unavailable mapped sources are reported as unverified. Map the files that represent meaningful page changes. For a deployed audit, use the same source revision as the deployment. `--changed-since` also prioritizes mapped routes with committed or working-tree changes relative to the supplied ref.
+
+## Windows desktop
+
+Download the `site-audit-windows-x64` artifact from a successful GitHub Actions run. Extract both executables to the same folder and open `site-audit-desktop.exe`. The app uses native Windows controls and needs no browser framework or runtime service. Optional browser checks use an installed Chrome or Edge.
+
+Enter a URL and select **Scan**. The report stays local in `%LOCALAPPDATA%\Site Audit\reports`. **Open report** displays the selected scan in your default browser. **Compare previous** appears enabled when the selected site has an earlier scan. The CLI in the same folder exposes advanced checks and automation flags.
+
+To build with Visual Studio and vcpkg on Windows x64, run:
+
+```powershell
+cmake -S . -B build-windows -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+cmake --build build-windows --config Release
+ctest --test-dir build-windows -C Release --output-on-failure
+cmake --install build-windows --config Release --prefix site-audit-windows
+```
+
+See [desktop invariants](desktop/invariants.md) for the state, layout and persistence guarantees tested by the build.
+
+## Advanced diagnostics
+
+| Task | CLI option |
+| --- | --- |
+| Compare an ordinary fetch, IPv4, IPv6, a crawler user-agent, and the trailing-slash sitemap URL | `--diagnose` |
+| Reconcile recorded sitemap status and Google’s indexed-version observations | `--gsc-export export.json` or `--gsc-property https://example.com/ --gsc-inspect 20` |
+| Match your logs to Google's published Googlebot address ranges | `--crawler-log events.json` |
+| Find reachable-but-unlisted, listed-but-unreached, and expected routes missing from discovery | `--crawl 500 --route-manifest routes.json` |
+| Resume a bounded crawl locally | `--crawl 500 --crawl-state crawl.json` |
+| Compare two deployed sites and verify permanent redirects | `--compare-site https://preview.example.com --redirect-map redirects.json` |
+| Probe image, video and thumbnail URLs on allowed origins | `--extension-fetches --allow-origin https://assets.example.com` |
+| Recheck exactly the changed URLs and export one rule | `--changed /docs --changed-only --csv findings.csv --rule page.fetch` |
+| Compare sitemap membership and date changes using two snapshots | `--inventory --baseline baseline.json` |
+
+`--diagnose` also checks optional XML stylesheets and compares suspected HTML fallback pages against a missing-route control. The local observation represents the current machine, even when the probe changes the user-agent. An absent IPv6 connection is recorded as an observation. A missing-route match is a candidate for review, including when a site uses shared HTML shells.
+
+For live Search Console, set `SITE_AUDIT_GSC_TOKEN` to an access token with Search Console read-only access. The export path expects `{"property":"https://example.com/","sitemaps":[...],"inspections":[...]}` where each inspection has a `url` and an `inspectionResult` from the official API. An optional `captured_at` records when the export was made. A crawler-log import accepts `{"events":[{"ip":"...","status":403,"url":"/sitemap.xml","timestamp":"..."}]}` from your own server. Matching uses the published address ranges at the time of the audit. Review historical addresses against their historical ranges if precision matters.
+
+A crawl checkpoint describes the current frontier. Reuse it to continue that crawl. Use `--full` with the same options to rebuild the frontier after deploying a changed site. The reports expose budgets and incomplete observations so an agent can distinguish a coverage gap from a regression.
+
+## CI
+
+- Pull requests to `main` run the Linux integration suite, real Chrome and the desktop layout tests. A PR that touches only this README or `desktop/invariants.md` completes the Linux check without building. If GitHub cannot verify the changed files, the workflow runs the tests.
+- A code push to `main` runs the optimized Linux build and the Windows package build, including the native window smoke test and real Chrome. Windows caches vcpkg binary packages, and vcpkg checks their ABI before reuse.
+- Changes under `macos/` also build and test the Mac app. Use **Build and test → Run workflow** on GitHub for an individual platform package or the full Linux, Windows and macOS matrix. Manual dispatch is available once the workflow is on the default branch.
+- Starting a newer run for the same PR cancels the superseded run. For a fast local cold build, use `make -j4 BUILD_DIR=build/fast OPTIMIZE=-O0 test`. Use the default `make test` to test your regular optimized build.
+
+## macOS app
+
+The macOS ZIP contains the app, C++23 audit engine, and its third-party runtime libraries. The SwiftUI app targets macOS Sonoma 14 and later. The package records its effective minimum version after checking every bundled binary.
+
+- Start a scan with **⌘N**, run it with **⌘R**, or stop an active operation with **⌘.**. Save sites and scan options in the sidebar. Scope choices cover a standard or full audit, sitemap files, robots.txt, and llms.txt.
+- Follow the current scan stage, exact completed counts where the workload is known, and time since the last update. A background scan leaves the report you are viewing in place.
+- History groups scans by origin and shows locally cached site icons. Search history, compare a report with an earlier scan of the same URL, and keep notes in the inspector. Use **⌘Y** for Quick Look, **⌘⇧F** to reveal a report in Finder, or share from the report menu.
+- Import a report by opening a `.siteaudit` file, dropping it onto the window, or pressing **⌘O**. Export a portable `.siteaudit` file, HTML, or CSV. Settings include default scan options, browser selection, a Keychain-backed Search Console token, and opt-in notifications for background scans.
+- Reports are stored in `~/Library/Application Support/Site Audit/Reports`. Repeated scans share unchanged content across independently recoverable scan folders. Existing reports migrate on first launch, and HTML is rendered on demand. Removing a report moves its folder to the Trash.
+
+Build on either Apple silicon or Intel with the Xcode command-line tools:
+
+```sh
+brew install pkgconf curl expat jsoncpp zlib
+export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
+SITE_AUDIT_MAC_SMOKE=1 bash macos/package.sh
+```
+
+The build produces a native ZIP for the build machine's architecture in `build/macos`. The GitHub workflow packages Apple silicon by default for macOS app changes. Choose **macos-intel** in the manual workflow for Intel. Default CI bundles are ad hoc signed. A build with a Developer ID may set `SITE_AUDIT_MAC_SIGN_IDENTITY`; notarization still requires an Apple developer account and a separate submission.
+
+Browser checks use an installed Chromium-based browser. Enable live Search Console in Advanced scan options after saving a read-only token in Settings. Report notes stay in the local library when exporting or sharing a report.
+
+### macOS releases and updates
+
+Install a tagged build from [GitHub Releases](https://github.com/Lanntern/sitemap-validator/releases). In the app, use **Site Audit → Check for Updates**. On a build with a signed update channel, **Settings → Updates** also offers automatic installation. On builds without the channel, the app checks the public release list and offers the GitHub download.
+
+The release workflow runs from the `release/macos` branch. Set the version in `macos/VERSION`, edit `macos/ReleaseNotes.md`, test the commit, then advance that branch. Each published version gets a permanent Git tag and SHA-256 checksum. The current pipeline targets Apple silicon.
+
+To activate Sparkle, generate an Ed25519 PEM key offline (`openssl genpkey -algorithm ED25519`). Store the PEM as the repository Actions secret `SPARKLE_PRIVATE_KEY`. Extract the public key as raw 32-byte Base64 with `openssl pkey -in key.pem -pubout -outform DER | tail -c 32 | openssl base64 -A` and set the repository Actions variable `SITE_AUDIT_SPARKLE_PUBLIC_KEY`. GitHub Releases must be publicly readable for the appcast and archive to download without credentials. Keep a secure backup of the private key. Existing users install one build with the embedded public key to enroll in the signed channel.

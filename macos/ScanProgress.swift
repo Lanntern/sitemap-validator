@@ -1,0 +1,62 @@
+import Foundation
+
+struct ScanProgress: Equatable, Decodable {
+    let stage: String
+    var item: String? = nil
+    var completed: Int = 0
+    var total: Int? = nil
+
+    var title: String {
+        switch stage {
+        case "preparing": "Preparing scan"
+        case "source": "Reading source history"
+        case "robots": "Checking robots.txt"
+        case "llms": "Checking llms.txt"
+        case "llms-links": "Checking llms.txt links"
+        case "discovery": "Finding sitemaps"
+        case "sitemaps": "Reading sitemaps"
+        case "alternates": "Checking alternate URLs"
+        case "page-policy": "Reading page crawl rules"
+        case "pages": "Checking pages"
+        case "browser-start": "Starting browser"
+        case "browser": "Checking browser console"
+        case "delivery": "Checking delivery variants"
+        case "reachability": "Checking internal links"
+        case "migration": "Checking migration and redirects"
+        case "evidence": "Checking search and crawler evidence"
+        case "media": "Checking sitemap media"
+        case "writing": "Writing report"
+        case "saving": "Saving scan to history"
+        default: "Scanning"
+        }
+    }
+
+    var detail: String? {
+        guard let item, let url = URL(string: item), let host = url.host else { return nil }
+        return host + url.path
+    }
+}
+
+// Read the engine's append-only stream off disk without mixing it with stdout.
+struct ScanEventReader {
+    private var offset: UInt64 = 0
+    private var partial = Data()
+
+    mutating func latest(from log: FileHandle) -> ScanProgress? {
+        do {
+            try log.seek(toOffset: offset)
+            guard let bytes = try log.read(upToCount: 128 * 1024), !bytes.isEmpty else { return nil }
+            offset += UInt64(bytes.count)
+            partial.append(bytes)
+            guard let newline = partial.lastIndex(of: 10) else {
+                if partial.count > 16 * 1024 { partial.removeAll() }
+                return nil
+            }
+            let events = partial[...newline].split(separator: 10)
+            let decoder = JSONDecoder()
+            let event = events.reversed().lazy.compactMap { try? decoder.decode(ScanProgress.self, from: Data($0)) }.first
+            partial = Data(partial[partial.index(after: newline)...])
+            return event
+        } catch { return nil }
+    }
+}
