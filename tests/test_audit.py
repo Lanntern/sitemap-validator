@@ -555,6 +555,63 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(two["diagnostics"]["discovery"]["crawl_complete"])
             self.assertEqual(2, two["diagnostics"]["discovery"]["reached_urls"])
 
+    def test_page_matrix_and_regression_scope(self):
+        report = self.audit("--sitemap-only", target="/discovery.xml")
+        urls = [self.base + path for path in ("/base", "/base-extra", "/tiers")]
+        report["browser_pages"] = [
+            {"requested_url": url, "quality": {"lab": {"score": score}, "cache": {"score": 80},
+                                              "accessibility": {"score": 99}}}
+            for url, score in zip(urls, [95, 30, None])]
+        shared = {"code": "headers.example", "message": "Same rule", "severity": "warning"}
+        report["findings"] = [dict(shared, url=urls[0]), dict(shared, url=urls[1]),
+                              {"code": "browser.example", "message": "Urgent", "severity": "error", "url": urls[2]},
+                              {"code": "cache.example", "message": "Shared asset", "severity": "warning",
+                               "url": self.base + "/site.js", "evidence": {"observed_on": urls[1:]}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, previous, html = [Path(tmp) / name for name in ("in.json", "old.json", "out.html")]
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            previous.write_text(json.dumps(dict(report, findings=report["findings"][:1])), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--baseline", previous, "--html", html], check=True, timeout=15)
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("class=priority href='#finding-2'", view)
+            self.assertIn("value='1' data-ids='0 ' data-changes=''", view)
+            self.assertIn("value='2' data-ids='0 3 ' data-changes='0 3 '", view)
+            self.assertIn("data-page=2>2 issues", view)
+            if not os.environ.get("SITE_AUDIT_CHROME"):
+                return
+            nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", view)[1]
+            probe = """<script nonce="NONCE">
+            window.addEventListener('load', () => {
+                if (document.querySelectorAll('.priority').length !== 3 ||
+                    !document.querySelector('.report-nav a[href="#pages"]') ||
+                    !document.querySelectorAll('.priority')[1].textContent.includes('2 URLs')) return;
+                const shown = () => [...document.querySelectorAll('#findings > details:not([hidden])')]
+                    .map(el => el.id).join(',');
+                const first = () => document.querySelector('#matrix tbody a').textContent;
+                const topic = document.querySelector('#topic');
+                topic.value = 'Caching';
+                topic.dispatchEvent(new Event('change'));
+                if (shown() !== 'finding-3' || !location.hash.includes('topic=Caching')) return;
+                if (first() !== '/base-extra') return;
+                document.querySelector('#matrix [data-sort]').click();
+                if (first() !== '/base') return;
+                document.querySelector('[data-page="1"]').click();
+                if (shown() !== 'finding-0') return;
+                document.querySelector('#changed').click();
+                if (shown() !== '') return;
+                document.querySelector('[data-page="2"]').click();
+                if (shown() !== 'finding-0,finding-3') return;
+                document.querySelector('#reset').click();
+                if (shown() === 'finding-2,finding-0,finding-3') document.body.dataset.triage = 'pass';
+            });
+            </script>""".replace("NONCE", nonce)
+            html.write_text(view.replace("</main>", probe + "</main>"), encoding="utf-8")
+            result = subprocess.run([os.environ["SITE_AUDIT_CHROME"], "--headless", "--no-first-run",
+                                     "--disable-background-networking", "--disable-extensions",
+                                     "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri()],
+                                    capture_output=True, text=True, timeout=30, check=True)
+            self.assertIn('data-triage="pass"', result.stdout[:20000])
+
     def test_render_saved_report_offline(self):
         report = self.audit("--sitemap-only", target="/discovery.xml")
         with tempfile.TemporaryDirectory() as tmp:
@@ -823,10 +880,13 @@ class AuditTest(unittest.TestCase):
             self.assertIn("0/1 CLS ≤ 0.03", view)
             self.assertIn("href='#page-1'", view)
             self.assertIn("Review first", view)
+            self.assertIn("Target ≤ 1800 ms", view)
+            self.assertIn("Target ≤ 0.03", view)
+            self.assertIn("−35 points", view)
             self.assertIn("Security basics <span class=badge>Not measured", view)
             self.assertIn("3 need attention</span>", view)
             self.assertIn("4 checked</span>", view)
-            cards = view.split("<div class=score-cards>", 1)[1].split("<dl class=finding-meta>", 1)[0]
+            cards = view.split("<div class=score-cards>", 1)[1].split("<div class=metrics>", 1)[0]
             self.assertIn(f"stroke-dasharray='{audit['lab']['score']} 100'", cards)
             self.assertNotIn("stroke-width=3/>", cards)
             self.assertNotIn(" · ", view)
