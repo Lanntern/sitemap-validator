@@ -498,6 +498,7 @@ struct WorkspaceView: View {
 struct ReportDetail: View {
     @ObservedObject var workspace: Workspace
     let report: ReportRecord
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var compareSheet = false
     @State private var previousID: UUID?
 
@@ -522,7 +523,9 @@ struct ReportDetail: View {
             .padding(.horizontal, 20).padding(.vertical, 12)
             Divider()
             if let html = activeComparison?.html ?? workspace.availableHTML(report) {
-                LocalReportView(url: html)
+                ReportReader(url: html)
+                    .id(html)
+                    .transition(.opacity)
             } else if let result = workspace.displayedReport, result.id == report.id,
                       case let .failure(error) = result.content {
                 ContentUnavailableView("Couldn’t open report", systemImage: "exclamationmark.triangle",
@@ -531,6 +534,7 @@ struct ReportDetail: View {
                 ProgressView("Opening report").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: activeComparison?.html)
         .navigationTitle(report.title)
         .task(id: report.id) { await workspace.display(report) }
         .sheet(isPresented: $compareSheet) {
@@ -582,14 +586,14 @@ struct ReportDetail: View {
 
     private var overview: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(report.snapshot.target).font(.callout).textSelection(.enabled).lineLimit(1)
+            Text(report.snapshot.target).font(.callout.weight(.medium)).textSelection(.enabled).lineLimit(1)
+            Text(report.metadata.created.formatted(date: .abbreviated, time: .shortened))
+                .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 let summary = report.snapshot.summary
-                if summary.isEmpty { Text("No findings") }
-                if summary.errors > 0 { Label("\(summary.errors) errors", systemImage: "xmark.octagon") }
-                if summary.warnings > 0 { Label("\(summary.warnings) warnings", systemImage: "exclamationmark.triangle") }
-                if summary.info > 0 { Label("\(summary.info) info", systemImage: "info.circle") }
-                if !report.snapshot.coverageComplete { Text("Limited coverage") }
+                if summary.isEmpty { Label("No findings", systemImage: "checkmark.circle") }
+                Text("\(summary.pageHTTPChecks) HTTP · \(summary.browserChecks) browser checks")
+                if !report.snapshot.coverageComplete { Label("Limited coverage", systemImage: "exclamationmark.triangle") }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -601,12 +605,19 @@ struct ReportDetail: View {
             if activeComparison != nil {
                 Button("Show Current Scan", systemImage: "arrow.uturn.backward") { workspace.removeComparison() }
             } else {
-                Button("Compare…", systemImage: "rectangle.split.2x1") {
-                    previousID = workspace.previous(for: report).first?.id
-                    compareSheet = true
+                let history = workspace.previous(for: report)
+                Menu {
+                    Button("Choose Earlier Scan…") {
+                        previousID = history.first?.id
+                        compareSheet = true
+                    }
+                } label: {
+                    Label("Compare", systemImage: "rectangle.split.2x1")
+                } primaryAction: {
+                    if let previous = history.first { workspace.compare(report, with: previous) }
                 }
-                .disabled(workspace.phase.isBusy || workspace.previous(for: report).isEmpty)
-                .help("Compare with an earlier scan of this address.")
+                .disabled(workspace.phase.isBusy || history.isEmpty)
+                .help("Compare with the previous scan. Use the menu to choose another.")
             }
         }
     }
