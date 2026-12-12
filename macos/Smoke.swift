@@ -60,6 +60,26 @@ struct MacSmoke {
                   "Standalone testing binary was rejected")
         defaults.set(ordinary.path, forKey: "BrowserPath")
         try check(workspace.configuredBrowser() == nil, "A previously saved ordinary browser was launched")
+        let (safariApp, _) = try fakeBrowser("Safari", identifier: "com.apple.Safari")
+        let detected = workspace.installedBrowsers { identifier in
+            switch identifier {
+            case "com.google.Chrome": [ordinaryApp]
+            case "com.apple.Safari": [safariApp]
+            default: []
+            }
+        }
+        try check(detected.contains { $0.id == "com.google.Chrome" && $0.executable != nil },
+                  "Installed Chrome was missing from the picker")
+        try check(detected.contains { $0.id == "com.apple.Safari" && $0.executable == nil },
+                  "Safari was not displayed as unsupported")
+        try check(!workspace.selectBrowser(ordinary), "Regular Chrome was selected without explicit opt-in")
+        try check(workspace.selectBrowser(ordinaryApp, allowPersonal: true), "Regular Chrome could not be selected")
+        try check(workspace.configuredBrowser()?.path == ordinary.resolvingSymlinksInPath().path &&
+                  workspace.usesPersonalBrowser, "The explicit Chrome selection was not respected")
+        let reopenedBrowser = Workspace(disk: ReportDisk(root: root), defaults: defaults, engineOverride: engine)
+        try check(reopenedBrowser.configuredBrowser()?.path == ordinary.resolvingSymlinksInPath().path,
+                  "The explicit Chrome selection was not persisted")
+        try check(workspace.selectBrowser(nil) && !workspace.usesPersonalBrowser, "Automatic mode retained an opt-in")
         try FileManager.default.removeItem(at: fixtures)
         defaults.removeObject(forKey: "BrowserPath")
 

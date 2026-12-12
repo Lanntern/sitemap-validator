@@ -191,7 +191,7 @@ SITE_AUDIT_MAC_SMOKE=1 bash macos/package.sh
 
 The build produces a native ZIP for the build machine's architecture in `build/macos`. The GitHub workflow packages Apple silicon by default for macOS app changes. Choose **macos-intel** in the manual workflow for Intel. Default CI bundles are ad hoc signed. A build with a Developer ID may set `SITE_AUDIT_MAC_SIGN_IDENTITY`; notarization still requires an Apple developer account and a separate submission.
 
-The Mac app uses [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) or the standalone `chrome-headless-shell` for browser checks and Strict page audit. Put Chrome for Testing in Applications or select it in Settings → General. The browser runs with a temporary profile. Regular sitemap, robots.txt, and llms.txt checks work without an installed testing browser. Enable live Search Console in Advanced scan options after saving a read-only token in Settings. Report notes stay in the local library when exporting or sharing a report.
+Under Settings → General → Browser, choose an installed Chrome, Chromium, Edge, or Brave for browser checks and Strict page audit. Automatic detection uses only [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/), and Locate Testing Browser also accepts the standalone `chrome-headless-shell`. Safari uses a different protocol. Site Audit uses a temporary browser profile. With an everyday browser, macOS may still show an App Management warning. Regular sitemap, robots.txt, and llms.txt checks work without a browser. Enable live Search Console in Advanced scan options after saving a read-only token in Settings. Report notes stay in the local library when exporting or sharing a report.
 
 ### macOS releases and updates
 
