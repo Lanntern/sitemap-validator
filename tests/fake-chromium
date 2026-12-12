@@ -33,6 +33,7 @@ while packet := incoming.read(1):
         "Target.createTarget": {"targetId": "target"},
         "Target.attachToTarget": {"sessionId": "session"},
         "Page.getFrameTree": {"frameTree": {"frame": {"id": "frame"}}},
+        "Page.createIsolatedWorld": {"executionContextId": 2},
     }.get(method, {})
     if method == "Page.navigate":
         address = command["params"]["url"]
@@ -60,6 +61,13 @@ while packet := incoming.read(1):
             event("Network.responseReceived", {
                 "type": "Script", "response": {"url": address + "missing.js", "status": 404},
             })
+        if address.endswith("/quality"):
+            for resource, policy in [("/uncached.js", "no-store"), ("/brief.js", "public,max-age=600"),
+                                     ("/mutable.js", "max-age=31536000,immutable"),
+                                     ("/asset.0123abcd.js", "max-age=31536000,immutable")]:
+                event("Network.responseReceived", {"type": "Script", "response": {
+                    "url": address + resource, "status": 200, "headers": {"Cache-Control": policy}
+                }})
         event("Page.loadEventFired", {})
     if method == "Runtime.evaluate":
         result = {"result": {"value": {
@@ -67,4 +75,12 @@ while packet := incoming.read(1):
             "language": "en", "h1": 1, "canonical": [address],
             "robots": ["noindex"] if not xml else [],
         }}}
+        expression = command["params"]["expression"]
+        if "blocking_ms: state" in expression:
+            result = {"result": {"value": {"language": "en", "text": "Definately 2025-01-19, 21/01/2025 and January 22, 2025.",
+                      "ttfb_ms": 600, "lcp_ms": 2800, "cls": 0.2, "blocking_ms": 10}}}
+        elif "await axe.run()" in expression:
+            result = {"result": {"value": {"version": "fixture", "violations": [
+                {"id": "image-alt", "impact": "critical", "help": "Image alternatives", "nodes": [{"selector": ["img"]}]}
+            ], "incomplete": [], "passes": 13}}}
     emit({"id": command["id"], "result": result})

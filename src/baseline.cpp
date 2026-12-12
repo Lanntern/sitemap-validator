@@ -35,6 +35,13 @@ Value audit_profile(const Options& options) {
     profile["mode"] = options.only;
     profile["sitemap_only"] = options.sitemap_only;
     profile["browser"] = !options.browser.empty();
+    if (options.quality) {
+        profile["quality"] = true;
+        profile["quality_pages"] = options.quality_pages;
+        profile["axe_script"] = !options.axe_script.empty();
+        profile["typo_dictionary"] = options.typo_dictionary;
+        profile["date_format"] = options.date_format;
+    }
     profile["browser_wait"] = static_cast<int>(options.browser_wait);
     profile["browser_urls"] = list(options.browser_urls);
     profile["sitemaps"] = list(options.sitemaps);

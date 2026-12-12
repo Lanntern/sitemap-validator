@@ -23,7 +23,24 @@ struct AuditOptionsView: View {
                 Toggle("Browser checks", isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
                             "Choose an installed Chromium-based browser in Settings.")
-                if options.browser && !browserAvailable {
+                Toggle("Strict page audit", isOn: Binding(
+                    get: { options.strictQuality ?? false },
+                    set: { options.strictQuality = $0 ? true : nil }
+                ))
+                .help("Measure browser performance, inspect cache headers, run axe, and check visible copy.")
+                if options.strictQuality == true {
+                    Picker("Date format", selection: Binding(
+                        get: { options.qualityDateFormat ?? "" },
+                        set: { options.qualityDateFormat = $0.isEmpty ? nil : $0 }
+                    )) {
+                        Text("Detect inconsistent formats").tag("")
+                        ForEach(["YYYY-MM-DD", "DD/MM/YYYY", "MM/DD/YYYY", "DD.MM.YYYY"], id: \.self) {
+                            Text($0).tag($0)
+                        }
+                    }
+                    fileRow("Typo dictionary", $options.typoDictionary, types: [.plainText])
+                }
+                if (options.browser || options.strictQuality == true) && !browserAvailable {
                     Text("Choose a browser in Settings to use this option.").foregroundStyle(.secondary)
                 }
             }

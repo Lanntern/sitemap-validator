@@ -194,6 +194,50 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         if (!report.findings.empty()) out << "<p><a href=\"#all-findings\">All findings</a></p>";
         out << "</section>";
     }
+    bool quality_visible = false;
+    for (const auto& page : report.browsers) {
+        const auto& quality = page["quality"];
+        if (!quality.isObject()) continue;
+        if (!quality_visible) {
+            out << "<h2>Strict page audit</h2><p class=muted>Cold browser navigation. Scores use strict local budgets. "
+                   "Automated accessibility results can require manual review.</p>";
+            quality_visible = true;
+        }
+        out << "<section><h3>";
+        report_url(out, page["requested_url"].asString());
+        out << "</h3><dl class=finding-meta>";
+        for (const auto& [key, label] : std::map<string,string>{
+            {"lab", "Lab performance"}, {"cache", "Asset caching"}, {"accessibility", "Automated accessibility"}}) {
+            const auto& score = quality[key]["score"];
+            out << "<dt>" << label << "</dt><dd>";
+            if (score.isNumeric()) out << score.asInt() << "/100";
+            else out << "Insufficient measurements";
+            out << "</dd>";
+        }
+        for (const auto& [key, label] : std::map<string,string>{{"lcp_ms", "LCP"}, {"cls", "CLS"},
+                {"ttfb_ms", "TTFB"}, {"blocking_ms", "Observed blocking"}}) {
+            const auto& metric = quality["lab"][key];
+            if (metric.isNumeric()) out << "<dt>" << label << "</dt><dd>" << metric.asDouble()
+                                        << (key == "cls" ? "" : " ms") << "</dd>";
+        }
+        out << "</dl>";
+        const auto& assets = quality["cache"]["assets"];
+        if (!assets.empty()) {
+            out << "<details><summary>Asset cache policy (" << assets.size() << ")</summary>"
+                   "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Cache-Control</th><th>TTL</th></tr></thead><tbody>";
+            for (const auto& asset : assets) {
+                out << "<tr><td>";
+                report_url(out, asset["url"].asString());
+                out << "</td><td><code>" << escape(asset["headers"]["cache-control"].asString())
+                    << "</code></td><td>";
+                if (asset["freshness_seconds"].isNumeric()) out << asset["freshness_seconds"].asUInt() << " s";
+                else out << "Unspecified";
+                out << "</td></tr>";
+            }
+            out << "</tbody></table></div></details>";
+        }
+        out << "</section>";
+    }
     out << "<h2>Sitemaps</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
            "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th><th scope=col>Parent</th></tr></thead><tbody>";
     for (const auto& sitemap : report.sitemaps) {
@@ -297,6 +341,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             out << "</dd>";
         }
         out << "</dl><p><strong>What to do</strong><br>" << escape(next_step(issue)) << "</p>";
+        if (issue.code.starts_with("a11y.") && issue.evidence.isObject() && issue.evidence["help_url"].isString()) {
+            out << "<p>Rule guidance ";
+            report_url(out, issue.evidence["help_url"].asString());
+            out << "</p>";
+        }
         if (!issue.evidence.empty()) out << "<details class=evidence><summary>Technical evidence</summary><pre>"
                                          << escape(Json::writeString(writer, issue.evidence)) << "</pre></details>";
         out << "</details>";

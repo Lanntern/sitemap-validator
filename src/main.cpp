@@ -31,6 +31,11 @@ Options
   --timeout N           HTTP request chain or browser phase timeout in seconds (default 15).
   --browser EXECUTABLE  Enable Chrome/Chromium checks using this path or PATH command.
   --browser-url URL     Browser start URL, repeatable. Defaults to SITE and first XML sitemap.
+  --quality             Strict browser audit for speed, asset caching, accessibility and copy.
+  --quality-pages N     Maximum default quality pages (default 3, maximum 20).
+  --axe-script PATH     Trusted local axe-core script for --quality.
+  --typo-dictionary P   Add a local codespell-format dictionary for --quality.
+  --date-format FORMAT  Require YYYY-MM-DD, DD/MM/YYYY, MM/DD/YYYY, or DD.MM.YYYY.
   --browser-wait N      Milliseconds to collect events after load (default 750).
   --json PATH           Save JSON. Use - for stdout with no text summary.
   --html PATH           Save a self-contained HTML report.
@@ -91,6 +96,11 @@ Options parse_args(int argc, char** argv) {
         };
         if (flag == "--sitemap") options.sitemaps.push_back(take());
         else if (flag == "--allow-origin") options.allow_origins.push_back(take());
+        else if (flag == "--quality") options.quality = true;
+        else if (flag == "--quality-pages") options.quality_pages = integer(take(), 20, flag, 1);
+        else if (flag == "--axe-script") options.axe_script = take();
+        else if (flag == "--typo-dictionary") options.typo_dictionary = take();
+        else if (flag == "--date-format") options.date_format = take();
         else if (flag == "--browser-url") options.browser_urls.push_back(take());
         else if (flag == "--browser") options.browser = take();
         else if (flag == "--json") options.json_path = take();
@@ -181,6 +191,12 @@ Options parse_args(int argc, char** argv) {
         throw std::runtime_error("--llms requires the llms check");
     if (!options.robots_probes.empty() && (options.only == "llms" || options.only == "sitemap" || options.sitemap_only))
         throw std::runtime_error("--robots-path requires the robots check");
+    if (options.quality && options.browser.empty()) throw std::runtime_error("--quality requires --browser");
+    if ((!options.axe_script.empty() || !options.typo_dictionary.empty() || !options.date_format.empty()) && !options.quality)
+        throw std::runtime_error("Specify --quality with its accessibility, typo or date configuration");
+    if (!options.date_format.empty() && options.date_format != "YYYY-MM-DD" &&
+        options.date_format != "DD/MM/YYYY" && options.date_format != "MM/DD/YYYY" && options.date_format != "DD.MM.YYYY")
+        throw std::runtime_error("--date-format expects YYYY-MM-DD, DD/MM/YYYY, MM/DD/YYYY, or DD.MM.YYYY");
     if (!options.browser_urls.empty() && options.browser.empty()) throw std::runtime_error("--browser-url requires --browser");
     if (options.fail_on != "error" && options.fail_on != "warning" && options.fail_on != "never")
         throw std::runtime_error("--fail-on expects error, warning or never");
