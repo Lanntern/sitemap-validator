@@ -1,7 +1,9 @@
 #include "audit.hpp"
 #include "browser_scenarios.hpp"
+#include "frontend_inspection.hpp"
 #include "child_environment.hpp"
 
+#include <utility>
 #include <algorithm>
 
 #include <cerrno>
@@ -900,6 +902,12 @@ public:
                             }
                             return result;
                         });
+                        run("frontend", [&] {
+                            auto result = evaluate(frontend_inspection);
+                            if (!result["counts"].isObject()) throw std::runtime_error("CSS and DOM evidence was unavailable.");
+                            audit_frontend(url, result, report);
+                            return result;
+                        });
                         run("coverage", [&] {
                             Value result;
                             const auto styles = call("CSS.stopRuleUsageTracking")["ruleUsage"];
@@ -950,12 +958,31 @@ public:
                         run("warm-cache", [&] {
                             return check_revisit(navigate, wait_events, set_cache, options, assets);
                         });
+                        const auto& setup = std::as_const(report.diagnostics)["site_setup"]["manifest"];
+                        if (field(setup, "status") == "parsed") {
+                            const auto launch = parse_url(field(setup, "start_url"));
+                            if (launch && launch->origin == url.origin &&
+                                (launch->absolute == url.absolute || url.absolute == field(std::as_const(report.diagnostics)["site_setup"], "page"))) {
+                                run("app-offline", [&] {
+                                    return check_app_offline(call, navigate, wait_events, *launch);
+                                });
+                            }
+                        }
                         if (options.crux) deep["field"] = field_vitals(url, options.timeout);
                         scenario.clear();
-                    } else if (!axe_source.empty()) {
-                        options.step("accessibility", url.absolute);
-                        evaluate(axe_source);
-                        accessibility = evaluate(axe_audit, true);
+                    } else {
+                        if (!axe_source.empty()) {
+                            options.step("accessibility", url.absolute);
+                            evaluate(axe_source);
+                            accessibility = evaluate(axe_audit, true);
+                        }
+                        options.step("frontend", url.absolute);
+                        evaluate(scenarios::boot);
+                        auto frontend = evaluate(frontend_inspection);
+                        if (frontend["counts"].isObject()) {
+                            audit_frontend(url, frontend, report);
+                            metadata["frontend"] = std::move(frontend);
+                        }
                     }
                 } catch (const std::exception& error) {
                     report.complete = false;
@@ -969,6 +996,56 @@ public:
         metadata["findings"] = emitted;
         metadata["requested_url"] = url.absolute;
         return metadata;
+    }
+
+    Value check_app_offline(auto& call, auto& navigate, auto& wait_events, const Url& launch) {
+        Value row;
+        row["start_url"] = launch.absolute;
+        Value script;
+        script["expression"] = R"JS((async()=>({registered: navigator.serviceWorker ?
+          (await navigator.serviceWorker.getRegistrations()).filter(registration=>registration.active).length : 0,
+          controlled: Boolean(navigator.serviceWorker?.controller)}))())JS";
+        script["returnByValue"] = true;
+        script["awaitPromise"] = true;
+        const auto browser_check = call("Runtime.evaluate", script);
+        const auto& workers = browser_check["result"]["value"];
+        if (!workers.isObject()) {
+            row["status"] = "service-worker status unavailable";
+            return row;
+        }
+        row["service_worker"] = workers;
+        if (!workers["registered"].asUInt()) {
+            row["status"] = "no active worker observed";
+            return row;
+        }
+        auto offline = [&](bool enabled) {
+            Value network;
+            network["offline"] = enabled;
+            network["latency"] = 0;
+            network["downloadThroughput"] = -1;
+            network["uploadThroughput"] = -1;
+            call("Network.emulateNetworkConditions", network);
+            Value cache;
+            cache["cacheDisabled"] = enabled;
+            call("Network.setCacheDisabled", cache);
+        };
+        navigate("about:blank");
+        try {
+            offline(true);
+            navigate(launch.absolute);
+            wait_events(100);
+            script["expression"] = "({url:location.href,online:navigator.onLine,body:Boolean(document.body?.innerText.trim())})";
+            const auto response = call("Runtime.evaluate", script);
+            const auto& view = response["result"]["value"];
+            row["status"] = view.isObject() && field(view, "url") == launch.absolute &&
+                view["online"].isBool() && !view["online"].asBool() && view["body"].asBool() ?
+                "launch page rendered offline" : "offline launch not verified";
+        } catch (const std::exception& error) {
+            row["status"] = "offline launch not verified";
+            row["reason"] = error.what();
+        }
+        offline(false);
+        return row;
     }
 
     Value check_history(auto& call, auto& evaluate, auto& wait_events, const Url& page, Report& output) {

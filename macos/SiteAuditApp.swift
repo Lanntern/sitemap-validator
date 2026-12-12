@@ -111,6 +111,10 @@ struct SiteAuditApplication: App {
                 }
                     .keyboardShortcut("y")
                     .disabled(workspace.selectedReport == nil)
+                Button("Copy Findings for Agent") {
+                    if let report = workspace.selectedReport { workspace.copyAgentReport(report) }
+                }
+                .disabled(workspace.selectedReport == nil || workspace.phase.isBusy)
                 Menu("Export Report") {
                     ForEach(ReportFormat.allCases) { format in
                         Button(format.title + "…") {
@@ -129,23 +133,7 @@ struct SiteAuditApplication: App {
             }
         }
         Settings {
-            TabView {
-                ApplicationSettings(workspace: workspace)
-                    .tabItem { Label("General", systemImage: "gearshape") }
-                Form {
-                    Button("Check for Updates…") { updates.checkNow() }
-                        .disabled(updates.checking)
-                    if updates.hasSignedChannel {
-                        Toggle("Install updates automatically", isOn: $updates.automaticallyInstall)
-                    }
-                    if let version = updates.version {
-                        Button("Download Site Audit \(version)…") { updates.openReleases() }
-                    }
-                }
-                .formStyle(.grouped)
-                .frame(minWidth: 430, minHeight: 230)
-                .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
-            }
+            ApplicationSettings(workspace: workspace, updates: updates)
         }
     }
 
@@ -425,6 +413,14 @@ struct WorkspaceView: View {
         }
         if let report = workspace.selectedReport {
             ToolbarItem {
+                Button(workspace.agentCopyID == report.id ? "Copied" : "Copy Findings for Agent",
+                       systemImage: workspace.agentCopyID == report.id ? "checkmark" : "doc.on.doc") {
+                    workspace.copyAgentReport(report)
+                }
+                .help("Copy Findings for Agent")
+                    .disabled(workspace.phase.isBusy)
+            }
+            ToolbarItem {
                 Menu {
                     reportActions(report)
                 } label: { Label("Report Actions", systemImage: "ellipsis.circle") }
@@ -456,6 +452,8 @@ struct WorkspaceView: View {
         Button("Reveal in Finder", systemImage: "folder") {
             NSWorkspace.shared.activateFileViewerSelecting([report.directory])
         }
+        Button("Copy Findings for Agent", systemImage: "doc.on.doc") { workspace.copyAgentReport(report) }
+            .disabled(workspace.phase.isBusy)
         Menu("Export") {
             ForEach(ReportFormat.allCases) { format in
                 Button(format.title + "…") { workspace.prepareExport(format, record: report) }

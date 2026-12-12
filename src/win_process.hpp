@@ -146,7 +146,8 @@ public:
                        CompareStringOrdinal(value.data(), static_cast<int>(key.size()), prefix,
                                             static_cast<int>(key.size()), TRUE) == CSTR_EQUAL;
             };
-            if (!confidential(L"SITE_AUDIT_GSC_TOKEN=") && !confidential(L"SITE_AUDIT_CRUX_KEY="))
+            if (!confidential(L"SITE_AUDIT_GSC_TOKEN=") && !confidential(L"SITE_AUDIT_CRUX_KEY=") &&
+                !confidential(L"SITE_AUDIT_PAGESPEED_KEY="))
                 environment.insert(environment.end(), entry, entry + value.size() + 1);
             entry += value.size() + 1;
         }

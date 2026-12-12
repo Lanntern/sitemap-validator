@@ -104,6 +104,10 @@ while packet := incoming.read(1):
         if "blocking_ms: state" in expression:
             result = {"result": {"value": {"language": "en", "text": "Definately 2025-01-19, 21/01/2025 and January 22, 2025.",
                       "ttfb_ms": 600, "lcp_ms": 2800, "cls": 0.2, "blocking_ms": 10}}}
+        elif "counts.skipped_external" in expression:
+            result = {"result": {"value": {"counts": {"sheets": 1, "declarations": 20, "variables": 4},
+                "scales": {"font-size": {"distinct": 14}}, "typography": {"sampled": 7, "distinct_sizes": 10},
+                "duplicate": [{"selector": ".repeated", "url": address}], "dom": {"observed_elements": 30}}}}
         elif deep and "invalid_json_ld" in expression:
             result = {"result": {"value": {"links": [address + "#missing", urljoin(address, "/missing-deep")],
                 "anchors": ["present"], "alternates": [], "capped": False,

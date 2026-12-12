@@ -33,11 +33,14 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var strictQuality: Bool? = nil
     var browserScenarios: Bool? = nil
     var qualityRepeats: Int? = nil
+    var qualityPages: Int? = nil
     var cruxFieldData: Bool? = nil
+    var pageSpeed: String? = nil
     var copyStyle: String? = nil
     var webDrivers: String? = nil
     var qualityDateFormat: String? = nil
     var typoDictionary: String? = nil
+    var deliveryHeaders: Bool? = nil
     var diagnostics = false
     var requireIndexable = false
     var checkMedia = false
@@ -92,6 +95,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
                 result += ["--browser", browserPath.path]
             }
             if strictQuality == true {
+                if let qualityPages { result += ["--quality-pages", String(max(1, min(qualityPages, 20)))] }
                 if browserScenarios == true {
                     result += ["--deep", "--repeat", String(max(1, min(qualityRepeats ?? 3, 5)))]
                     if cruxFieldData == true { result += ["--crux"] }
@@ -103,6 +107,8 @@ struct ScanOptions: Codable, Equatable, Sendable {
                 if let format = qualityDateFormat, !format.isEmpty { result += ["--date-format", format] }
                 if let dictionary = typoDictionary, !dictionary.isEmpty { result += ["--typo-dictionary", dictionary] }
             }
+            if let pageSpeed, !pageSpeed.isEmpty { result += ["--pagespeed", pageSpeed] }
+            if deliveryHeaders == true { result += ["--delivery"] }
             if diagnostics { result += ["--diagnose"] }
             if requireIndexable { result += ["--expect-indexable"] }
             if checkMedia { result += ["--extension-fetches"] }
