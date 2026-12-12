@@ -29,62 +29,110 @@ permissions:
   contents: read
 
 jobs:
-  linux:
-    if: github.event_name != 'workflow_dispatch' || inputs.checks == 'full'
+  scope:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    outputs:
-      mac_app: ${{ steps.scope.outputs.mac_app }}
+    timeout-minutes: 3
     permissions:
       contents: read
       pull-requests: read
+      actions: read
+    outputs:
+      mac_app: ${{ steps.scope.outputs.mac_app }}
+      skip_linux: ${{ steps.scope.outputs.skip_linux }}
+      skip_windows: ${{ steps.scope.outputs.skip_windows }}
     steps:
-      - name: Check for documentation-only changes
+      - name: Select native checks
         id: scope
-        if: github.event_name == 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo 'docs=false' >> "$GITHUB_OUTPUT"
           echo 'mac_app=true' >> "$GITHUB_OUTPUT"
-          pr=$(jq -er '.number' "$GITHUB_EVENT_PATH") || exit 0
-          expected_head=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH") || exit 0
-          expected_count=$(jq -er '.pull_request.changed_files | select(type == "number")' "$GITHUB_EVENT_PATH") || exit 0
-          api="repos/$GITHUB_REPOSITORY/pulls/$pr"
-          files=$(gh api --paginate --slurp "$api/files?per_page=100") || exit 0
-          actual_head=$(gh api "$api" --jq .head.sha) || exit 0
-          [ "$actual_head" = "$expected_head" ] || exit 0
-          if jq -e --argjson count "$expected_count" '
-            flatten(1) | length == $count and
-              all(.[]; ((.filename | startswith("macos/")) | not) and
-                (((.previous_filename // .filename) | startswith("macos/")) | not))
-          ' <<< "$files" >/dev/null; then
-            echo 'mac_app=false' >> "$GITHUB_OUTPUT"
+          echo 'skip_linux=false' >> "$GITHUB_OUTPUT"
+          echo 'skip_windows=false' >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            pr=$(jq -er '.number' "$GITHUB_EVENT_PATH") || exit 0
+            head=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH") || exit 0
+            count=$(jq -er '.pull_request.changed_files | select(type == "number")' "$GITHUB_EVENT_PATH") || exit 0
+            api="repos/$GITHUB_REPOSITORY/pulls/$pr"
+            pages=$(gh api --paginate --slurp "$api/files?per_page=100") || exit 0
+            actual=$(gh api "$api" --jq .head.sha) || exit 0
+            [[ "$actual" == "$head" ]] || exit 0
+            paths=$(jq -cer --argjson count "$count" '
+              flatten(1) | select(length == $count and length > 0) |
+              [.[] | .filename, (.previous_filename // .filename)] | unique
+            ' <<< "$pages") || exit 0
+            if jq -e 'all(.[]; . != "CMakeLists.txt" and . != "Makefile" and
+              (startswith("macos/") or endswith(".mm") or startswith(".github/workflows/check.yml") | not))'               <<< "$paths" >/dev/null; then
+              echo 'mac_app=false' >> "$GITHUB_OUTPUT"
+            fi
+            if jq -e 'all(.[]; . == "README.md" or . == "desktop/invariants.md")' <<< "$paths" >/dev/null; then
+              echo 'skip_linux=true' >> "$GITHUB_OUTPUT"
+              echo 'Documentation only. Native checks skipped.'
+            fi
+            exit 0
           fi
-          if jq -e --argjson count "$expected_count" '
-            def doc: . == "README.md" or . == "desktop/invariants.md";
-            flatten(1) | length > 0 and length == $count and
-              all(.[]; (.filename | doc) and ((.previous_filename // .filename) | doc))
-          ' <<< "$files" >/dev/null; then
-            echo 'docs=true' >> "$GITHUB_OUTPUT"
-            echo 'Documentation only. Native checks skipped.'
+
+          before=$(jq -er 'select(.created == false and .deleted == false and .forced == false) | .before' "$GITHUB_EVENT_PATH") || exit 0
+          after=$(jq -er '.after' "$GITHUB_EVENT_PATH") || exit 0
+          [[ "$after" == "$GITHUB_SHA" && "$before" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || exit 0
+          api="repos/$GITHUB_REPOSITORY"
+          compare=$(gh api "$api/compare/$before...$after") || exit 0
+          paths=$(jq -cer 'select(.status == "ahead") | .files |
+            select(type == "array" and length > 0 and length < 300) |
+            [.[] | .filename, (.previous_filename // .filename)] | unique
+          ' <<< "$compare") || exit 0
+          if jq -e 'all(.[]; startswith("macos/") or . == "README.md" or . == "desktop/invariants.md")' <<< "$paths" >/dev/null; then
+            echo 'skip_windows=true' >> "$GITHUB_OUTPUT"
           fi
+          # A workflow modification or unverified merge always gets a fresh Linux run.
+          jq -e 'all(.[]; . != ".github/workflows/check.yml")' <<< "$paths" >/dev/null || exit 0
+          merged=$(gh api "$api/git/commits/$after") || exit 0
+          head=$(jq -er --arg before "$before" 'select((.parents | length) == 2 and .parents[0].sha == $before) |
+            .parents[1].sha | select(test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))' <<< "$merged") || exit 0
+          merged_tree=$(jq -er '.tree.sha' <<< "$merged") || exit 0
+          head_tree=$(gh api "$api/git/commits/$head" --jq .tree.sha) || exit 0
+          [[ -n "$merged_tree" && "$merged_tree" == "$head_tree" ]] || exit 0
+          runs=$(gh api "$api/actions/workflows/check.yml/runs?event=pull_request&status=success&head_sha=$head&per_page=10") || exit 0
+          ids=$(jq -r --arg head "$head" --arg repo "$GITHUB_REPOSITORY" '
+            .workflow_runs[] | select(.head_sha == $head and .event == "pull_request" and
+              .head_repository.full_name == $repo and .conclusion == "success") |
+            .id | select(type == "number")
+          ' <<< "$runs") || exit 0
+          for run in $ids; do
+            jobs=$(gh api "$api/actions/runs/$run/jobs?filter=latest&per_page=30") || continue
+            if jq -e --arg head "$head" '
+              any(.jobs[]; .name == "linux" and .head_sha == $head and .conclusion == "success" and
+                any(.steps[]; .name == "Build and test (optimized)" and .conclusion == "success"))
+            ' <<< "$jobs" >/dev/null; then
+              echo 'skip_linux=true' >> "$GITHUB_OUTPUT"
+              echo "Reusing optimized Linux tests from successful PR run $run for the identical source tree."
+              break
+            fi
+          done
+
+  linux:
+    needs: scope
+    if: >-
+      !cancelled() &&
+      ((github.event_name != 'workflow_dispatch' && needs.scope.outputs.skip_linux != 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.checks == 'full'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
       - name: Match the repository Git object format
-        if: steps.scope.outputs.docs != 'true'
         shell: bash
         run: |
           if [ "${#GITHUB_SHA}" -eq 64 ]; then
             echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"
           fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        if: steps.scope.outputs.docs != 'true'
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}
           persist-credentials: false
       - name: Install missing native dependencies
-        if: steps.scope.outputs.docs != 'true'
         run: |
           if ! pkg-config --exists 'libcurl >= 7.85' expat zlib jsoncpp; then
             packages=(pkg-config libcurl4-openssl-dev libexpat1-dev zlib1g-dev libjsoncpp-dev)
@@ -93,11 +141,10 @@ jobs:
               sudo apt-get install -y --no-install-recommends "${packages[@]}"
             }
           fi
-      - name: Build and test
-        if: steps.scope.outputs.docs != 'true'
+      - name: Build and test (optimized)
         env:
           SITE_AUDIT_CHROME: /opt/google/chrome/chrome
-          OPTIMIZE: ${{ github.event_name == 'pull_request' && '-O0' || '-O2' }}
+          OPTIMIZE: '-O2'
           EXPECTED_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
@@ -108,10 +155,10 @@ jobs:
           make -j"$(nproc)" test
 
   macos:
-    needs: linux
+    needs: [scope, linux]
     if: >-
-      always() &&
-      ((github.event_name == 'pull_request' && needs.linux.result == 'success' && needs.linux.outputs.mac_app == 'true') ||
+      !cancelled() &&
+      ((github.event_name == 'pull_request' && needs.linux.result == 'success' && needs.scope.outputs.mac_app != 'false') ||
        (github.event_name == 'workflow_dispatch' && inputs.checks != 'windows' &&
         (needs.linux.result == 'success' || needs.linux.result == 'skipped')))
     runs-on: ${{ inputs.checks == 'macos-intel' && 'macos-15-intel' || 'macos-15' }}
@@ -147,7 +194,11 @@ jobs:
           if-no-files-found: error
 
   windows:
-    if: github.event_name == 'push' || inputs.checks == 'windows' || inputs.checks == 'full'
+    needs: scope
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'push' && needs.scope.outputs.skip_windows != 'true') ||
+       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'full')))
     runs-on: windows-2022
     timeout-minutes: 18
     steps:

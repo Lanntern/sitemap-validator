@@ -369,6 +369,58 @@ class AuditTest(unittest.TestCase):
         finally:
             self.server.audit_state = 0
 
+    def test_http_batch_reuses_keep_alive_connections(self):
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                if self.path == "/batch.xml":
+                    entries = "".join(f"<url><loc>{base}/p/{i}</loc></url>" for i in range(24))
+                    body = f'<urlset xmlns="{NS}">{entries}</urlset>'.encode()
+                    content_type = "application/xml"
+                else:
+                    body = f"<!doctype html><title>{self.path}</title>".encode()
+                    content_type = "text/html"
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", f'"{self.path}"')
+                self.end_headers()
+                self.wfile.write(body)
+
+        class Server(ThreadingHTTPServer):
+            connections = 0
+
+            def get_request(self):
+                import socket
+                client, address = super().get_request()
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.connections += 1
+                return client, address
+
+        server = Server(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/batch.xml"
+            result = subprocess.run([BINARY, url, "--only", "sitemap", "--jobs", "4", "--json", "-",
+                                     "--fail-on", "never"], text=True, capture_output=True, timeout=20, check=True)
+            pages = json.loads(result.stdout)["pages"]
+            self.assertEqual(24, len(pages))
+            self.assertLessEqual(server.connections, 7)
+            for page in pages:
+                self.assertEqual(200, page["status"])
+                path = "/p/" + page["url"].rsplit("/", 1)[-1]
+                self.assertEqual(f'"{path}"', page["headers"]["etag"][0])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_conditional_cache_and_full_bypass(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = ("--cache-dir", tmp, "--sitemap-only")
