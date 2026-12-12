@@ -30,6 +30,9 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable, Sendable {
 struct ScanOptions: Codable, Equatable, Sendable {
     var mode: ScanMode = .standard
     var browser = false
+    var strictQuality: Bool? = nil
+    var qualityDateFormat: String? = nil
+    var typoDictionary: String? = nil
     var diagnostics = false
     var requireIndexable = false
     var checkMedia = false
@@ -79,9 +82,14 @@ struct ScanOptions: Codable, Equatable, Sendable {
         if mode == .sitemap || mode.supportsBrowser { appendLines(sitemapURLs, as: "--sitemap", to: &result) }
         if mode.supportsBrowser {
             appendLines(previewOrigins, as: "--preview-origin", to: &result)
-            if browser {
+            if browser || strictQuality == true {
                 guard let browserPath else { throw AppError.browserMissing }
                 result += ["--browser", browserPath.path]
+            }
+            if strictQuality == true {
+                result += ["--quality"]
+                if let format = qualityDateFormat, !format.isEmpty { result += ["--date-format", format] }
+                if let dictionary = typoDictionary, !dictionary.isEmpty { result += ["--typo-dictionary", dictionary] }
             }
             if diagnostics { result += ["--diagnose"] }
             if requireIndexable { result += ["--expect-indexable"] }

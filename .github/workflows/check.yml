@@ -101,6 +101,10 @@ jobs:
           EXPECTED_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          if git ls-files --error-unmatch macos/fetch-axe.py >/dev/null 2>&1; then
+            python3 macos/fetch-axe.py "$RUNNER_TEMP/site-audit-axe"
+            export SITE_AUDIT_AXE_PATH="$RUNNER_TEMP/site-audit-axe/axe.min.js"
+          fi
           make -j"$(nproc)" test
 
   macos:

@@ -279,6 +279,55 @@ constexpr auto inspection = R"JS((() => {
     description: [...d.querySelectorAll('head meta[name]')].some(x => x.name.toLowerCase() === 'description' && x.content.trim())};
 })())JS";
 
+constexpr auto quality_observer = R"JS((() => {
+  if (globalThis.__siteAuditVitals) return;
+  const state = globalThis.__siteAuditVitals = { lcp_ms: null, cls: null, blocking_ms: null, observers: [] };
+  let first = 0, last = 0, session = 0;
+  const observe = (type, record) => {
+    if (!PerformanceObserver.supportedEntryTypes.includes(type)) return false;
+    const observer = new PerformanceObserver(list => list.getEntries().forEach(record));
+    observer.observe({type, buffered: true});
+    state.observers.push([observer, record]);
+    return true;
+  };
+  observe('largest-contentful-paint', e => state.lcp_ms = e.startTime);
+  if (observe('layout-shift', e => {
+    if (e.hadRecentInput) return;
+    if (!session || e.startTime - last >= 1000 || e.startTime - first >= 5000) {
+      session = 0;
+      first = e.startTime;
+    }
+    last = e.startTime;
+    session += e.value;
+    state.cls = Math.max(state.cls, session);
+  })) state.cls = 0;
+  if (observe('longtask', e => state.blocking_ms += Math.max(0, e.duration - 50))) state.blocking_ms = 0;
+})())JS";
+
+constexpr auto quality_snapshot = R"JS((() => {
+  const state = globalThis.__siteAuditVitals;
+  if (state) for (const [observer, record] of state.observers) observer.takeRecords().forEach(record);
+  const nav = performance.getEntriesByType('navigation')[0];
+  return {lcp_ms: state?.lcp_ms ?? null, cls: state?.cls ?? null, blocking_ms: state?.blocking_ms ?? null,
+    ttfb_ms: nav ? nav.responseStart - nav.startTime : null,
+    page_origin: location.origin, language: document.documentElement.lang,
+    text: (document.body?.innerText || '').slice(0, 180000)};
+})())JS";
+
+constexpr auto axe_audit = R"JS((async () => {
+  const result = await axe.run();
+  const summarize = items => items.map(rule => ({
+    id: rule.id, impact: rule.impact, description: rule.description,
+    help: rule.help, help_url: rule.helpUrl, tags: rule.tags, count: rule.nodes.length,
+    nodes: rule.nodes.slice(0, 12).map(node => ({
+      selector: node.target, explanation: node.failureSummary, html: node.html.slice(0, 700)
+    }))
+  }));
+  return {version: result.testEngine.version, violations: summarize(result.violations),
+    incomplete: summarize(result.incomplete), passes: result.passes.length,
+    inapplicable: result.inapplicable.length};
+})())JS";
+
 string field(const Value& object, const char* key) {
     return object[key].isString() ? object[key].asString() : string();
 }
@@ -292,6 +341,8 @@ class PageAudit {
     bool limited = false, started = false, loaded = false;
     bool xml = false, inline_csp = false;
     string frame_id;
+    bool inspect_quality = false;
+    std::map<string, Value> quality_assets;
 
 public:
     PageAudit(const Url& url, Report& report) : url(url), report(report) {}
@@ -331,6 +382,26 @@ public:
         } else if (name == "Network.responseReceived") {
             const auto& response = params["response"];
             const int status = response["status"].asInt();
+            if (inspect_quality && status >= 200 && status < 300 && quality_assets.size() < 1500) {
+                const auto type = field(params, "type");
+                if (type == "Script" || type == "Stylesheet" || type == "Font" || type == "Image" || type == "Media") {
+                    const auto address = field(response, "url");
+                    if (address.starts_with("https://") || address.starts_with("http://")) {
+                        Value asset;
+                        asset["url"] = address;
+                        asset["type"] = type;
+                        asset["headers"] = Value(Json::objectValue);
+                        const auto& headers = response["headers"];
+                        for (const auto& name : headers.getMemberNames()) {
+                            const auto key = lower(name);
+                            if (key == "cache-control" || key == "age" || key == "expires" || key == "date" ||
+                                key == "etag" || key == "last-modified" || key == "vary")
+                                asset["headers"][key] = headers[name];
+                        }
+                        quality_assets.insert_or_assign(address, std::move(asset));
+                    }
+                }
+            }
             if (status >= 400) {
                 Value evidence;
                 evidence["resource_url"] = field(response, "url");
@@ -376,7 +447,8 @@ public:
         }
     }
 
-    Value scan(DevTools& cdp, const string& session, const Options& options) {
+    Value scan(DevTools& cdp, const string& session, const Options& options, const string& axe_source) {
+        inspect_quality = options.quality;
         auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
         auto handle = [&](const Value& message) {
             if (field(message, "sessionId") == session) event(message);
@@ -386,6 +458,15 @@ public:
         };
         for (const auto* domain : {"Page.enable", "Runtime.enable", "Log.enable", "Network.enable"}) call(domain);
         frame_id = field(call("Page.getFrameTree")["frameTree"]["frame"], "id");
+        if (options.quality) {
+            Value observer;
+            observer["source"] = quality_observer;
+            observer["worldName"] = "SiteAuditQuality";
+            call("Page.addScriptToEvaluateOnNewDocument", observer);
+            Value cache;
+            cache["cacheDisabled"] = true;
+            call("Network.setCacheDisabled", cache);
+        }
         Value navigate;
         navigate["url"] = url.absolute;
         started = true;
@@ -413,7 +494,44 @@ public:
             finding("warning", "browser.xml_viewer_csp",
                     "An inline-style CSP violation occurred while displaying XML. Chromium’s built-in XML tree may be affected.");
         }
-        if (metadata["html"].asBool()) check_html(metadata, options);
+        if (metadata["html"].asBool()) {
+            check_html(metadata, options);
+            if (options.quality) {
+                options.step("quality", url.absolute);
+                auto assets = Value(Json::arrayValue);
+                for (const auto& [address, asset] : quality_assets) assets.append(asset);
+                inspect_quality = false;
+                Value vitals, accessibility;
+                try {
+                    deadline = Clock::now() + std::chrono::seconds(options.timeout);
+                    Value world;
+                    world["frameId"] = field(nav, "frameId").empty() ? frame_id : field(nav, "frameId");
+                    world["worldName"] = "SiteAuditQuality";
+                    const auto id = call("Page.createIsolatedWorld", world)["executionContextId"];
+                    auto evaluate = [&](const string& expression, bool wait = false) {
+                        Value input;
+                        input["expression"] = expression;
+                        input["contextId"] = id;
+                        input["awaitPromise"] = wait;
+                        input["returnByValue"] = true;
+                        auto output = call("Runtime.evaluate", input);
+                        if (output.isMember("exceptionDetails")) throw std::runtime_error("Page inspection script failed.");
+                        return output["result"]["value"];
+                    };
+                    evaluate(quality_observer);
+                    vitals = evaluate(quality_snapshot);
+                    if (!axe_source.empty()) {
+                        options.step("accessibility", url.absolute);
+                        evaluate(axe_source);
+                        accessibility = evaluate(axe_audit, true);
+                    }
+                } catch (const std::exception& error) {
+                    report.add("warning", "quality.browser_incomplete", url.absolute, error.what(), {}, 0,
+                               "Retry with a longer browser timeout and check whether the page finishes loading.");
+                }
+                metadata["quality"] = audit_quality(options, url, vitals, assets, accessibility, report);
+            }
+        }
         metadata["findings"] = emitted;
         metadata["requested_url"] = url.absolute;
         return metadata;
@@ -461,6 +579,15 @@ public:
 
 void run_browser(const Options& options, const std::vector<Url>& urls, Report& report) {
     try {
+        string axe_source;
+        if (options.quality && !options.axe_script.empty()) {
+            std::ifstream input(utf8_path(options.axe_script), std::ios::binary | std::ios::ate);
+            const auto size = input.tellg();
+            if (size <= 0 || size > 4 * 1024 * 1024) throw std::runtime_error("Cannot load the local axe-core script (maximum 4 MiB).");
+            axe_source.resize(static_cast<size_t>(size));
+            input.seekg(0);
+            if (!input.read(axe_source.data(), size)) throw std::runtime_error("Cannot read the local axe-core script.");
+        }
         options.step("browser-start");
         DevTools browser(options.browser);
         auto ignore = [](const Value&) {};
@@ -492,7 +619,7 @@ void run_browser(const Options& options, const std::vector<Url>& urls, Report& r
                 attach["targetId"] = target["targetId"];
                 attach["flatten"] = true;
                 string session = call("Target.attachToTarget", attach)["sessionId"].asString();
-                auto result = PageAudit(url, report).scan(browser, session, options);
+                auto result = PageAudit(url, report).scan(browser, session, options, axe_source);
                 result["browser"] = version["product"];
                 report.browsers.append(result);
             } catch (const std::exception& error) {

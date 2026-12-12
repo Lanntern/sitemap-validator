@@ -65,7 +65,9 @@ struct Options {
     string gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
-    bool sitemap_only = false;
+    bool sitemap_only = false, quality = false;
+    unsigned quality_pages = 3;
+    string axe_script, typo_dictionary, date_format;
     std::function<void(std::string_view, std::string_view, size_t, size_t)> progress;
 
     void step(std::string_view stage, std::string_view item = {}, size_t completed = 0, size_t total = 0) const {
@@ -145,4 +147,7 @@ void audit_extensions(const Options& options, const std::set<string>& origins, c
 void write_csv(const std::filesystem::path& path, const Report& report, const string& rule);
 Report run_audit(const Options& options);
 void run_browser(const Options& options, const std::vector<Url>& urls, Report& report);
+void audit_date_consistency(const Options& options, Report& report);
+Value audit_quality(const Options& options, const Url& url, const Value& rendered, const Value& assets,
+                    const Value& axe, Report& report);
 void write_html(const std::filesystem::path& path, const Report& report);

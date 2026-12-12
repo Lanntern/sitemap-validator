@@ -448,7 +448,11 @@ final class Workspace: ObservableObject {
         guard loaded, !phase.isBusy else { return }
         do {
             let target = try ScanTarget.parse(text)
-            let audit = try options.arguments(browserPath: configuredBrowser())
+            var audit = try options.arguments(browserPath: configuredBrowser())
+            if audit.contains("--quality"),
+               let script = Bundle.main.url(forResource: "axe.min", withExtension: "js") {
+                audit += ["--axe-script", script.path]
+            }
             let searchConsoleToken: String?
             if options.mode.supportsBrowser && options.liveSearchConsole == true {
                 guard let token = try AuditKeychain.token() else { throw AppError.missingToken }

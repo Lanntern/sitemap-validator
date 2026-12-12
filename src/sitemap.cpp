@@ -295,12 +295,16 @@ public:
         if (!options.browser.empty()) {
             std::vector<Url> urls;
             if (options.browser_urls.empty()) {
-                if (!options.changed_only) urls.push_back(root);
+                if (!options.changed_only) {
+                    const bool input_file = root.path.ends_with(".xml") || root.path.ends_with(".xml.gz") ||
+                                            root.path.ends_with(".txt");
+                    urls.push_back(options.quality && input_file ? *parse_url(root.origin + "/") : root);
+                }
                 for (const auto& changed : sources.changed_routes) {
-                    if (urls.size() >= 6) break;
+                    if (urls.size() >= (options.quality ? options.quality_pages : 6)) break;
                     if (options.changed_only || changed != root.absolute) urls.push_back(*parse_url(changed));
                 }
-                if (!options.changed_only) for (const auto& item : report.sitemaps) {
+                if (!options.changed_only && !options.quality) for (const auto& item : report.sitemaps) {
                     if (item["format"].asString() == "xml" && !item["gzip"].asBool()) {
                         auto url = parse_url(item["final_url"].asString());
                         if (url && origins.contains(url->origin) && std::ranges::none_of(urls, [&](const auto& existing) { return existing.absolute == url->absolute; })) {
@@ -316,7 +320,17 @@ public:
                 if (std::ranges::none_of(urls, [&](const Url& item) { return item.absolute == url->absolute; }))
                     urls.push_back(*url);
             }
+            if (options.quality && options.browser_urls.empty() && !options.changed_only) {
+                for (const auto& candidate : page_order) {
+                    if (urls.size() >= options.quality_pages) break;
+                    const auto& page = pages.at(candidate).url;
+                    if (origins.contains(page.origin) && std::ranges::none_of(urls, [&](const auto& existing) {
+                        return existing.absolute == page.absolute;
+                    })) urls.push_back(page);
+                }
+            }
             run_browser(options, urls, report);
+            if (options.quality) audit_date_consistency(options, report);
         }
         advanced_audit(options, root, origins, report);
         if (!assets.isNull()) {

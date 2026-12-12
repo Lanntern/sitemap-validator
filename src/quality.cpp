@@ -1,0 +1,338 @@
+#include "audit.hpp"
+
+#include <curl/curl.h>
+
+#include <algorithm>
+#include <charconv>
+#include <ctime>
+#include <chrono>
+#include <fstream>
+#include <regex>
+
+namespace {
+constexpr unsigned day = 86400;
+constexpr unsigned year = 365 * day;
+
+string read(const Value& object, const char* key) {
+    return object[key].isString() ? object[key].asString() : string();
+}
+
+std::optional<unsigned> seconds(std::string_view text) {
+    auto number = trim(text);
+    if (number.size() > 2 && number.front() == '"' && number.back() == '"')
+        number = number.substr(1, number.size() - 2);
+    unsigned value = 0;
+    const auto parsed = std::from_chars(number.data(), number.data() + number.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size()) return std::nullopt;
+    return value;
+}
+
+struct Policy {
+    std::optional<unsigned> age;
+    bool revalidate = false, store = true, immutable = false;
+};
+
+Policy policy(const Value& headers) {
+    Policy result;
+    const auto directives = lower(read(headers, "cache-control"));
+    bool seen_max_age = false;
+    size_t i = 0;
+    while (i < directives.size()) {
+        auto end = directives.find(',', i);
+        const auto part = std::string_view(directives).substr(i, end == string::npos ? end : end - i);
+        const auto eq = part.find('=');
+        const auto key = trim(part.substr(0, eq));
+        if (key == "no-cache") result.revalidate = true;
+        if (key == "no-store") result.store = false;
+        if (key == "immutable") result.immutable = true;
+        if (key == "max-age") {
+            result.age = seen_max_age || eq == string::npos ? std::nullopt : seconds(part.substr(eq + 1));
+            seen_max_age = true;
+        }
+        if (end == string::npos) break;
+        i = end + 1;
+    }
+    if (!seen_max_age) {
+        const auto expires = curl_getdate(read(headers, "expires").c_str(), nullptr);
+        auto date = curl_getdate(read(headers, "date").c_str(), nullptr);
+        if (date == -1) date = std::time(nullptr);
+        if (expires != -1) result.age = static_cast<unsigned>(std::clamp(std::difftime(expires, date), 0.0, double(year * 100)));
+    }
+    if (trim(read(headers, "vary")) == "*") result.revalidate = true;
+    return result;
+}
+
+string location(const string& address) {
+    const auto parsed = parse_url(address);
+    if (!parsed) return {};
+    return parsed->path.substr(parsed->path.rfind('/') + 1);
+}
+
+int cache_checks(const Url& page, const string& final_origin, const Value& assets, Value& result, Report& report) {
+    static const std::regex version(R"((?:^|[._-])(?:[0-9a-f]{8,}|[0-9]+\.[0-9]+\.[0-9]+|v[0-9]+)(?:[._-]|$))", std::regex::icase);
+    static const std::regex build_hash(R"(-([A-Za-z0-9_-]{8,16})\.[A-Za-z0-9]+$)");
+    unsigned missed = 0, short_lived = 0, mutable_long = 0, emitted = 0;
+    result["assets"] = Value(Json::arrayValue);
+    constexpr auto safe_cache =
+        "For assets shared by all visitors, put a content hash or release version in the filename, "
+        "update references on deploy, and use Cache-Control: public, max-age=31536000, immutable. "
+        "Keep personalized responses private and HTML revalidatable.";
+    for (const auto& asset : assets) {
+        auto evidence = asset;
+        const auto address = read(asset, "url");
+        const auto parsed = parse_url(address);
+        const auto settings = policy(asset["headers"]);
+        const auto age = seconds(read(asset["headers"], "age")).value_or(0);
+        const auto filename = location(address);
+        std::smatch hash;
+        const bool hashed_build = std::regex_search(filename, hash, build_hash) &&
+            std::ranges::any_of(hash[1].str(), [](unsigned char ch) { return ch >= 'A' && ch <= 'Z'; }) &&
+            std::ranges::any_of(hash[1].str(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
+        const bool versioned = std::regex_search(filename, version) || hashed_build;
+        evidence["versioned_filename"] = versioned;
+        evidence["third_party"] = parsed && parsed->origin != (final_origin.empty() ? page.origin : final_origin);
+        if (settings.age) {
+            evidence["freshness_seconds"] = *settings.age;
+            evidence["remaining_freshness_seconds"] = *settings.age - std::min(*settings.age, age);
+        }
+        const bool editable = !evidence["third_party"].asBool();
+        string code, message;
+        if (!settings.store || settings.revalidate || !settings.age || *settings.age <= age) {
+            ++missed;
+            code = "cache.asset_not_fresh";
+            message = "This static asset has no explicit reusable freshness for a repeat visit.";
+        } else if (*settings.age < year) {
+            ++short_lived;
+            code = "cache.asset_short_ttl";
+            message = "This static asset's freshness lifetime is below the strict one-year target.";
+        } else if (!versioned) {
+            ++mutable_long;
+            code = "cache.long_ttl_unversioned";
+            message = "This long-cached asset has no recognized version or content hash in its filename.";
+        } else if (!settings.immutable) {
+            ++mutable_long;
+            code = "cache.versioned_without_immutable";
+            message = "This versioned asset has no immutable directive.";
+        }
+        if (!code.empty()) {
+            evidence["finding"] = code;
+            if (emitted++ < 120) {
+                const auto advice = editable ? safe_cache :
+                    "Check the provider's cache policy. If the license permits it, serve a versioned copy from your own origin with a long cache lifetime.";
+                report.add(editable && code == "cache.asset_not_fresh" ? "error" : "warning", code,
+                           address, message, {}, 0, advice, evidence);
+            }
+        }
+        result["assets"].append(std::move(evidence));
+    }
+    result["unfresh"] = missed;
+    result["short_ttl"] = short_lived;
+    result["versioning_warnings"] = mutable_long;
+    if (emitted > 120) report.add("warning", "cache.report_limit", page.absolute,
+        "Some cache findings are listed only in the asset evidence.", {}, 0, "Inspect the cache asset table for the remaining URLs.");
+    return std::min(100, static_cast<int>(missed * 16 + short_lived * 8 + mutable_long * 10));
+}
+
+int timing(const Url& page, const Value& rendered, Value& result, Report& report) {
+    struct Metric { const char* key; const char* label; double warning, error; const char* guidance; };
+    const Metric metrics[] = {
+        {"ttfb_ms", "Time to first byte", 500, 800, "Check origin latency, edge cache hits and redirect chains."},
+        {"lcp_ms", "Largest contentful paint", 1800, 2500, "Make the main content discoverable in the initial response and prioritize its image or font."},
+        {"cls", "Cumulative layout shift", .03, .10, "Reserve space for images, embeds and late-rendered content. Check font fallback sizing."},
+        {"blocking_ms", "Observed main-thread blocking", 100, 200, "Use a browser performance trace to locate long tasks. Split or defer expensive JavaScript."},
+    };
+    int penalty = 0, observed = 0;
+    for (const auto& metric : metrics) {
+        const auto& value = rendered[metric.key];
+        result[metric.key] = value;
+        if (!value.isNumeric()) continue;
+        ++observed;
+        if (value.asDouble() <= metric.warning) continue;
+        const bool error = value.asDouble() > metric.error;
+        penalty += error ? 35 : 16;
+        Value evidence;
+        evidence["metric"] = metric.label;
+        evidence["value"] = value;
+        evidence["strict_budget"] = metric.warning;
+        report.add(error ? "error" : "warning", string("performance.") + metric.key, page.absolute,
+                   string(metric.label) + " exceeded the strict lab budget.", {}, 0, metric.guidance, evidence);
+    }
+    result["observed_metrics"] = observed;
+    return observed == 4 ? std::min(100, penalty) : -1;
+}
+
+std::map<string, string> dictionary(const Options& options) {
+    std::map<string, string> result{
+        {"acommodate","accommodate"}, {"adress","address"}, {"becuase","because"}, {"definately","definitely"},
+        {"enviroment","environment"}, {"existance","existence"}, {"foriegn","foreign"}, {"freind","friend"},
+        {"goverment","government"}, {"lenght","length"}, {"maintainance","maintenance"}, {"neccessary","necessary"},
+        {"occured","occurred"}, {"recieve","receive"}, {"refrence","reference"}, {"seperate","separate"},
+        {"succesful","successful"}, {"teh","the"}, {"thier","their"}, {"untill","until"}, {"wierd","weird"}
+    };
+    if (options.typo_dictionary.empty()) return result;
+    std::ifstream input(utf8_path(options.typo_dictionary), std::ios::binary | std::ios::ate);
+    const auto size = input.tellg();
+    if (size < 0 || size > 4 * 1024 * 1024) throw std::runtime_error("Cannot open typo dictionary (maximum 4 MiB).");
+    input.seekg(0);
+    for (string line; std::getline(input, line);) {
+        const auto sep = line.find("->");
+        if (sep == string::npos) continue;
+        auto word = lower(trim(std::string_view(line).substr(0, sep)));
+        auto replacements = trim(std::string_view(line).substr(sep + 2));
+        if (!word.empty() && word.size() < 80 && !replacements.empty() && replacements.size() < 300)
+            result.insert_or_assign(std::move(word), std::move(replacements));
+    }
+    return result;
+}
+
+void copy_checks(const Options& options, const Url& url, const Value& rendered, Value& copy, Report& report) {
+    const auto text = read(rendered, "text");
+    const auto language = lower(read(rendered, "language"));
+    if ((language == "en" || language.starts_with("en-") || !options.typo_dictionary.empty()) && !text.empty()) {
+        static const std::regex word(R"([A-Za-z]+(?:['-][A-Za-z]+)*)");
+        try {
+            const auto replacements = dictionary(options);
+            std::set<string> reported;
+            for (auto it = std::sregex_iterator(text.begin(), text.end(), word); it != std::sregex_iterator(); ++it) {
+                const auto key = lower(it->str());
+                const auto suggested = replacements.find(key);
+                if (suggested == replacements.end() || reported.size() >= 60 || !reported.insert(key).second) continue;
+                Value evidence;
+                evidence["matched"] = it->str();
+                evidence["suggestion"] = suggested->second;
+                const auto offset = static_cast<size_t>(it->position());
+                const auto begin = offset > 24 ? offset - 24 : 0;
+                evidence["excerpt"] = text.substr(begin, offset - begin + it->length() + 24);
+                report.add("warning", "copy.possible_typo", url.absolute, "Possible typo: " + it->str(),
+                           {}, 0, "Review the excerpt and suggested spelling in the page source.", evidence);
+            }
+            copy["possible_typos"] = static_cast<unsigned>(reported.size());
+        } catch (const std::exception& error) {
+            report.add("warning", "copy.dictionary_unavailable", url.absolute, error.what());
+        }
+    }
+
+    static const std::regex date(R"(\b([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/\.][0-9]{1,2}[/\.][0-9]{4})\b)");
+    auto& formats = copy["date_formats"];
+    formats = Value(Json::objectValue);
+    auto count = [&](const string& format, const string& example) {
+        auto& row = formats[format];
+        row["count"] = row["count"].asUInt() + 1;
+        if (row["examples"].size() < 5) row["examples"].append(example);
+    };
+    for (auto it = std::sregex_iterator(text.begin(), text.end(), date); it != std::sregex_iterator(); ++it) {
+        const auto raw = it->str();
+        string format;
+        if (raw[4] == '-') {
+            const auto y = std::stoi(raw.substr(0,4)), m = std::stoi(raw.substr(5,2)), d = std::stoi(raw.substr(8,2));
+            if (!std::chrono::year_month_day(std::chrono::year(y), std::chrono::month(m), std::chrono::day(d)).ok()) continue;
+            format = "YYYY-MM-DD";
+        } else {
+            const auto separator = raw[raw.find_first_of("/.")];
+            const auto first = raw.find(separator), second = raw.find(separator, first + 1);
+            if (second == string::npos || raw.find_first_of("/.", first + 1) != second) continue;
+            const auto a = std::stoi(raw.substr(0, first)), b = std::stoi(raw.substr(first + 1, second - first - 1));
+            const auto y = std::stoi(raw.substr(second + 1));
+            const auto valid = [y](int m, int d) { return std::chrono::year_month_day(
+                std::chrono::year(y), std::chrono::month(m), std::chrono::day(d)).ok(); };
+            if (separator == '.') {
+                if (!valid(b,a)) continue;
+                format = "DD.MM.YYYY";
+            } else if (valid(a,b) && valid(b,a)) {
+                format = "slash date (day/month ambiguous)";
+            } else if (valid(b,a)) format = "DD/MM/YYYY";
+            else if (valid(a,b)) format = "MM/DD/YYYY";
+            else continue;
+        }
+        count(format, raw);
+    }
+    const string months = "(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+                          "Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)";
+    static const std::regex day_month("\\b([0-9]{1,2}) " + months + " ([0-9]{4})\\b", std::regex::icase);
+    static const std::regex month_day("\\b" + months + " ([0-9]{1,2}),? ([0-9]{4})\\b", std::regex::icase);
+    auto named = [&](const std::regex& pattern, bool day_first) {
+        constexpr std::string_view names = "janfebmaraprmayjunjulaugsepoctnovdec";
+        for (auto it = std::sregex_iterator(text.begin(), text.end(), pattern); it != std::sregex_iterator(); ++it) {
+            const auto month = lower((*it)[day_first ? 2 : 1].str());
+            const auto d = std::stoi((*it)[day_first ? 1 : 2].str());
+            const auto y = std::stoi((*it)[3].str());
+            const auto m = static_cast<unsigned>(names.find(month.substr(0, 3)) / 3 + 1);
+            if (!std::chrono::year_month_day(std::chrono::year(y), std::chrono::month(m), std::chrono::day(d)).ok()) continue;
+            const auto format = day_first ? (month.size() == 3 ? "D MMM YYYY" : "D MMMM YYYY") :
+                                            (month.size() == 3 ? "MMM D, YYYY" : "MMMM D, YYYY");
+            count(format, it->str());
+        }
+    };
+    named(day_month, true);
+    named(month_day, false);
+}
+}
+
+Value audit_quality(const Options& options, const Url& url, const Value& rendered, const Value& assets,
+                    const Value& axe, Report& report) {
+    Value result;
+    const auto network_penalty = cache_checks(url, read(rendered, "page_origin"), assets, result["cache"], report);
+    const auto timing_penalty = timing(url, rendered, result["lab"], report);
+    if (!assets.empty() && assets.size() < 1500) result["cache"]["score"] = 100 - network_penalty;
+    if (assets.size() >= 1500)
+        report.add("warning", "cache.observation_limit", url.absolute, "The browser asset observation limit was reached.");
+    if (timing_penalty >= 0) result["lab"]["score"] = 100 - timing_penalty;
+    if (axe["violations"].isArray()) {
+        result["accessibility"] = axe;
+        int penalty = 0;
+        for (const auto& rule : axe["violations"]) {
+            const auto impact = read(rule, "impact");
+            const bool high = impact == "critical" || impact == "serious";
+            penalty += high ? 35 : 15;
+            report.add(high ? "error" : "warning", "a11y." + read(rule, "id"), url.absolute,
+                       read(rule, "help"), {}, 0, "Inspect the failed selectors and follow the axe rule guidance.", rule);
+        }
+        if (!axe["incomplete"].empty())
+            report.add("info", "a11y.manual_review", url.absolute,
+                       "Axe returned results requiring manual review.", {}, 0,
+                       "Review the listed rules and verify them with keyboard and assistive-technology testing.", axe["incomplete"]);
+        result["accessibility"]["score"] = 100 - std::min(100, penalty);
+    } else {
+        report.add("warning", "a11y.not_run", url.absolute, "Axe accessibility checks did not run.", {}, 0,
+                   "Supply the local axe-core script on the CLI or retry with the bundled macOS app and a longer timeout.");
+    }
+    copy_checks(options, url, rendered, result["copy"], report);
+    return result;
+}
+
+void audit_date_consistency(const Options& options, Report& report) {
+    constexpr auto ambiguous = "slash date (day/month ambiguous)";
+    std::map<string, unsigned> counts;
+    for (const auto& page : report.browsers) {
+        const auto& formats = page["quality"]["copy"]["date_formats"];
+        for (const auto& name : formats.getMemberNames()) counts[name] += formats[name]["count"].asUInt();
+    }
+    if (counts.empty()) return;
+    auto expected = options.date_format;
+    // Fold ambiguous slash dates into an observed slash order only when one is known.
+    if (expected.empty()) {
+        const bool dmy = counts.contains("DD/MM/YYYY"), mdy = counts.contains("MM/DD/YYYY");
+        if (dmy != mdy && counts.contains(ambiguous)) {
+            counts[dmy ? "DD/MM/YYYY" : "MM/DD/YYYY"] += counts.at(ambiguous);
+            counts.erase(ambiguous);
+        }
+        if (counts.size() < 2) return;
+        expected = std::max_element(counts.begin(), counts.end(), [](const auto& x, const auto& y) {
+            if (x.second != y.second) return x.second < y.second;
+            return y.first == "YYYY-MM-DD" && x.first != "YYYY-MM-DD";
+        })->first;
+    }
+    for (const auto& page : report.browsers) {
+        const auto& formats = page["quality"]["copy"]["date_formats"];
+        for (const auto& name : formats.getMemberNames()) {
+            if (name == expected || (name == ambiguous && expected.find('/') != string::npos) ||
+                (expected == ambiguous && name.find('/') != string::npos)) continue;
+            auto evidence = formats[name];
+            evidence["observed_format"] = name;
+            evidence["expected_format"] = expected;
+            report.add("warning", "copy.date_format", read(page, "requested_url"),
+                       "Visible dates use " + name + " alongside " + expected + ".", {}, 0,
+                       "Use a single formatting helper or template for visible dates across the site.", evidence);
+        }
+    }
+}

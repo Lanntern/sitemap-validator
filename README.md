@@ -200,3 +200,12 @@ Install a tagged build from [GitHub Releases](https://github.com/Lanntern/sitema
 The release workflow runs from the `release/macos` branch. Set the version in `macos/VERSION`, edit `macos/ReleaseNotes.md`, test the commit, then advance that branch. Each published version gets a permanent Git tag and SHA-256 checksum. The current pipeline targets Apple silicon.
 
 To activate Sparkle, generate an Ed25519 PEM key offline (`openssl genpkey -algorithm ED25519`). Store the PEM as the repository Actions secret `SPARKLE_PRIVATE_KEY`. Extract the public key as raw 32-byte Base64 with `openssl pkey -in key.pem -pubout -outform DER | tail -c 32 | openssl base64 -A` and set the repository Actions variable `SITE_AUDIT_SPARKLE_PUBLIC_KEY`. GitHub Releases must be publicly readable for the appcast and archive to download without credentials. Keep a secure backup of the private key. Existing users install one build with the embedded public key to enroll in the signed channel.
+
+### Strict page audit
+
+Turn on **Strict page audit** in the Mac app. The CLI equivalent is `--quality --browser /path/to/chromium --axe-script /path/to/axe.min.js`. Add repeatable `--browser-url` flags for specific pages, or raise `--quality-pages` to sample up to 20 discovered URLs. Ordinary scans keep their existing budgets.
+
+- Performance grades use a cold local navigation, with strict budgets for LCP, CLS, TTFB, and observed main-thread blocking. Missing observations leave the performance grade unavailable.
+- The cache grade audits observed scripts, stylesheets, fonts, images, and media. It penalizes absent freshness, stale responses, lifetimes shorter than one year, and unsafe long-lived mutable URLs. Use a new filename hash or release version whenever an asset changes. HTML stays outside the static-asset policy.
+- Axe runs its default rules on rendered pages. Findings retain rule IDs, selectors, WCAG tags, examples, and manual-review items. This is automated coverage of the pages visited.
+- Visible copy checks use common English typo rules, optional codespell-format `typo->suggestion` dictionaries, and cross-page consistency for numeric and English month-name dates. Set `--date-format YYYY-MM-DD` to enforce a specific style in the CLI.

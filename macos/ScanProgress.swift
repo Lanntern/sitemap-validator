@@ -19,6 +19,8 @@ struct ScanProgress: Equatable, Decodable {
         case "page-policy": "Reading page crawl rules"
         case "pages": "Checking pages"
         case "browser-start": "Starting browser"
+        case "quality": "Measuring page quality"
+        case "accessibility": "Running axe accessibility rules"
         case "browser": "Checking browser console"
         case "delivery": "Checking delivery variants"
         case "reachability": "Checking internal links"

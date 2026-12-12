@@ -152,6 +152,14 @@ A brief introduction.
                 "'none'" if "blocked" in self.path else "'unsafe-inline'"
             )
             body = f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc></url></urlset>'
+        elif self.path == "/quality":
+            body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
+<body><main><h1>Definately test this</h1><p>2025-01-19 and 21/01/2025</p>
+<button></button><script src="/quality.js"></script></main></body></html>"""
+        elif self.path == "/quality.js":
+            content_type = "text/javascript"
+            extra["Cache-Control"] = "no-store"
+            body = "window.fixture = true;"
         elif self.path == "/console":
             body = """<!doctype html><meta name="robots" content="noindex"><title>Fixture</title>
 <h1>Fixture</h1><script src="/gone"></script><script>console.error("fixture console error");
@@ -514,6 +522,40 @@ class AuditTest(unittest.TestCase):
         self.assertIn("browser.xml_viewer_csp", by_code)
         viewer = [x["url"] for x in report["findings"] if x["code"] == "browser.xml_viewer_csp"]
         self.assertEqual([self.base + "/viewer-blocked.xml"], viewer)
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_strict_audit_finds_cache_copy_and_accessibility_issues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            axe = Path(tmp) / "fixture.js"
+            axe.write_text("/* fixture script */", encoding="utf-8")
+            html = Path(tmp) / "report.html"
+            report = self.audit("--sitemap-only", "--browser", str(PROJECT / "tests/fake-chromium"),
+                                "--quality", "--browser-url", "/quality", "--browser-wait", "0",
+                                "--date-format", "YYYY-MM-DD", "--axe-script", str(axe), "--html", str(html),
+                                "--fail-on", "never")
+            audit = report["browser_pages"][0]["quality"]
+            codes = {item["code"] for item in report["findings"]}
+            self.assertTrue({"cache.asset_not_fresh", "cache.asset_short_ttl", "cache.long_ttl_unversioned",
+                             "performance.lcp_ms", "copy.possible_typo", "copy.date_format", "a11y.image-alt"}.issubset(codes), codes)
+            self.assertLess(audit["lab"]["score"], 50)
+            self.assertEqual(4, len(audit["cache"]["assets"]))
+            self.assertNotIn("finding", next(x for x in audit["cache"]["assets"] if "0123abcd" in x["url"]))
+            self.assertIn("Asset cache policy", html.read_text(encoding="utf-8"))
+            self.assertIn("MMMM D, YYYY", audit["copy"]["date_formats"])
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME") and os.environ.get("SITE_AUDIT_AXE_PATH"),
+                         "Set SITE_AUDIT_CHROME and SITE_AUDIT_AXE_PATH for a real axe run")
+    def test_real_strict_audit(self):
+        report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
+                            "--quality", "--timeout", "20", "--browser-url", "/quality",
+                            "--axe-script", os.environ["SITE_AUDIT_AXE_PATH"], "--fail-on", "never")
+        codes = {item["code"] for item in report["findings"]}
+        self.assertTrue({"a11y.button-name", "copy.possible_typo", "copy.date_format", "cache.asset_not_fresh"}.issubset(codes),
+                        report["findings"])
+        quality = report["browser_pages"][0]["quality"]
+        self.assertIsNotNone(quality["lab"]["ttfb_ms"])
+        self.assertIsNotNone(quality["lab"]["cls"])
+        self.assertTrue(quality["accessibility"]["version"].startswith("4."))
 
     def browser_report(self, browser):
         report = self.audit("--sitemap-only", "--browser", browser, "--timeout", "20",
