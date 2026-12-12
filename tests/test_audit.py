@@ -214,6 +214,23 @@ class AuditTest(unittest.TestCase):
         self.assertIn("loop", pages[self.base + "/loop"]["error"])
         self.assertIn("outside audit scope", pages[self.base + "/external"]["error"])
 
+    def test_progress_reports_observed_work_without_touching_json(self):
+        result = subprocess.run(
+            [BINARY, self.base, "--progress", "--json", "-", "--max-pages", "3", "--fail-on", "never"],
+            text=True, capture_output=True, timeout=90, check=True,
+        )
+        events = [json.loads(line) for line in result.stderr.splitlines()]
+        self.assertEqual("preparing", events[0]["stage"])
+        self.assertEqual("writing", events[-1]["stage"])
+        self.assertTrue(any(event["stage"] == "sitemaps" and event.get("item") for event in events))
+        pages = [event for event in events if event["stage"] == "pages"]
+        self.assertEqual(0, pages[0]["completed"])
+        self.assertEqual(3, pages[-1]["completed"])
+        self.assertTrue(all(event["total"] == 3 for event in pages))
+        self.assertEqual(sorted(event["completed"] for event in pages),
+                         [event["completed"] for event in pages])
+        self.assertEqual(3, json.loads(result.stdout)["summary"]["page_http_checks"])
+
     def test_partial_coverage_and_source_modes(self):
         report = self.audit("--max-pages", "1", "--fail-on", "never")
         self.assertFalse(report["coverage_complete"])

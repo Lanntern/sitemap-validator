@@ -381,7 +381,12 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
         if (origins.contains(link.url.origin) && live_targets.size() < options.max_llms_links &&
             live_index.try_emplace(link.url.absolute, live_targets.size()).second) live_targets.push_back(link.url);
     }
-    auto responses = fetch_batch(live_targets, origins, options.timeout, 8 * 1024, options.jobs, true, cache);
+    std::function<void(size_t)> progress;
+    if (options.progress && !live_targets.empty()) {
+        options.step("llms-links", {}, 0, live_targets.size());
+        progress = [&](size_t completed) { options.step("llms-links", {}, completed, live_targets.size()); };
+    }
+    auto responses = fetch_batch(live_targets, origins, options.timeout, 8 * 1024, options.jobs, true, cache, progress);
     std::map<string, std::vector<RobotsRule>> link_rules;
     if (root_robots.status == 200 && !root_robots.truncated && root_robots.error.empty() && !html_payload(root_robots)) {
         for (const auto& bot : options.bots) link_rules.try_emplace(bot, crawler_rules(root_robots.body, bot));

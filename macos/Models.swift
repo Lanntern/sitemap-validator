@@ -155,7 +155,7 @@ struct ReportSummary: Codable, Equatable, Sendable {
     var info: Int { severityCounts["info", default: 0] }
 }
 
-struct ReportSnapshot: Decodable, Equatable, Sendable {
+struct ReportSnapshot: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let target: String
     let coverageComplete: Bool
@@ -184,8 +184,7 @@ struct ReportRecord: Identifiable, Equatable, Sendable {
     let directory: URL
     var id: UUID { metadata.id }
     var title: String { metadata.title ?? URL(string: snapshot.target)?.host ?? snapshot.target }
-    var json: URL { directory.appendingPathComponent("report.json") }
-    var html: URL { directory.appendingPathComponent("report.html") }
+    var siteKey: String { ReportArchive.siteKey(snapshot.target) }
 }
 
 enum ScanTarget {

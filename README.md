@@ -175,9 +175,10 @@ A crawl checkpoint describes the current frontier. Reuse it to continue that cra
 The macOS ZIP contains the app, C++23 audit engine, and its third-party runtime libraries. The SwiftUI app targets macOS Sonoma 14 and later. The package records its effective minimum version after checking every bundled binary.
 
 - Start a scan with **⌘N**, run it with **⌘R**, or stop an active operation with **⌘.**. Save sites and scan options in the sidebar. Scope choices cover a standard or full audit, sitemap files, robots.txt, and llms.txt.
-- Search local scan history, compare a report with an earlier scan of the same URL, and keep notes in the inspector. Use **⌘Y** for Quick Look, **⌘⇧F** to reveal a report in Finder, or share from the report menu.
+- Follow the current scan stage, exact completed counts where the workload is known, and time since the last update. A background scan leaves the report you are viewing in place.
+- History groups scans by origin and shows locally cached site icons. Search history, compare a report with an earlier scan of the same URL, and keep notes in the inspector. Use **⌘Y** for Quick Look, **⌘⇧F** to reveal a report in Finder, or share from the report menu.
 - Import a report by opening a `.siteaudit` file, dropping it onto the window, or pressing **⌘O**. Export a portable `.siteaudit` file, HTML, or CSV. Settings include default scan options, browser selection, a Keychain-backed Search Console token, and opt-in notifications for background scans.
-- Reports are stored in `~/Library/Application Support/Site Audit/Reports`. Removing a report moves its folder to the Trash.
+- Reports are stored in `~/Library/Application Support/Site Audit/Reports`. Repeated scans share unchanged content across independently recoverable scan folders. Existing reports migrate on first launch, and HTML is rendered on demand. Removing a report moves its folder to the Trash.
 
 Build on either Apple silicon or Intel with the Xcode command-line tools:
 

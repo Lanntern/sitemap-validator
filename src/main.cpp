@@ -4,6 +4,7 @@
 #include <curl/curl.h>
 
 #include <charconv>
+#include <chrono>
 #include <csignal>
 #include <fstream>
 #include <iostream>
@@ -59,6 +60,7 @@ Options
   --csv PATH             Export actionable findings as CSV.
   --rule CODE            Filter the CSV to one exact finding code.
   --fail-on LEVEL       error (default), warning, or never.
+  --progress            Write newline-delimited progress events to stderr.
   --version             Print the version.
   --help                Show this help.
 
@@ -78,6 +80,7 @@ unsigned integer(const string& raw, unsigned maximum, const string& flag, unsign
 
 Options parse_args(int argc, char** argv) {
     Options options;
+    bool show_progress = false;
     bool explicit_page_limit = false, explicit_sitemap_limit = false, explicit_llms_limit = false;
     for (int i = 1; i < argc; ++i) {
         const string flag = argv[i];
@@ -94,6 +97,7 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--html") options.html_path = take();
         else if (flag == "--fail-on") options.fail_on = take();
         else if (flag == "--baseline") options.baseline_path = take();
+        else if (flag == "--progress") show_progress = true;
         else if (flag == "--new-only") options.new_only = true;
         else if (flag == "--diagnose") options.diagnose = true;
         else if (flag == "--changed-only") options.changed_only = true;
@@ -186,6 +190,24 @@ Options parse_args(int argc, char** argv) {
           std::filesystem::equivalent(utf8_path(options.json_path), utf8_path(options.html_path))))) {
         throw std::runtime_error("JSON and HTML paths must identify different files");
     }
+    if (show_progress) {
+        options.progress = [stage = string(), last = std::chrono::steady_clock::time_point{}]
+            (std::string_view name, std::string_view item, size_t completed, size_t total) mutable {
+                const auto now = std::chrono::steady_clock::now();
+                if (name == stage && item.empty() && completed && completed != total &&
+                    now - last < std::chrono::milliseconds(125)) return;
+                stage = name;
+                last = now;
+                Value event;
+                event["stage"] = string(name);
+                if (!item.empty()) event["item"] = string(item.substr(0, 2048));
+                event["completed"] = static_cast<Json::UInt64>(completed);
+                if (total) event["total"] = static_cast<Json::UInt64>(total);
+                Json::StreamWriterBuilder writer;
+                writer["indentation"] = "";
+                std::cerr << Json::writeString(writer, event) + '\n';
+            };
+    }
     return options;
 }
 
@@ -248,11 +270,13 @@ int run_cli(int argc, char** argv) {
     try {
         if (argc > 1 && string(argv[1]) == "report") return render_saved_report(argc, argv);
         auto options = parse_args(argc, argv);
+        options.step("preparing");
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
         auto previous = options.baseline_path.empty() ? Value() : read_json(utf8_path(options.baseline_path));
         if (!options.cache_dir.empty()) std::filesystem::create_directories(utf8_path(options.cache_dir));
         auto report = run_audit(options);
+        options.step("writing");
         if (!options.baseline_path.empty()) report.compare(previous);
         if (!options.html_path.empty()) write_html(utf8_path(options.html_path), report);
         if (!options.csv_path.empty()) write_csv(utf8_path(options.csv_path), report, options.only_rule);

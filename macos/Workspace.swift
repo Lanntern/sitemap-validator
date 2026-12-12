@@ -27,24 +27,58 @@ struct ReportDisk: Sendable {
         return directory
     }
 
+    func createTemporaryWork() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("site-audit-view-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        return directory
+    }
+
     func load() throws -> [ReportRecord] {
         try prepare()
         let folders = try FileManager.default.contentsOfDirectory(
             at: history, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]
         )
-        return folders.compactMap { folder in
+        var bySite: [String: [URL]] = [:]
+        var records: [ReportRecord] = []
+        for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             guard let attributes = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
                   attributes.isDirectory == true, attributes.isSymbolicLink != true
-            else { return nil }
+            else { continue }
             let metadataPath = folder.appendingPathComponent("scan.json")
             guard let bytes = try? Data(contentsOf: metadataPath),
                   let metadata = try? JSONDecoder().decode(ReportMetadata.self, from: bytes),
-                  folder.lastPathComponent == metadata.id.uuidString,
-                  let snapshot = try? ReportSnapshot.read(from: folder.appendingPathComponent("report.json")),
-                  FileManager.default.isReadableFile(atPath: folder.appendingPathComponent("report.html").path)
-            else { return nil }
-            return ReportRecord(metadata: metadata, snapshot: snapshot, directory: folder)
-        }.sorted(by: ReportDisk.newestFirst)
+                  folder.lastPathComponent == metadata.id.uuidString else { continue }
+            let archive = try? ReportArchive.open(folder)
+            let json = folder.appendingPathComponent("report.json")
+            guard let snapshot = archive?.snapshot ?? (try? ReportSnapshot.read(from: json)) else { continue }
+            let record = ReportRecord(metadata: metadata, snapshot: snapshot, directory: folder)
+            if archive == nil {
+                // A sealed archive is the commit marker. Until it exists the
+                // previous app's JSON is still the authoritative copy.
+                let chunks = folder.appendingPathComponent("Chunks")
+                try? FileManager.default.removeItem(at: chunks)
+                do {
+                    try ReportArchive.seal(json, snapshot: snapshot, in: folder, reusing: bySite[record.siteKey, default: []])
+                } catch {
+                    records.append(record)
+                    continue
+                }
+            }
+            bySite[record.siteKey, default: []].append(folder)
+            try? FileManager.default.removeItem(at: json)
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent("report.html"))
+            records.append(record)
+        }
+        return records.sorted(by: ReportDisk.newestFirst)
+    }
+
+    func restore(_ record: ReportRecord, to file: URL) throws {
+        if FileManager.default.fileExists(atPath: record.directory.appendingPathComponent("archive.json").path) {
+            try ReportArchive.open(record.directory).restore(from: record.directory, to: file)
+        } else {
+            try FileManager.default.copyItem(at: record.directory.appendingPathComponent("report.json"), to: file)
+        }
     }
 
     static func newestFirst(_ a: ReportRecord, _ b: ReportRecord) -> Bool {
@@ -70,7 +104,7 @@ final class Engine {
     var executableOverride: URL?
 
     func run(_ arguments: [String], in directory: URL, findingsAreSuccess: Bool,
-             searchConsoleToken: String? = nil) async throws {
+             searchConsoleToken: String? = nil, progress: ((ScanProgress) -> Void)? = nil) async throws {
         try Task.checkCancellation()
         guard child == nil else { throw AppError.launchFailed }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/site-audit")
@@ -89,29 +123,54 @@ final class Engine {
         environment["SITE_AUDIT_GSC_TOKEN"] = searchConsoleToken
         environment["SITE_AUDIT_MAC_SYSTEM_CA"] = "1"
         process.environment = environment
-        process.standardOutput = output
+        process.standardOutput = FileHandle.nullDevice
         process.standardError = output
         process.standardInput = FileHandle.nullDevice
         child = process
         defer { child = nil }
 
-        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
-            process.terminationHandler = { finished in
-                continuation.resume(returning: finished.terminationStatus)
+        let observer: Task<Void, Never>? = progress.map { update in
+            Task { @MainActor in
+                guard let input = try? FileHandle(forReadingFrom: log) else { return }
+                defer { try? input.close() }
+                var reader = ScanEventReader()
+                while !Task.isCancelled {
+                    if let event = reader.latest(from: input) { update(event) }
+                    do { try await Task.sleep(for: .milliseconds(150)) }
+                    catch { break }
+                }
             }
-            do { try process.run() }
-            catch {
-                process.terminationHandler = nil
-                continuation.resume(throwing: error)
+        }
+        defer { observer?.cancel() }
+
+        let status: Int32 = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                process.terminationHandler = { finished in
+                    continuation.resume(returning: finished.terminationStatus)
+                }
+                do {
+                    try Task.checkCancellation()
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    continuation.resume(throwing: error)
+                }
+            }
+        } onCancel: { [weak self, weak process] in
+            Task { @MainActor in
+                if let process, self?.child === process { self?.stop() }
             }
         }
         try Task.checkCancellation()
         if status != 0 && !(findingsAreSuccess && status == 1) {
             let input = try? FileHandle(forReadingFrom: log)
             defer { try? input?.close() }
-            let prefix = (try? input?.read(upToCount: 4096)) ?? Data()
-            let detail = String(decoding: prefix, as: UTF8.self)
-                .split(whereSeparator: \.isNewline).last.map(String.init)
+            if let end = try? input?.seekToEnd() {
+                try? input?.seek(toOffset: end > 8192 ? end - 8192 : 0)
+            }
+            let tail = (try? input?.read(upToCount: 8192)) ?? Data()
+            let detail = String(decoding: tail, as: UTF8.self)
+                .split(whereSeparator: \.isNewline).last(where: { !$0.hasPrefix("{") }).map(String.init)
             throw AppError.processFailed(detail ?? "The audit engine exited with status \(status).")
         }
     }
@@ -141,6 +200,7 @@ final class Workspace: ObservableObject {
         }
     }
     struct Job {
+        let started: Date
         let id: UUID
         let kind: Kind
         let task: Task<Void, Never>
@@ -154,6 +214,16 @@ final class Workspace: ObservableObject {
             case let .busy(job): job.kind.activity
             case .stopping: "Cancelling"
             }
+        }
+        var started: Date? {
+            switch self {
+            case .ready: nil
+            case let .busy(job), let .stopping(job): job.started
+            }
+        }
+        var isScan: Bool {
+            if case let .busy(job) = self { return job.kind == .scan }
+            return false
         }
         var canCancel: Bool { if case .busy = self { true } else { false } }
     }
@@ -169,11 +239,15 @@ final class Workspace: ObservableObject {
     @Published var search = ""
     @Published var issue: String?
     @Published private(set) var phase: Phase = .ready
+    @Published private(set) var progress = ScanProgress(stage: "preparing")
+    @Published private(set) var lastProgress = Date()
+    @Published private(set) var scanTarget: URL?
+    @Published private(set) var completedInBackground: UUID?
+    let favicons: FaviconStore
     @Published private(set) var records: [ReportRecord] = []
     @Published private(set) var sites: [SavedSite] = []
     @Published private(set) var loaded = false
     private var loading = false
-    private var removedDuringLoad = Set<UUID>()
     @Published private(set) var comparison: Comparison?
     @Published var previewURL: URL?
     @Published var exportCandidate: URL?
@@ -187,6 +261,7 @@ final class Workspace: ObservableObject {
 
     init(disk: ReportDisk = ReportDisk(), defaults: UserDefaults = .standard, engineOverride: URL? = nil) {
         self.disk = disk
+        self.favicons = FaviconStore(root: disk.root.appendingPathComponent("Favicons"))
         self.defaults = defaults
         engine.executableOverride = engineOverride
         if let data = defaults.data(forKey: "SavedSites"),
@@ -238,14 +313,11 @@ final class Workspace: ObservableObject {
     func load() async {
         guard !loaded, !loading else { return }
         loading = true
-        defer { loaded = true; loading = false; removedDuringLoad.removeAll() }
+        defer { loaded = true; loading = false }
         let disk = self.disk
         do {
             let items = try await Task.detached { try disk.load() }.value
-            // A scan can finish while the initial folder enumeration is running.
-            let existing = Set(records.map(\.id))
-            records += items.filter { !existing.contains($0.id) && !removedDuringLoad.contains($0.id) }
-            records.sort(by: ReportDisk.newestFirst)
+            records = items
         } catch { issue = error.localizedDescription }
     }
 
@@ -278,6 +350,7 @@ final class Workspace: ObservableObject {
                                        target: target, options: options))
             }
             persistSites()
+            favicons.refresh(target)
         } catch { issue = error.localizedDescription }
     }
 
@@ -308,7 +381,7 @@ final class Workspace: ObservableObject {
     }
 
     private func start(_ text: String, options: ScanOptions, title: String?) {
-        guard !phase.isBusy else { return }
+        guard loaded, !phase.isBusy else { return }
         do {
             let target = try ScanTarget.parse(text)
             let audit = try options.arguments(browserPath: configuredBrowser())
@@ -321,25 +394,65 @@ final class Workspace: ObservableObject {
             }
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
+            let startingSelection = selection
+            completedInBackground = nil
+            scanTarget = target
+            updateProgress(ScanProgress(stage: "preparing"))
             run(.scan) { [self] in
                 let stage = try disk.createWork()
                 defer { try? FileManager.default.removeItem(at: stage) }
                 let json = stage.appendingPathComponent("report.json")
-                let html = stage.appendingPathComponent("report.html")
-                try await engine.run([target.absoluteString, "--json", json.path, "--html", html.path,
+                try await engine.run([target.absoluteString, "--progress", "--json", json.path,
                                       "--cache-dir", disk.cache.path] + audit, in: stage, findingsAreSuccess: true,
-                                     searchConsoleToken: searchConsoleToken)
-                let snapshot = try await Task.detached { try ReportSnapshot.read(from: json) }.value
-                try Task.checkCancellation()
-                try disk.write(metadata, to: stage)
-                let record = try disk.publish(stage, metadata: metadata, snapshot: snapshot)
+                                     searchConsoleToken: searchConsoleToken) { [weak self] event in
+                    guard let self, self.phase.isScan else { return }
+                    self.updateProgress(event)
+                }
+                updateProgress(ScanProgress(stage: "saving"))
+                let record = try await archive(stage, json: json, metadata: metadata)
+                favicons.refresh(target)
                 records.insert(record, at: 0)
                 records.sort(by: ReportDisk.newestFirst)
-                search = ""
-                selection = .report(record.id)
+                if selection == startingSelection {
+                    search = ""
+                    selection = .report(record.id)
+                } else {
+                    completedInBackground = record.id
+                }
                 notify(record)
             }
         } catch { issue = error.localizedDescription }
+    }
+
+    private func updateProgress(_ event: ScanProgress) {
+        progress = event
+        lastProgress = Date()
+    }
+
+    private func archive(_ stage: URL, json: URL, metadata: ReportMetadata) async throws -> ReportRecord {
+        let disk = self.disk
+        let candidates = records.map { ($0.siteKey, $0.directory) }
+        let worker = Task.detached {
+            let snapshot = try ReportSnapshot.read(from: json)
+            let key = ReportArchive.siteKey(snapshot.target)
+            let peers = candidates.compactMap { $0.0 == key ? $0.1 : nil }
+            try ReportArchive.seal(json, snapshot: snapshot, in: stage, reusing: peers)
+            try FileManager.default.removeItem(at: json)
+            try? FileManager.default.removeItem(at: stage.appendingPathComponent("execution.log"))
+            try disk.write(metadata, to: stage)
+            return snapshot
+        }
+        let snapshot = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        try Task.checkCancellation()
+        return try disk.publish(stage, metadata: metadata, snapshot: snapshot)
+    }
+
+    func acknowledgeCompletion(open: Bool) {
+        if open, let id = completedInBackground {
+            search = ""
+            selection = .report(id)
+        }
+        completedInBackground = nil
     }
 
     func cancel() {
@@ -360,7 +473,7 @@ final class Workspace: ObservableObject {
     }
 
     private func run(_ kind: Kind, operation: @escaping @MainActor () async throws -> Void) {
-        guard !phase.isBusy else { return }
+        guard loaded, !phase.isBusy else { return }
         let id = UUID()
         let task = Task { @MainActor [self] in
             defer { finish(id) }
@@ -371,37 +484,44 @@ final class Workspace: ObservableObject {
                 // A cancelled operation has no visible result.
             } catch { issue = error.localizedDescription }
         }
-        phase = .busy(Job(id: id, kind: kind, task: task))
+        phase = .busy(Job(started: Date(), id: id, kind: kind, task: task))
     }
 
     private func finish(_ id: UUID) {
         switch phase {
         case let .busy(job), let .stopping(job):
-            if job.id == id { phase = .ready }
+            if job.id == id { phase = .ready; scanTarget = nil }
         case .ready: break
         }
     }
 
     func importReport(_ file: URL) {
-        guard !phase.isBusy, file.isFileURL else { return }
+        guard file.isFileURL else { return }
+        if !loaded {
+            Task { @MainActor in
+                await load()
+                while !loaded { try? await Task.sleep(for: .milliseconds(40)) }
+                importReport(file)
+            }
+            return
+        }
+        guard !phase.isBusy else { return }
         let disk = self.disk
         run(.importing) { [self] in
             let stage = try disk.createWork()
             defer { try? FileManager.default.removeItem(at: stage) }
             let json = stage.appendingPathComponent("report.json")
-            let snapshot = try await Task.detached {
+            try await Task.detached {
                 let scoped = file.startAccessingSecurityScopedResource()
                 defer { if scoped { file.stopAccessingSecurityScopedResource() } }
                 _ = try ReportSnapshot.read(from: file)
                 try FileManager.default.copyItem(at: file, to: json)
-                return try ReportSnapshot.read(from: json)
             }.value
             let html = stage.appendingPathComponent("report.html")
             try await engine.run(["report", json.path, "--html", html.path], in: stage, findingsAreSuccess: false)
             try Task.checkCancellation()
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: nil, options: nil, note: nil)
-            try disk.write(metadata, to: stage)
-            let record = try disk.publish(stage, metadata: metadata, snapshot: snapshot)
+            let record = try await archive(stage, json: json, metadata: metadata)
             records.insert(record, at: 0)
             records.sort(by: ReportDisk.newestFirst)
             search = ""
@@ -415,13 +535,17 @@ final class Workspace: ObservableObject {
             return
         }
         run(.compare) { [self] in
-            let stage = try disk.createWork()
+            let stage = try disk.createTemporaryWork()
             var retained = false
             defer { if !retained { try? FileManager.default.removeItem(at: stage) } }
             let html = stage.appendingPathComponent("comparison.html")
-            try await engine.run(["report", record.json.path, "--baseline", other.json.path, "--html", html.path],
+            let json = try await restore(record, in: stage, name: "current.json")
+            let baseline = try await restore(other, in: stage, name: "baseline.json")
+            try await engine.run(["report", json.path, "--baseline", baseline.path, "--html", html.path],
                                  in: stage, findingsAreSuccess: false)
             try Task.checkCancellation()
+            try? FileManager.default.removeItem(at: json)
+            try? FileManager.default.removeItem(at: baseline)
             comparisonWork.append(stage)
             comparison = Comparison(currentID: record.id, previousID: other.id, html: html)
             retained = true
@@ -441,10 +565,10 @@ final class Workspace: ObservableObject {
     }
 
     func moveToTrash(_ record: ReportRecord) {
-        guard !phase.isBusy else { return }
+        guard loaded, !phase.isBusy else { return }
         do {
             try FileManager.default.trashItem(at: record.directory, resultingItemURL: nil)
-            if loading { removedDuringLoad.insert(record.id) }
+            if completedInBackground == record.id { completedInBackground = nil }
             records.removeAll { $0.id == record.id }
             if selection == .report(record.id) { selection = .compose }
             if comparison?.currentID == record.id || comparison?.previousID == record.id { comparison = nil }
@@ -458,23 +582,75 @@ final class Workspace: ObservableObject {
         let comparison = comparison?.currentID == record.id ? comparison : nil
         let baseline = comparison.flatMap { value in records.first { $0.id == value.previousID } }
         run(.export) { [self] in
-            let stage = try disk.createWork()
+            let stage = try disk.createTemporaryWork()
             var retained = false
             defer { if !retained { try? FileManager.default.removeItem(at: stage) } }
             let candidate = stage.appendingPathComponent("export." + format.rawValue)
             switch format {
-            case .siteaudit, .html:
-                let source = format == .siteaudit ? record.json : (comparison?.html ?? record.html)
-                try await Task.detached { try FileManager.default.copyItem(at: source, to: candidate) }.value
-            case .csv:
-                var args = ["report", record.json.path, "--csv", candidate.path]
-                if let baseline { args += ["--baseline", baseline.json.path] }
+            case .siteaudit:
+                _ = try await restore(record, in: stage, name: candidate.lastPathComponent)
+            case .html where comparison != nil:
+                if let source = comparison?.html {
+                    try await Task.detached { try FileManager.default.copyItem(at: source, to: candidate) }.value
+                }
+            case .html, .csv:
+                let json = try await restore(record, in: stage, name: "current.json")
+                let flag = format == .csv ? "--csv" : "--html"
+                var args = ["report", json.path, flag, candidate.path]
+                if let baseline {
+                    let file = try await restore(baseline, in: stage, name: "baseline.json")
+                    args += ["--baseline", file.path]
+                }
                 try await engine.run(args, in: stage, findingsAreSuccess: false)
             }
             try Task.checkCancellation()
             exportWork = stage
             exportCandidate = candidate
             retained = true
+        }
+    }
+
+    private func restore(_ record: ReportRecord, in directory: URL, name: String) async throws -> URL {
+        let disk = self.disk
+        let path = directory.appendingPathComponent(name)
+        try await Task.detached { try disk.restore(record, to: path) }.value
+        try Task.checkCancellation()
+        return path
+    }
+
+    @Published private(set) var displayedReport: DisplayedReport?
+    struct DisplayedReport {
+        let id: UUID
+        let content: Result<URL, Error>
+    }
+
+    func availableHTML(_ record: ReportRecord) -> URL? {
+        guard displayedReport?.id == record.id else { return nil }
+        return try? displayedReport?.content.get()
+    }
+
+    func display(_ record: ReportRecord) async {
+        if availableHTML(record) != nil { return }
+        var stage: URL?
+        var retained = false
+        defer { if !retained, let stage { try? FileManager.default.removeItem(at: stage) } }
+        do {
+            let folder = try disk.createTemporaryWork()
+            stage = folder
+            let renderer = Engine()
+            renderer.executableOverride = engine.executableOverride
+            let html = folder.appendingPathComponent("report.html")
+            let json = try await restore(record, in: folder, name: "current.json")
+            try await renderer.run(["report", json.path, "--html", html.path], in: folder, findingsAreSuccess: false)
+            try FileManager.default.removeItem(at: json)
+            try Task.checkCancellation()
+            guard selectedReport?.id == record.id else { return }
+            comparisonWork.append(folder)
+            retained = true
+            displayedReport = DisplayedReport(id: record.id, content: .success(html))
+        } catch is CancellationError {
+        } catch {
+            if selectedReport?.id == record.id { displayedReport = DisplayedReport(id: record.id, content: .failure(error)) }
         }
     }
 

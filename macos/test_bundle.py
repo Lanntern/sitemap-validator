@@ -1,4 +1,5 @@
 """Exercise the actual bundled engine and workspace on macOS."""
+import base64
 import json
 from pathlib import Path
 import subprocess
@@ -25,10 +26,13 @@ class Fixture(BaseHTTPRequestHandler):
             mime = "application/xml"
             body = f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{domain}/</loc></url></urlset>'
         elif self.path == "/":
-            mime, body = "text/html", "<html><title>Fixture</title></html>"
+            mime, body = "text/html", '<html><head><title>Fixture</title><link href="/mark.png" rel="icon"></head></html>'
+        elif self.path == "/mark.png":
+            mime = "image/png"
+            body = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGOQWBIDRAwQCgAdngRhM+x1fgAAAABJRU5ErkJggg==")
         else:
             status, body = 404, ""
-        payload = body.encode()
+        payload = body.encode() if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(payload)))
@@ -55,9 +59,11 @@ def main():
                 timeout=80, check=True,
             )
             root = Path(tmp) / "Reports"
-            assert len(list(root.glob("*/report.json"))) == 3
-            results = [json.loads(path.read_text()) for path in root.glob("*/report.json")]
-            assert all(item["schema_version"] == 1 for item in results)
+            assert not list(root.glob("*/report.json"))
+            assert not list(root.glob("*/report.html"))
+            results = [json.loads(path.read_text()) for path in root.glob("*/archive.json")]
+            assert len(results) == 3
+            assert all(item["snapshot"]["schema_version"] == 1 for item in results)
     finally:
         server.shutdown()
         server.server_close()

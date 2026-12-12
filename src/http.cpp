@@ -2,6 +2,7 @@
 #include "curl_trust.hpp"
 #include "http_cache.hpp"
 
+#include <mutex>
 #include <curl/curl.h>
 #include <zlib.h>
 
@@ -250,9 +251,12 @@ Value response_evidence(const Response& response) {
 
 
 std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
-                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache) {
+                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache,
+                                  const std::function<void(size_t)>& progress) {
     std::vector<Response> results(urls.size());
     std::atomic_size_t position{0};
+    std::mutex progress_lock;
+    size_t completed = 0;
     {
         std::vector<std::thread> workers;
         struct JoinWorkers {
@@ -269,6 +273,10 @@ std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<s
                         if (!retain_body) string().swap(results[index].body);
                     } catch (const std::exception& error) {
                         results[index].error = error.what();
+                    }
+                    if (progress) {
+                        std::lock_guard lock(progress_lock);
+                        progress(++completed);
                     }
                 }
             });

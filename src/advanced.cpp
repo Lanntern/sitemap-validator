@@ -182,6 +182,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         }
         auto responses = fetch_batch(batch, origins, options.timeout, 256 * 1024, options.jobs, true);
         attempted += static_cast<unsigned>(batch.size());
+        if (!batch.empty()) options.step("reachability", {}, attempted);
         for (size_t i = 0; i < batch.size(); ++i) {
             const auto& response = responses[i];
             if (!response.error.empty() || response.status < 200 || response.status >= 300) { uncertain = true; continue; }
@@ -250,6 +251,7 @@ void audit_migration(const Options& options, const Url& root, const std::set<str
         other.jobs = options.jobs;
         other.timeout = options.timeout;
         other.inventory_requested = true;
+        other.progress = {};
         auto comparison = run_audit(other);
         std::set<string> main_routes, other_routes;
         for (const auto& raw : inventory(report.inventory))
@@ -314,8 +316,15 @@ void audit_migration(const Options& options, const Url& root, const std::set<str
 }
 
 void advanced_audit(const Options& options, const Url& root, const std::set<string>& origins, Report& report) {
-    if (options.diagnose) diagnose_fetches(options, root, origins, report);
+    if (options.diagnose) {
+        options.step("delivery");
+        diagnose_fetches(options, root, origins, report);
+    }
+    if (options.crawl_limit || !options.crawl_manifest.empty()) options.step("reachability");
     audit_reachability(options, root, origins, report);
+    if (!options.compare_site.empty() || !options.redirect_maps.empty()) options.step("migration");
     audit_migration(options, root, origins, report);
+    if (!options.gsc_property.empty() || !options.gsc_file.empty() || !options.verified_log_file.empty())
+        options.step("evidence");
     reconcile_search_evidence(options, root, report);
 }

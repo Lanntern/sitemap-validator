@@ -6,6 +6,7 @@ import UserNotifications
 struct AuditOptionsView: View {
     @Binding var options: ScanOptions
     var browserAvailable = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var advanced = false
 
     var body: some View {
@@ -28,7 +29,11 @@ struct AuditOptionsView: View {
             }
         }
         Section {
-            DisclosureGroup("Advanced", isExpanded: $advanced) {
+            DisclosureGroup("Advanced", isExpanded: Binding {
+                advanced
+            } set: { value in
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { advanced = value }
+            }) {
                 if options.mode.supportsBrowser {
                     Toggle("Compare fetch and delivery behavior", isOn: $options.diagnostics)
                     Toggle("Flag pages that should be indexable", isOn: $options.requireIndexable)

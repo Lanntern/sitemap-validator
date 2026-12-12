@@ -38,6 +38,12 @@ struct MacSmoke {
         workspace.startComposedScan()
         try await finish(workspace)
         try check(workspace.records.count == 1, "First scan did not publish")
+        let iconKey = ReportArchive.siteKey(target)
+        let iconDeadline = ContinuousClock.now + .seconds(4)
+        while workspace.favicons.images[iconKey] == nil && ContinuousClock.now < iconDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try check(workspace.favicons.images[iconKey] != nil, "The site-declared favicon was not loaded")
         workspace.startComposedScan()
         try await finish(workspace)
         let recent = workspace.records[0]
@@ -53,13 +59,45 @@ struct MacSmoke {
         try check(contents.hasPrefix("severity,code,url"), "CSV failed")
         workspace.finishExport()
         workspace.updateNote(recent, note: "Saved observation")
-        workspace.importReport(old.json)
+        let portable = root.appendingPathComponent("roundtrip.siteaudit")
+        try workspace.disk.restore(old, to: portable)
+        workspace.importReport(portable)
         try await finish(workspace)
         try check(workspace.records.count == 3, "Imported report did not publish")
+        let imported = workspace.records[0]
+        let roundtrip = root.appendingPathComponent("restored.json")
+        try workspace.disk.restore(imported, to: roundtrip)
+        try check(try Data(contentsOf: portable) == Data(contentsOf: roundtrip), "Archive changed the report bytes")
+        let oldIndex = try ReportArchive.open(old.directory)
+        let importedIndex = try ReportArchive.open(imported.directory)
+        try check(oldIndex.chunks == importedIndex.chunks, "Identical scans have different chunk indexes")
+        let shared = oldIndex.chunks[0]
+        let oldChunk = old.directory.appendingPathComponent("Chunks/" + shared)
+        let importedChunk = imported.directory.appendingPathComponent("Chunks/" + shared)
+        let oldAttrs = try FileManager.default.attributesOfItem(atPath: oldChunk.path)
+        let importedAttrs = try FileManager.default.attributesOfItem(atPath: importedChunk.path)
+        try check(oldAttrs[.systemFileNumber] as? NSNumber == importedAttrs[.systemFileNumber] as? NSNumber,
+                  "Identical content should share one inode")
+        try FileManager.default.removeItem(at: old.directory)
+        let remaining = root.appendingPathComponent("remaining.json")
+        try workspace.disk.restore(imported, to: remaining)
+        try check(try Data(contentsOf: remaining) == Data(contentsOf: portable), "Removing an older scan broke history")
+
+        let legacy = ReportMetadata(id: UUID(), created: Date(timeIntervalSince1970: 0), title: "Legacy",
+                                    options: nil, note: "Preserved")
+        let folder = workspace.disk.history.appendingPathComponent(legacy.id.uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try workspace.disk.write(legacy, to: folder)
+        try FileManager.default.copyItem(at: portable, to: folder.appendingPathComponent("report.json"))
 
         workspace.address = target + "slow.xml"
         workspace.startComposedScan()
-        try await Task.sleep(for: .milliseconds(100))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while workspace.progress.stage != "sitemaps" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try check(workspace.progress.stage == "sitemaps" && workspace.progress.item?.hasSuffix("slow.xml") == true,
+                  "A slow fetch did not report the stage and URL before it finished")
         await workspace.cancelAndWait()
         try check(workspace.records.count == 3, "A cancelled scan was published")
         try check(!workspace.phase.isBusy, "Cancelled scan did not release its state")
@@ -69,7 +107,18 @@ struct MacSmoke {
         try check(reopened.records.count == 3 && reopened.sites.count == 1, "History or saved site not restored")
         try check(reopened.records.first(where: { $0.id == recent.id })?.metadata.note == "Saved observation",
                   "Report note was not restored")
-        print("macOS scan, comparison, CSV export, import, cancellation, and history passed")
+        guard let migrated = reopened.records.first(where: { $0.id == legacy.id }) else {
+            throw SmokeFailure("Legacy report was lost")
+        }
+        try check(migrated.metadata.note == "Preserved", "Legacy migration lost metadata")
+        let migratedJSON = root.appendingPathComponent("migrated.json")
+        try reopened.disk.restore(migrated, to: migratedJSON)
+        try check(try Data(contentsOf: migratedJSON) == Data(contentsOf: portable), "Legacy migration lost report content")
+
+        reopened.selection = .report(imported.id)
+        await reopened.display(imported)
+        try check(reopened.availableHTML(imported) != nil, "Reopened report did not render from archived data")
+        print("macOS scan progress, cancellation, comparison, export, import, deduplication, and migration passed")
     }
 
     private static func check(_ condition: Bool, _ message: String) throws {

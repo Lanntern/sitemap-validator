@@ -3,6 +3,7 @@
 #include <json/json.h>
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -65,6 +66,11 @@ struct Options {
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool sitemap_only = false;
+    std::function<void(std::string_view, std::string_view, size_t, size_t)> progress;
+
+    void step(std::string_view stage, std::string_view item = {}, size_t completed = 0, size_t total = 0) const {
+        if (progress) progress(stage, item, completed, total);
+    }
 };
 
 struct Response {
@@ -87,7 +93,8 @@ struct HttpCache {
 Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
                const HttpCache& cache = {}, long ip_family = 0, const string& user_agent = {});
 std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
-                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache = {});
+                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache = {},
+                                  const std::function<void(size_t)>& progress = {});
 string gunzip(const string& input, size_t limit);
 Value response_evidence(const Response& response);
 

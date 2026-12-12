@@ -211,6 +211,7 @@ public:
     }
 
     Report run() {
+        if (!options.source_map.empty()) options.step("source");
         sources = load_sources(options, root);
         for (const auto& changed : sources.changed_routes) {
             auto url = parse_url(changed);
@@ -225,6 +226,7 @@ public:
         const bool crawl_files = !options.sitemap_only && options.only != "sitemap";
         if (crawl_files && options.only != "llms") {
             auto robots = *parse_url(root.origin + "/robots.txt");
+            options.step("robots", robots.absolute);
             audit_robots(robots, robots_response(root.origin), options, report);
         }
         if (crawl_files && options.only != "robots") {
@@ -236,8 +238,10 @@ public:
                 auto url = parse_url(raw, root.origin + "/");
                 if (!url || url->fragment || !origins.contains(url->origin))
                     throw std::runtime_error("--llms expects a URL on an audited origin: " + raw);
-                if (checked_llms.insert(url->absolute).second)
+                if (checked_llms.insert(url->absolute).second) {
+                    options.step("llms", url->absolute);
                     audit_llms(*url, root, options, origins, options.bots.empty() ? Response{} : robots_response(root.origin), report, cache);
+                }
             }
         }
         if (options.only == "robots" || options.only == "llms") return std::move(report);
@@ -250,7 +254,10 @@ public:
                               (root.path.ends_with(".txt") && !root.path.ends_with("/robots.txt")))) {
             queue.push_back({root, {}});
         }
-        if (queue.empty()) discover();
+        if (queue.empty()) {
+            options.step("discovery");
+            discover();
+        }
         while (!queue.empty()) {
             auto next = std::move(queue.front());
             queue.pop_front();
@@ -263,6 +270,7 @@ public:
             }
             seen.insert(next.url.absolute);
             ++sitemap_requests;
+            options.step("sitemaps", next.url.absolute, sitemap_requests - 1);
             sitemap(next);
         }
         if (!valid_sitemaps) report.complete = false;
@@ -281,6 +289,7 @@ public:
                 report.inventory.append(item);
             }
         }
+        options.step("alternates");
         check_reciprocity();
         if (!options.sitemap_only) check_pages();
         if (!options.browser.empty()) {
@@ -310,7 +319,10 @@ public:
             run_browser(options, urls, report);
         }
         advanced_audit(options, root, origins, report);
-        if (!assets.isNull()) audit_extensions(options, origins, assets, report);
+        if (!assets.isNull()) {
+            options.step("media");
+            audit_extensions(options, origins, assets, report);
+        }
         if (!sources.changed_routes.empty() || !options.changed_since.empty()) {
             report.source_history["changed_routes"] = Value(Json::arrayValue);
             for (const auto& changed : sources.changed_routes) report.source_history["changed_routes"].append(changed);
@@ -778,6 +790,8 @@ private:
                 selected.push_back(&*public_entry);
             }
         }
+        if (selected.empty()) return;
+        options.step("page-policy");
         std::map<string, std::vector<RobotsRule>> rules;
         for (const auto* page : selected) {
             if (rules.contains(page->url.origin)) continue;
@@ -793,12 +807,17 @@ private:
                            "Serve the intended crawl policy or an HTTP 404 when no file is required.", response_evidence(robots));
             }
         }
+        options.step("pages", {}, 0, selected.size());
         for (size_t first = 0; first < selected.size(); first += 64) {
             auto end = std::min(first + 64, selected.size());
             std::vector<Url> urls;
             urls.reserve(end - first);
             for (size_t i = first; i < end; ++i) urls.push_back(selected[i]->url);
-            auto results = fetch_batch(urls, origins, options.timeout, 96 * 1024, options.jobs, true, cache);
+            std::function<void(size_t)> progress;
+            if (options.progress) progress = [&](size_t completed) {
+                options.step("pages", {}, first + completed, selected.size());
+            };
+            auto results = fetch_batch(urls, origins, options.timeout, 96 * 1024, options.jobs, true, cache, progress);
             for (size_t i = first; i < end; ++i) {
                 const auto& entry = *selected[i];
                 const auto& response = results[i - first];

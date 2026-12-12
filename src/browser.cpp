@@ -457,6 +457,7 @@ public:
 
 void run_browser(const Options& options, const std::vector<Url>& urls, Report& report) {
     try {
+        options.step("browser-start");
         DevTools browser(options.browser);
         auto ignore = [](const Value&) {};
         auto call = [&](const string& method, Value params = Value(Json::objectValue)) {
@@ -474,7 +475,9 @@ void run_browser(const Options& options, const std::vector<Url>& urls, Report& r
                        "Check the selected Chromium executable and the browser startup evidence.", evidence);
             return;
         }
+        size_t completed = 0;
         for (const auto& url : urls) {
+            options.step("browser", url.absolute, completed, urls.size());
             Value close;
             try {
                 Value target;
@@ -493,6 +496,7 @@ void run_browser(const Options& options, const std::vector<Url>& urls, Report& r
                 report.add("error", "browser.scan_failed", url.absolute, error.what());
             }
             if (!close.isNull()) call("Target.closeTarget", close);
+            options.step("browser", {}, ++completed, urls.size());
         }
     } catch (const std::exception& error) {
         report.complete = false;

@@ -30,6 +30,9 @@ python3 "$root/macos/bundle-dependencies.py" "$contents/Helpers/site-audit" "$co
 
 core_sources=(
     "$root/macos/Models.swift"
+    "$root/macos/ReportArchive.swift"
+    "$root/macos/ScanProgress.swift"
+    "$root/macos/Favicons.swift"
     "$root/macos/Keychain.swift"
     "$root/macos/Workspace.swift"
 )
@@ -39,7 +42,7 @@ app_sources=(
     "$root/macos/OptionsViews.swift"
     "$root/macos/SiteAuditApp.swift"
 )
-swift_flags=(-parse-as-library -swift-version 5 -target "$arch-apple-macosx14.0")
+swift_flags=(-parse-as-library -swift-version 5 -enable-bare-slash-regex -target "$arch-apple-macosx14.0")
 xcrun swiftc "${swift_flags[@]}" -O "${app_sources[@]}" -o "$contents/MacOS/SiteAudit"
 
 mkdir "$work/SiteAudit.iconset"
