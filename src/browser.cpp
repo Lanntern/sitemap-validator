@@ -581,7 +581,7 @@ public:
             if (!nav.isMember("loaderId") && address != url.absolute) return nav; // Same-document history changes.
             while (!loaded) {
                 auto message = cdp.receive(deadline);
-                if (!message) throw std::runtime_error("Timed out waiting for the page load event");
+                if (!message) throw std::runtime_error("The browser did not receive the page load event within the " + std::to_string(options.timeout) + " second timeout.");
                 handle(*message);
             }
             return nav;

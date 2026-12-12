@@ -25,7 +25,7 @@ struct ScanProgress: Equatable, Decodable {
         case "keyboard": "Checking keyboard focus"
         case "interactions": "Testing page controls"
         case "layout": "Checking themes and narrow layouts"
-        case "pagespeed": "Waiting for Google PageSpeed"
+        case "pagespeed": "Running Google PageSpeed"
         case "app-offline": "Checking offline app launch"
         case "site-setup": "Checking icons, sharing and app setup"
         case "frontend": "Checking CSS and design tokens"
@@ -48,7 +48,9 @@ struct ScanProgress: Equatable, Decodable {
     }
 
     var detail: String? {
-        guard let item, let url = URL(string: item), let host = url.host else { return nil }
+        guard let item else { return nil }
+        if stage == "pagespeed" { return item }
+        guard let url = URL(string: item), let host = url.host else { return nil }
         return host + url.path
     }
 }

@@ -9,6 +9,7 @@ namespace {
 struct Reply {
     long status = 0;
     Value document;
+    long retry_after = 0;
 };
 
 struct Body { string output; size_t limit; };
@@ -59,16 +60,28 @@ Reply json_request(const string& address, const char* method, const Value& paylo
         curl_easy_setopt(handle, CURLOPT_POSTFIELDS, encoded.data());
     }
     const auto status = curl_easy_perform(handle);
-    if (status != CURLE_OK)
-        throw std::runtime_error(string(local ? "WebDriver connection failed. " : "Field data request failed. ") +
-                                 curl_easy_strerror(status));
     curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &reply.status);
+    curl_off_t retry = 0;
+    if (curl_easy_getinfo(handle, CURLINFO_RETRY_AFTER, &retry) == CURLE_OK && retry > 0 && retry <= 604800)
+        reply.retry_after = static_cast<long>(retry);
+    // A rate limiter may send an empty body or HTML rather than the API's JSON envelope.
+    if (!local && reply.status >= 400 && reply.status != 403) return reply;
+    if (status != CURLE_OK) {
+        const auto service = local ? "WebDriver" : method[0] == 'G' ? "PageSpeed" : "CrUX";
+        if (status == CURLE_OPERATION_TIMEDOUT)
+            throw std::runtime_error(string(service) + " did not respond within " + std::to_string(timeout) + " seconds. Retry later.");
+        if (status == CURLE_WRITE_ERROR && !local)
+            throw std::runtime_error(string(service) + " exceeded the response size limit. Run a local browser scan instead.");
+        throw std::runtime_error(string(service) + " connection failed. " + curl_easy_strerror(status));
+    }
     Json::CharReaderBuilder parser;
     parser["collectComments"] = false;
     std::unique_ptr<Json::CharReader> reader(parser.newCharReader());
     string errors;
-    if (!reader->parse(body.output.data(), body.output.data() + body.output.size(), &reply.document, &errors) || !reply.document.isObject())
-        throw std::runtime_error("The endpoint did not return valid JSON.");
+    if (!reader->parse(body.output.data(), body.output.data() + body.output.size(), &reply.document, &errors) || !reply.document.isObject()) {
+        if (!local && reply.status >= 400) { reply.document = {}; return reply; }
+        throw std::runtime_error("The service returned an unreadable response. Retry later.");
+    }
     return reply;
 }
 
@@ -155,7 +168,9 @@ Value field_vitals(const Url& url, unsigned timeout) {
             if (result.status == 404) continue;
             const auto& record = result.document["record"];
             if (result.status != 200 || !record["metrics"].isObject()) {
-                value["reason"] = "CrUX request returned HTTP " + std::to_string(result.status) + ".";
+                if (result.status == 429) value["reason"] = "Google limited CrUX requests. Check the Chrome UX Report API quota before retrying.";
+                else if (result.status == 403 || result.status == 401) value["reason"] = "Google denied CrUX access. Check the key and enable the Chrome UX Report API.";
+                else value["reason"] = "Google did not provide CrUX metrics. Retry later.";
                 return value;
             }
             value["scope"] = page ? "this URL" : "whole origin";
@@ -171,42 +186,93 @@ Value field_vitals(const Url& url, unsigned timeout) {
     return value;
 }
 
-void audit_pagespeed(const Options& options, const std::vector<Url>& urls, Report& report) {
+namespace {
+bool quota_denied(const Reply& reply) {
+    if (reply.status == 429) return true;
+    if (reply.status != 403 || !reply.document.isObject()) return false;
+    const auto& error = reply.document["error"];
+    if (!error.isObject()) return false;
+    if (error["status"] == "RESOURCE_EXHAUSTED") return true;
+    for (const auto* key : {"errors", "details"}) {
+        if (!error[key].isArray()) continue;
+        for (const auto& detail : error[key]) {
+            if (!detail.isObject()) continue;
+            const auto reason = read(detail, "reason");
+            if (reason == "rateLimitExceeded" || reason == "userRateLimitExceeded" ||
+                reason == "dailyLimitExceeded" || reason == "quotaExceeded" ||
+                reason == "RATE_LIMIT_EXCEEDED" || reason == "QUOTA_EXCEEDED") return true;
+        }
+    }
+    return false;
+}
+
+void pagespeed_batch(const Options& options, const std::vector<Url>& urls, Report& report,
+                     const char* key, auto&& request_page) {
     auto& results = report.diagnostics["pagespeed"];
     results["selected_pages"] = static_cast<Json::UInt>(urls.size());
     results["observations"] = Value(Json::arrayValue);
     constexpr auto endpoint = "https://www.googleapis.com/pagespeedonline/v5/runPagespeed";
-    const auto* key = std::getenv("SITE_AUDIT_PAGESPEED_KEY");
-    if (key && string(key).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != string::npos)
-        key = nullptr;
-    size_t i = 0;
+    if (key && !*key) key = nullptr;
+    if (key && string(key).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != string::npos) {
+        results["notice"] = "Invalid PageSpeed API key. Replace it in Settings → General or check SITE_AUDIT_PAGESPEED_KEY.";
+        return;
+    }
+    std::set<string> seen;
+    std::vector<string> pages;
     for (const auto& url : urls) {
-        options.step("pagespeed", url.absolute, i++, urls.size());
+        if (public_report_url(url) && url.query.empty() && seen.insert(url.origin + url.path).second)
+            pages.push_back(url.origin + url.path);
+    }
+    if (pages.empty()) {
+        results["notice"] = "PageSpeed needs a public HTTPS URL without a query string. Use a local scan for this address.";
+        return;
+    }
+    const size_t total = pages.size() * (options.pagespeed == "both" ? 2 : 1);
+    size_t attempted = 0;
+    for (const auto& page : pages) {
         for (const auto* strategy : {"mobile", "desktop"}) {
             if (options.pagespeed != "both" && options.pagespeed != strategy) continue;
+            options.step("pagespeed", string(strategy) + "  " + page, attempted, total);
+            ++attempted;
             Value row;
-            row["url"] = url.origin + url.path;
+            row["url"] = page;
             row["strategy"] = strategy;
-            if (!public_report_url(url) || !url.query.empty()) {
-                row["status"] = "skipped";
-                row["reason"] = "Only HTTPS hostnames without query parameters are eligible for remote testing.";
-                results["observations"].append(row);
-                continue;
-            }
             try {
-                const auto public_url = row["url"].asString();
+                const auto& public_url = page;
                 std::unique_ptr<char, decltype(&curl_free)> encoded(
                     curl_easy_escape(nullptr, public_url.c_str(), static_cast<int>(public_url.size())), curl_free);
                 if (!encoded) throw std::runtime_error("Could not encode the selected page URL.");
                 const auto request = string(endpoint) + "?url=" + encoded.get() + "&strategy=" + strategy +
                     "&category=performance&category=accessibility&category=best-practices&category=seo";
-                const auto reply = json_request(request, "GET", {}, std::max(options.timeout, 75u), false, key, 8 * 1024 * 1024);
+                const auto reply = request_page(request, key);
+                const bool limited = quota_denied(reply);
+                if (limited || reply.status == 401 || reply.status == 403 || reply.status >= 500) {
+                    results["http_status"] = static_cast<Json::Int64>(reply.status);
+                    results["not_attempted"] = static_cast<Json::UInt>(total - attempted);
+                    if (limited) {
+                        string notice = "Google limited PageSpeed requests. ";
+                        if (reply.retry_after > 0)
+                            notice += "Retry after " + std::to_string(reply.retry_after) + (reply.retry_after == 1 ? " second. " : " seconds. ");
+                        else notice += "Retry later. ";
+                        notice += key ? "Check your PageSpeed Insights API quota in Google Cloud." :
+                            "For frequent scans, add a PageSpeed API key in Settings → General or set SITE_AUDIT_PAGESPEED_KEY.";
+                        results["notice"] = notice;
+                    } else if (reply.status >= 500)
+                        results["notice"] = "Google PageSpeed is unavailable. Retry the comparison later.";
+                    else results["notice"] = "Google denied PageSpeed access. Check the API key restrictions and enable PageSpeed Insights API in Google Cloud.";
+                    return;
+                }
                 const auto& lighthouse = reply.document["lighthouseResult"];
                 if (reply.status != 200 || !lighthouse.isObject()) {
                     row["status"] = "unavailable";
-                    row["reason"] = "PageSpeed returned HTTP " + std::to_string(reply.status) + ".";
+                    row["reason"] = reply.status == 400 ?
+                        "Google rejected the request. Check the public URL and PageSpeed API key." :
+                        "Google did not return a Lighthouse report. Check that the page loads without signing in.";
+                    row["http_status"] = static_cast<Json::Int64>(reply.status);
                 } else {
                     row["status"] = lighthouse["runtimeError"].isObject() ? "incomplete" : "measured";
+                    if (lighthouse["runtimeError"].isObject())
+                        row["reason"] = "Lighthouse could not finish loading this page. Check redirects and public access.";
                     row["lighthouse_version"] = lighthouse["lighthouseVersion"];
                     for (const auto* category : {"performance", "accessibility", "best-practices", "seo"}) {
                         const auto& score = lighthouse["categories"][category]["score"];
@@ -229,12 +295,22 @@ void audit_pagespeed(const Options& options, const std::vector<Url>& urls, Repor
                     }
                 }
             } catch (const std::exception& error) {
-                row["status"] = "unavailable";
-                row["reason"] = error.what();
+                results["notice"] = error.what();
+                results["not_attempted"] = static_cast<Json::UInt>(total - attempted);
+                return;
             }
             results["observations"].append(std::move(row));
         }
     }
+}
+
+}
+
+void audit_pagespeed(const Options& options, const std::vector<Url>& urls, Report& report) {
+    pagespeed_batch(options, urls, report, std::getenv("SITE_AUDIT_PAGESPEED_KEY"),
+        [&](const string& request, const char* key) {
+            return json_request(request, "GET", {}, std::max(options.timeout, 75u), false, key, 8 * 1024 * 1024);
+        });
 }
 
 void audit_webdrivers(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report) {

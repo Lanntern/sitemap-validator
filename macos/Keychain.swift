@@ -3,12 +3,19 @@ import Security
 
 enum AuditKeychain {
     enum Credential {
-        case searchConsole, crux
+        case searchConsole, crux, pageSpeed
+
+        private var service: String {
+            switch self {
+            case .searchConsole: "com.lanntern.site-audit.search-console"
+            case .crux: "com.lanntern.site-audit.crux"
+            case .pageSpeed: "com.lanntern.site-audit.pagespeed"
+            }
+        }
 
         var query: [String: Any] {
             [kSecClass as String: kSecClassGenericPassword,
-             kSecAttrService as String: self == .searchConsole ?
-                 "com.lanntern.site-audit.search-console" : "com.lanntern.site-audit.crux",
+             kSecAttrService as String: service,
              kSecAttrAccount as String: self == .searchConsole ? "read-only-access-token" : "api-key"]
         }
     }
@@ -45,6 +52,9 @@ enum AuditKeychain {
         let query = credential.query
         let data = Data(value.utf8)
         guard !data.isEmpty, data.count <= 8192, data.allSatisfy({ (33...126).contains($0) }) else {
+            throw AppError.invalidToken
+        }
+        if credential != .searchConsole && value.wholeMatch(of: /[A-Za-z0-9_-]+/) == nil {
             throw AppError.invalidToken
         }
         let update = [kSecValueData as String: data]

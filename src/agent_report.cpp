@@ -94,7 +94,9 @@ string agent_findings(const Report& report) {
         for (const auto& item : occurrences) result << "- " << item << '\n';
     }
     std::map<std::pair<string, string>, std::set<string>> remote;
-    for (const auto& page : report.diagnostics["pagespeed"]["observations"]) {
+    const auto& psi = report.diagnostics["pagespeed"];
+    if (psi["notice"].isString()) result << "\nExternal check: " << clean(psi["notice"].asString()) << '\n';
+    for (const auto& page : psi["observations"]) {
         for (const auto& item : page["opportunities"]) {
             auto& occurrences = remote[{clean(item["rule"].asString()), clean(item["title"].asString())}];
             auto label = location(page["url"].asString(), origin) + " [" + clean(page["strategy"].asString()) + "]";

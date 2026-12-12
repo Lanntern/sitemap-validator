@@ -572,7 +572,7 @@ class AuditTest(unittest.TestCase):
                            capture_output=True, check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
             self.assertIn("Baseline comparison", rendered)
-            self.assertIn("No changes in the findings checked", rendered)
+            self.assertIn("No changes.", rendered)
             baseline = directory / "baseline.json"
             original = json.loads(saved.read_text(encoding="utf-8"))
             original["findings"] = []
@@ -602,7 +602,7 @@ class AuditTest(unittest.TestCase):
             saved.write_text(json.dumps(report), encoding="utf-8")
             subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
-            self.assertIn("No findings in the checks that ran.", rendered)
+            self.assertIn("No findings.", rendered)
             self.assertNotIn("id=severity", rendered)
 
     def test_exact_changed_routes_and_xml_error_positions(self):
@@ -762,6 +762,20 @@ class AuditTest(unittest.TestCase):
             self.assertIn(">vary<", rows)
             self.assertIn(">etag<", rows)
 
+    def test_archived_pagespeed_limit_is_one_service_notice(self):
+        report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
+        report.setdefault("diagnostics", {})["pagespeed"] = {"observations": [
+            {"url": self.base, "strategy": strategy, "reason": "PageSpeed returned HTTP 429.", "status": "unavailable"}
+            for strategy in ("desktop", "mobile")]}
+        with tempfile.TemporaryDirectory() as tmp:
+            saved, html = Path(tmp) / "in.json", Path(tmp) / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            view = html.read_text(encoding="utf-8")
+            self.assertEqual(1, view.count("Google limited PageSpeed requests"))
+            self.assertNotIn("PageSpeed returned HTTP", view)
+            self.assertNotIn("Configured checks completed.", view)
+
     def test_agent_handoff_groups_findings_and_escapes_web_content(self):
         report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
         report["findings"] = [{
@@ -817,7 +831,8 @@ class AuditTest(unittest.TestCase):
             self.assertNotIn("stroke-width=3/>", cards)
             self.assertNotIn(" · ", view)
             self.assertNotIn(">measured</span>", view)
-            self.assertIn("Pass</span> Versioned URL and immutable cache", view)
+            self.assertNotIn(">Pass<", view)
+            self.assertNotIn("Keep the policy", view)
             self.assertIn("no-store prevents storing the asset", view)
             self.assertIn("365 days", view)
             self.assertIn("MMMM D, YYYY", audit["copy"]["date_formats"])
@@ -876,7 +891,7 @@ class AuditTest(unittest.TestCase):
             view = html.read_text(encoding="utf-8")
             self.assertIn("Warm cache revisit", view)
             self.assertIn("Visual style", view)
-            self.assertIn("What’s working", view)
+            self.assertNotIn("What’s working", view)
             self.assertIn("Enhancements to consider", view)
             self.assertLess(steps["frontend"]["visual_style"]["score"], 100)
             self.assertIn("css.design_token_scale", codes)
