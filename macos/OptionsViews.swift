@@ -318,6 +318,17 @@ struct ApplicationSettings: View {
                 updateCruxKey {}
             }
             Form {
+                let app = Bundle.main.bundleURL
+                Section("Installation") {
+                    LabeledContent("Running copy", value: app.lastPathComponent)
+                    if app.lastPathComponent != "Site Audit.app" {
+                        Text("Quit this copy before renaming it to Site Audit.app in Finder. If that name is taken, check which copy you want to keep first.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                    Button("Show Running Copy in Finder", systemImage: "folder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([app])
+                    }
+                }
                 Button("Check for Updates…") { updates.checkNow() }
                     .disabled(updates.checking)
                 if updates.hasSignedChannel {

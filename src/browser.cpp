@@ -169,7 +169,20 @@ public:
         check(posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP));
         check(posix_spawnattr_setpgroup(&attrs, 0));
         pid_t pid = -1;
+        // Browser subprocesses need desktop and locale settings, not the
+        // caller's CI credentials, shell hooks, proxy passwords or agent sockets.
         auto environment = child_environment();
+        std::erase_if(environment, [](const char* entry) {
+            if (!entry) return false;
+            const std::string_view item(entry);
+            const auto key = item.substr(0, item.find('='));
+            static constexpr std::string_view allowed[] = {
+                "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+                "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_DATA_DIRS",
+                "__CF_USER_TEXT_ENCODING", "FONTCONFIG_PATH", "FONTCONFIG_FILE"
+            };
+            return std::ranges::find(allowed, key) == std::end(allowed);
+        });
         check(posix_spawnp(&pid, executable.c_str(), &actions, &attrs, argv.data(), environment.data()));
         child.pid = pid;
         // Only the child should hold the peer ends.
@@ -512,7 +525,10 @@ public:
                 const auto destination = parse_url(address);
                 const auto frame = field(params, "frameId");
                 const bool main_document = (frame_id.empty() || frame == frame_id) && address != "about:blank";
-                const bool allowed = !main_document || (destination && origins.contains(destination->origin));
+                const bool allowed = address == "about:blank" ||
+                    (destination && (!main_document || origins.contains(destination->origin))) ||
+                    (!main_document && (address.starts_with("data:") || address.starts_with("blob:") ||
+                                         address == "about:srcdoc"));
                 Value reply;
                 reply["requestId"] = params["requestId"];
                 if (!allowed) {
@@ -1262,17 +1278,26 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
         size_t completed = 0;
         for (const auto& url : urls) {
             options.step("browser", url.absolute, completed, urls.size());
-            Value close, context;
+            Value context;
             try {
                 Value target;
                 target["url"] = "about:blank";
-                if (options.deep) {
-                    context["browserContextId"] = call("Target.createBrowserContext")["browserContextId"];
-                    if (!context["browserContextId"].isString()) throw std::runtime_error("Chromium did not create an isolated browser context.");
-                    target["browserContextId"] = context["browserContextId"];
-                }
+                // Set policy on a fresh context before any untrusted navigation. A
+                // rejected policy must fail the scan, never fall back to the default profile.
+                Value isolated;
+                isolated["disposeOnDetach"] = true;
+                context["browserContextId"] = call("Target.createBrowserContext", isolated)["browserContextId"];
+                const auto& id = context["browserContextId"];
+                if (!id.isString() || id.asString().empty())
+                    throw std::runtime_error("Chromium did not create an isolated browser context.");
+                Value downloads = context;
+                downloads["behavior"] = "deny";
+                call("Browser.setDownloadBehavior", downloads);
+                Value permissions = context;
+                permissions["permissions"] = Value(Json::arrayValue);
+                call("Browser.grantPermissions", permissions);
+                target["browserContextId"] = id;
                 target["targetId"] = call("Target.createTarget", target)["targetId"];
-                close["targetId"] = target["targetId"];
                 Value attach;
                 attach["targetId"] = target["targetId"];
                 attach["flatten"] = true;
@@ -1286,9 +1311,10 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
             }
             try {
                 if (context["browserContextId"].isString()) call("Target.disposeBrowserContext", context);
-                else if (!close.isNull()) call("Target.closeTarget", close);
             } catch (const std::exception& error) {
-                report.add("warning", "browser.cleanup_failed", url.absolute, error.what());
+                report.complete = false;
+                report.add("error", "browser.cleanup_failed", url.absolute, error.what());
+                break;
             }
             options.step("browser", {}, ++completed, urls.size());
         }

@@ -153,6 +153,59 @@ struct SiteAuditApplication: App {
     }
 }
 
+private struct ScanPresetMenu: View {
+    @ObservedObject var workspace: Workspace
+    @State private var naming = false
+    @State private var name = ""
+    @State private var deleting: String?
+
+    private var names: [String] {
+        workspace.presets.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    private var title: String {
+        if let saved = names.first(where: { workspace.presets[$0] == workspace.options }) { return saved }
+        if workspace.options == workspace.defaultOptions { return "Scan Defaults" }
+        return workspace.options == workspace.lastOptions ? "Last Scan" : "Custom"
+    }
+
+    var body: some View {
+        LabeledContent("Preset") {
+            Menu {
+                Button("Last Scan") { workspace.options = workspace.lastOptions }
+                Button("Scan Defaults") { workspace.options = workspace.defaultOptions }
+                Divider()
+                ForEach(names, id: \.self) { key in
+                    Button(key) { if let value = workspace.presets[key] { workspace.options = value } }
+                }
+                Divider()
+                Button("Save as Custom Preset…") { name = ""; naming = true }
+                if !names.isEmpty {
+                    Menu("Delete Preset") {
+                        ForEach(names, id: \.self) { key in
+                            Button(key, role: .destructive) { deleting = key }
+                        }
+                    }
+                }
+            } label: { Text(title).lineLimit(1) }
+            .frame(maxWidth: 240)
+        }
+        .alert("Save Custom Preset", isPresented: $naming) {
+            TextField("Preset name", text: $name)
+            Button("Save") { workspace.savePreset(name) }
+                .disabled(!workspace.canSavePreset(name))
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("Choose a unique name. Presets include scan options and file paths, but exclude the website address and API keys.") }
+        .confirmationDialog("Delete “\(deleting ?? "")”?", isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), titleVisibility: .visible) {
+            Button("Delete Preset", role: .destructive) {
+                if let deleting { workspace.deletePreset(deleting) }
+            }
+        }
+    }
+}
+
 struct WorkspaceView: View {
     @ObservedObject var workspace: Workspace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -168,19 +221,9 @@ struct WorkspaceView: View {
             sidebar
                 .navigationSplitViewColumnWidth(min: 190, ideal: 222, max: 310)
         } detail: {
-            detail
-                .frame(minWidth: 450, minHeight: 440)
-                .inspector(isPresented: $inspector) {
-                    if let report = workspace.selectedReport {
-                        ReportInspector(workspace: workspace, report: report)
-                            .id(report.id)
-                            .inspectorColumnWidth(min: 228, ideal: 254, max: 320)
-                    } else {
-                        ContentUnavailableView("No report selected", systemImage: "doc.text.magnifyingglass")
-                    }
-                }
-                .toolbar { toolbar }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+                Group {
                     if workspace.phase.isBusy {
                         ScanStatusView(workspace: workspace)
                     } else if workspace.completedInBackground != nil {
@@ -197,6 +240,19 @@ struct WorkspaceView: View {
                         .background(.bar)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+                .frame(minWidth: 450, minHeight: 440)
+                .inspector(isPresented: $inspector) {
+                    if let report = workspace.selectedReport {
+                        ReportInspector(workspace: workspace, report: report)
+                            .id(report.id)
+                            .inspectorColumnWidth(min: 228, ideal: 254, max: 320)
+                    } else {
+                        ContentUnavailableView("No report selected", systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+                .toolbar { toolbar }
         }
         .frame(minWidth: 740, minHeight: 480)
         .onChange(of: workspace.selection) { _, selected in
@@ -392,11 +448,11 @@ struct WorkspaceView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                Section { ScanPresetMenu(workspace: workspace) }
                 AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil)
             }
             .formStyle(.grouped)
             .navigationTitle("New Scan")
-            .onAppear { focusURL = true }
             .onAppear { focusURL = true }
         }
     }

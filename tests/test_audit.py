@@ -2,12 +2,14 @@ import binascii
 import gzip
 import json
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -613,12 +615,25 @@ class AuditTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "The fake browser uses POSIX descriptors; Windows runs real Chrome below")
     def test_browser_transport_and_classification(self):
-        report = self.browser_report(str(PROJECT / "tests/fake-chromium"))
+        with patch.dict(os.environ, {"AUDIT_TEST_PRIVATE_VALUE": "fixture"}):
+            report = self.browser_report(str(PROJECT / "tests/fake-chromium"))
         by_code = {item["code"] for item in report["findings"]}
         self.assertIn("browser.request_failed", by_code)
         self.assertIn("browser.xml_viewer_csp", by_code)
         viewer = [x["url"] for x in report["findings"] if x["code"] == "browser.xml_viewer_csp"]
         self.assertEqual([self.base + "/viewer-blocked.xml"], viewer)
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_browser_refuses_to_navigate_without_download_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            browser = Path(tmp) / "reject-policy"
+            browser.write_bytes((PROJECT / "tests/fake-chromium").read_bytes())
+            browser.chmod(0o700)
+            report = self.audit("--sitemap-only", "--browser", str(browser), "--browser-url", "/console",
+                                "--fail-on", "never", target="/viewer-fixed.xml")
+            self.assertFalse(report["coverage_complete"])
+            self.assertFalse(report["browser_pages"])
+            self.assertTrue(any("Download policy rejected" in issue["message"] for issue in report["findings"]))
 
     def test_site_setup_verifies_icon_formats_and_manifest_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -677,6 +692,10 @@ class AuditTest(unittest.TestCase):
             self.assertIn("id=copy-agent", rendered)
             self.assertIn("viewBox", rendered)
             self.assertNotIn("</textarea><script>window.injected", rendered)
+            self.assertIn("default-src 'none'", rendered)
+            nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", rendered)[1]
+            self.assertEqual(rendered.count(f'<script nonce="{nonce}">'), 2)
+            self.assertNotIn("<script>", rendered)
 
     @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
     def test_strict_audit_finds_cache_copy_and_accessibility_issues(self):

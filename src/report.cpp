@@ -8,6 +8,7 @@
 #include <cctype>
 
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -367,8 +368,13 @@ void write_html(const std::filesystem::path& path, const Report& report) {
     const auto origin = target ? target->origin : string();
     std::ofstream out(path);
     out.exceptions(std::ios::badbit | std::ios::failbit);
+    std::random_device random;
+    string nonce;
+    for (unsigned i = 0; i < 32; ++i) nonce += "0123456789abcdef"[random() & 15];
     out << R"HTML(<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-)HTML" << nonce << R"HTML('; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
 <title>Site Audit</title>
 <style>
 :root{color-scheme:light dark;font:16px/1.5 system-ui,sans-serif}
@@ -468,7 +474,7 @@ fill=none stroke=currentColor stroke-width=2><rect x=8 y=8 width=12 height=13 rx
 <path d="M16 5V4a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h1"></path></svg>
 Copy Findings for Agent</button> <span id=copy-status role=status></span></p><textarea id=agent-findings hidden readonly
 aria-label="Findings for an agent">)HTML" << escape(agent_findings(report)) << R"HTML(</textarea>
-<script>
+<script nonce=")HTML" << nonce << R"HTML(">
 function showControls() {
     const panel = document.getElementById('controls');
     if (panel && location.hash === '#controls') panel.open = true;
@@ -918,7 +924,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << "</details>";
     }
     out << R"HTML(</section></main>
-<script>
+<script nonce=")HTML" << nonce << R"HTML(">
 const search = document.querySelector('#search');
 const severity = document.querySelector('#severity');
 const rule = document.querySelector('#rule');

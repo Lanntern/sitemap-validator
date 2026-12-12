@@ -237,6 +237,7 @@ final class Workspace: ObservableObject {
     @Published var selection: SidebarSelection? = .compose
     @Published var address = ""
     @Published var options = ScanOptions()
+    @Published private(set) var presets: [String: ScanOptions] = [:]
     @Published var search = ""
     @Published var issue: String?
     @Published private(set) var phase: Phase = .ready
@@ -271,10 +272,11 @@ final class Workspace: ObservableObject {
            let sites = try? JSONDecoder().decode([SavedSite].self, from: data) {
             self.sites = sites
         }
-        if let data = defaults.data(forKey: "DefaultOptions"),
-           let options = try? JSONDecoder().decode(ScanOptions.self, from: data) {
-            self.options = options
+        if let data = defaults.data(forKey: "ScanPresets"),
+           let saved = try? JSONDecoder().decode([String: ScanOptions].self, from: data) {
+            presets = saved
         }
+        options = lastOptions
     }
 
     var selectedReport: ReportRecord? {
@@ -321,6 +323,36 @@ final class Workspace: ObservableObject {
         return ScanOptions()
     }
 
+    var lastOptions: ScanOptions {
+        if let data = defaults.data(forKey: "LastScanOptions"),
+           let saved = try? JSONDecoder().decode(ScanOptions.self, from: data) { return saved }
+        return defaultOptions
+    }
+
+    func canSavePreset(_ raw: String) -> Bool {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let used = Array(presets.keys) + ["Scan Defaults", "Last Scan", "Custom"]
+        return !name.isEmpty && name.count <= 64 &&
+            !used.contains { $0.localizedCaseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    func savePreset(_ raw: String) {
+        guard canSavePreset(raw) else { return }
+        presets[raw.trimmingCharacters(in: .whitespacesAndNewlines)] = options
+        persistPresets()
+    }
+
+    func deletePreset(_ name: String) {
+        presets.removeValue(forKey: name)
+        persistPresets()
+    }
+
+    private func persistPresets() {
+        if let data = try? JSONEncoder().encode(presets) {
+            defaults.set(data, forKey: "ScanPresets")
+        }
+    }
+
     func setDefaultOptions(_ value: ScanOptions) {
         if let encoded = try? JSONEncoder().encode(value) {
             defaults.set(encoded, forKey: "DefaultOptions")
@@ -340,7 +372,7 @@ final class Workspace: ObservableObject {
 
     func newScan(address: String = "") {
         self.address = address
-        options = defaultOptions
+        options = lastOptions
         selection = .compose
     }
 
@@ -465,7 +497,13 @@ final class Workspace: ObservableObject {
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
             let startingSelection = selection
-            if !scheduled { completedInBackground = nil }
+            if !scheduled {
+                completedInBackground = nil
+                self.options = options
+                if let data = try? JSONEncoder().encode(options) {
+                    defaults.set(data, forKey: "LastScanOptions")
+                }
+            }
             scanTarget = target
             updateProgress(ScanProgress(stage: "preparing"))
             let failure: ((Error) -> Void)? = scheduled ? { [weak self] error in

@@ -83,6 +83,9 @@ struct MacSmoke {
         try FileManager.default.removeItem(at: fixtures)
         defaults.removeObject(forKey: "BrowserPath")
 
+        workspace.options.pageBudget = 57
+        workspace.savePreset("  Review  ")
+        try check(!workspace.canSavePreset("review") && !workspace.canSavePreset(" "), "Invalid preset name")
         workspace.address = target
         workspace.saveSite(name: "Fixture")
         try check(workspace.sites.count == 1, "Saved site did not persist")
@@ -175,6 +178,11 @@ struct MacSmoke {
 
         let reopened = Workspace(disk: ReportDisk(root: root), defaults: defaults, engineOverride: engine)
         await reopened.load()
+        reopened.newScan()
+        try check(reopened.options.pageBudget == 57 && reopened.presets["Review"] == reopened.options,
+                  "Manual scan preferences or named preset lost")
+        reopened.deletePreset("Review")
+        try check(reopened.presets.isEmpty && reopened.options.pageBudget == 57, "Deleting a preset changed settings")
         try check(reopened.records.count == 3 && reopened.sites.count == 1, "History or saved site not restored")
         try check(reopened.sites[0].schedule == workspace.sites[0].schedule, "Schedule was not persisted")
         try check(reopened.records.first(where: { $0.id == recent.id })?.metadata.note == "Saved observation",
