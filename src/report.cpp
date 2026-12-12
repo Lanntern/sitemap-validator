@@ -500,6 +500,14 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
  }
 }
 @media print{.filters,.jump,#copy-agent,.priority{display:none}.dial b{color:inherit}}
+.asset-link{display:flex;align-items:center;gap:.65rem}
+.asset-link a{min-width:0;overflow-wrap:anywhere}
+.asset-link img,.asset-popover{border-radius:.6rem;background-color:Canvas;background-image:repeating-conic-gradient(var(--line) 0 25%,transparent 0 50%);background-size:16px 16px}
+.asset-link img{width:40px;height:40px;flex:none;object-fit:contain;cursor:zoom-in}
+.asset-popover{position:fixed;z-index:10;pointer-events:none;padding:8px;box-shadow:0 6px 32px #0004;border:1px solid var(--line);width:min(20rem,80vw);height:min(15rem,36vh);box-sizing:border-box}
+.asset-popover img{display:block;width:100%;height:100%;object-fit:contain}
+@media(prefers-reduced-motion:no-preference){.asset-popover{animation:enter .14s ease-out}}
+@media print{.asset-popover{display:none}}
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
         << escape(report.target) << "</code></p><p><span class=badge>" << report.discovered << " unique URLs</span> <span class=badge>"
@@ -513,6 +521,52 @@ fill=none stroke=currentColor stroke-width=2><rect x=8 y=8 width=12 height=13 rx
 Copy Findings for Agent</button> <span id=copy-status role=status></span></p><textarea id=agent-findings hidden readonly
 aria-label="Findings for an agent">)HTML" << escape(agent_findings(report)) << R"HTML(</textarea>
 <script nonce=")HTML" << nonce << R"HTML(">
+document.addEventListener('DOMContentLoaded', () => {
+    const panel = document.createElement('div');
+    panel.className = 'asset-popover';
+    panel.hidden = true;
+    panel.setAttribute('aria-hidden', 'true');
+    const image = document.createElement('img');
+    image.alt = '';
+    panel.append(image);
+    document.body.append(panel);
+    let current;
+    function hide() {
+        panel.hidden = true;
+        current = null;
+        image.removeAttribute('src');
+    }
+    function show(item) {
+        const thumb = item.querySelector('img');
+        if (thumb.hidden || current === item) return;
+        current = item;
+        image.src = thumb.src;
+        panel.hidden = false;
+        const rect = item.getBoundingClientRect();
+        const width = panel.offsetWidth, height = panel.offsetHeight;
+        const x = Math.min(innerWidth - width - 12, Math.max(12, rect.left));
+        const y = rect.bottom + height + 12 <= innerHeight ? rect.bottom + 8 : rect.top - height - 8;
+        panel.style.left = x + 'px';
+        panel.style.top = Math.max(8, y) + 'px';
+    }
+    for (const item of document.querySelectorAll('.asset-link')) {
+        const thumb = item.querySelector('img');
+        const unavailable = () => {
+            thumb.hidden = true;
+            if (current === item) hide();
+        };
+        thumb.addEventListener('error', unavailable);
+        if (thumb.complete && !thumb.naturalWidth) unavailable();
+        item.addEventListener('pointerenter', event => { if (event.pointerType !== 'touch') show(item); });
+        item.addEventListener('pointerleave', () => { if (current === item) hide(); });
+        item.addEventListener('focusin', () => show(item));
+        item.addEventListener('focusout', () => { if (current === item) hide(); });
+        thumb.addEventListener('click', () => current === item ? hide() : show(item));
+    }
+    document.addEventListener('keydown', event => { if (event.key === 'Escape') hide(); });
+    document.addEventListener('scroll', () => { if (current) hide(); }, true);
+    window.addEventListener('resize', hide);
+});
 function showControls() {
     const panel = document.getElementById('controls');
     if (panel && location.hash === '#controls') panel.open = true;
@@ -786,14 +840,36 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         if (!setup["assets"].empty()) {
             out << "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Purpose</th><th>Detected format</th>"
                    "<th>Detected sizes</th><th>Result</th></tr></thead><tbody>";
+            static const std::map<string, string> types{
+                {"PNG", "png"}, {"ICO", "x-icon"}, {"JPEG", "jpeg"}, {"WebP", "webp"}, {"GIF", "gif"}
+            };
+            std::map<string, string> previews;
+            size_t remaining = 3 * 1024 * 1024;
+            for (const auto& row : setup["assets"]) {
+                const auto type = types.find(row["format"].asString());
+                if (type == types.end()) continue;
+                const auto& data = row[type->first == "PNG" ? "preview_png" : "preview_base64"];
+                if (!data.isString()) continue;
+                const auto encoded = data.asString();
+                if (encoded.empty() || encoded.size() > 700'000 || encoded.size() > remaining ||
+                    encoded.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") != string::npos)
+                    continue;
+                previews.emplace(row["url"].asString(), "data:image/" + type->second + ";base64," + encoded);
+                remaining -= encoded.size();
+            }
+            size_t embedded = 0;
             for (const auto& row : setup["assets"]) {
                 out << "<tr><td>";
-                const auto preview = row["preview_png"].asString();
-                if (!preview.empty() && preview.size() <= 20'000 &&
-                    preview.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == string::npos)
-                    out << "<img width=32 height=32 alt=\"\" loading=lazy style=\"object-fit:contain;vertical-align:middle;margin-right:.5rem\""
-                           " src=\"data:image/png;base64," << preview << "\">";
-                report_url(out, row["url"].asString(), origin);
+                const auto url = row["url"].asString();
+                const auto preview = previews.find(url);
+                const bool available = preview != previews.end() && embedded + preview->second.size() <= 4 * 1024 * 1024;
+                if (available) {
+                    out << "<div class=asset-link><img width=40 height=40 alt='' loading=lazy decoding=async src='"
+                        << preview->second << "'>";
+                    embedded += preview->second.size();
+                }
+                report_url(out, url, origin);
+                if (available) out << "</div>";
                 out << "</td><td>" << escape(row["role"].asString());
                 if (row["media"].isString()) out << "<br>" << escape(row["media"].asString());
                 if (row["purpose"].isString()) out << "<br>" << escape(row["purpose"].asString());

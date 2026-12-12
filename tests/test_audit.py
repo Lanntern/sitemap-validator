@@ -1,3 +1,4 @@
+import base64
 import binascii
 import gzip
 import json
@@ -172,7 +173,7 @@ A brief introduction.
 <link rel="icon" href="/dark-icon.svg" sizes="any" media="(prefers-color-scheme: dark)">
 <link rel="apple-touch-icon" href="/touch-180.png" sizes="180x180">
 <link rel="manifest" href="/test.webmanifest">
-<meta property="og:image" content="/wide-512.png"></head><body>Site</body></html>"""
+<meta property="og:image" content="/social.jpg?v=abc"></head><body>Site</body></html>"""
         elif self.path == "/test.webmanifest":
             content_type = "application/manifest+json"
             body = json.dumps({"name": "Fixture", "short_name": "Test", "description": "A test app",
@@ -183,6 +184,9 @@ A brief introduction.
             dimension = {"/touch-180.png": 180, "/icon-192.png": 192, "/wide-512.png": 512, "/favicon.ico": 16}[self.path]
             content_type = "image/png"
             body = fixture_png(dimension, dimension)
+        elif self.path == "/social.jpg?v=abc":
+            content_type = "image/jpeg"
+            body = base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAGAAwDAREAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAYI/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AjS7ZUAf/2Q==")
         elif self.path == "/browser-icon.ico":
             content_type = "image/x-icon"
             image = fixture_png(16, 16)
@@ -663,13 +667,51 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(setup["manifest"]["icon_192"])
             self.assertTrue(setup["manifest"]["icon_512"])
             formats = {item["url"].rsplit("/", 1)[-1]: item["format"] for item in setup["assets"] if "format" in item}
-            self.assertEqual({"browser-icon.ico": "ICO", "dark-icon.svg": "SVG", "favicon.ico": "PNG",
+            self.assertEqual({"social.jpg?v=abc": "JPEG", "browser-icon.ico": "ICO", "dark-icon.svg": "SVG", "favicon.ico": "PNG",
                               "touch-180.png": "PNG", "icon-192.png": "PNG", "wide-512.png": "PNG"}, formats)
             self.assertTrue(any(x["code"] == "setup.favicon_ico_format" for x in report["findings"]))
             page = html.read_text(encoding="utf-8")
             self.assertIn("Site setup", page)
             self.assertIn("data:image/png;base64,", page)
+            self.assertIn("data:image/x-icon;base64,", page)
+            self.assertIn("data:image/jpeg;base64,", page)
+            self.assertIn('href="' + self.base + '/social.jpg?v=abc"', page)
+            self.assertNotIn("data:image/svg+xml;base64,", page)
+            self.assertIn("class=asset-link", page)
+            self.assertIn("pointerenter", page)
+            self.assertIn("focusin", page)
+            self.assertIn("event.key === 'Escape'", page)
+            self.assertEqual(1, sum("preview_png" in row for row in setup["assets"]
+                                    if row["url"].endswith("/wide-512.png")))
             self.assertIn("(prefers-color-scheme: dark)", page)
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for preview interaction")
+    def test_asset_preview_hover_focus_and_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "preview.html"
+            self.audit("--html", str(html), "--fail-on", "never", target="/setup")
+            page = html.read_text(encoding="utf-8")
+            nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", page)[1]
+            probe = """<script nonce="NONCE">
+            window.addEventListener('load', () => {
+                const item = document.querySelector('.asset-link');
+                const panel = document.querySelector('.asset-popover');
+                item.dispatchEvent(new PointerEvent('pointerenter', {pointerType:'mouse'}));
+                if (!panel.offsetWidth || panel.querySelector('img').src !== item.querySelector('img').src) return;
+                item.dispatchEvent(new PointerEvent('pointerleave'));
+                if (!panel.hidden) return;
+                item.querySelector('a').focus({preventScroll:true});
+                if (panel.hidden) return;
+                document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
+                if (panel.hidden) document.body.dataset.previewResult = 'pass';
+            });
+            </script>""".replace("NONCE", nonce)
+            html.write_text(page.replace("</main>", probe + "</main>"), encoding="utf-8")
+            result = subprocess.run([os.environ["SITE_AUDIT_CHROME"], "--headless", "--no-first-run",
+                                     "--disable-background-networking", "--disable-extensions",
+                                     "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri()],
+                                    capture_output=True, text=True, timeout=30, check=True)
+            self.assertIn('data-preview-result="pass"', result.stdout[:20000])
 
     def test_delivery_lint_distinguishes_report_only_csp_and_revalidation(self):
         with tempfile.TemporaryDirectory() as tmp:
