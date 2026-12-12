@@ -5,9 +5,11 @@
 #endif
 #include <cstdint>
 #include <cstdlib>
+#include <cctype>
 
 #include <fstream>
 #include <stdexcept>
+#include <utility>
 
 Value Finding::json() const {
     Value value;
@@ -26,6 +28,60 @@ void Report::add(string severity, string code, string url, string message, strin
                  string fix, Value evidence) {
     findings.push_back({std::move(severity), std::move(code), std::move(url), std::move(message),
                         std::move(sitemap), std::move(fix), line, std::move(evidence)});
+}
+
+bool is_asset_cache_finding(std::string_view code) {
+    return code == "cache.asset_not_fresh" || code == "cache.asset_short_ttl" ||
+           code == "cache.long_ttl_unversioned" || code == "cache.versioned_without_immutable";
+}
+
+void Report::coalesce_cache_findings() {
+    using Key = std::pair<string, string>;
+    struct AssetFinding {
+        size_t index;
+        std::set<string> pages;
+    };
+    std::map<Key, AssetFinding> assets;
+    std::vector<Finding> unique;
+    unique.reserve(findings.size());
+    for (auto& issue : findings) {
+        if (!is_asset_cache_finding(issue.code)) {
+            unique.push_back(std::move(issue));
+            continue;
+        }
+        auto [entry, added] = assets.try_emplace({issue.code, issue.url}, AssetFinding{unique.size(), {}});
+        if (issue.evidence.isObject()) {
+            const auto& pages = std::as_const(issue.evidence)["observed_on"];
+            if (pages.isArray()) for (const auto& page : pages) {
+                if (page.isString()) entry->second.pages.insert(page.asString());
+            }
+        }
+        if (added) {
+            unique.push_back(std::move(issue));
+        } else {
+            auto& first = unique[entry->second.index];
+            if (issue.severity == "error" && first.severity != "error") first = std::move(issue);
+        }
+    }
+
+    // Earlier reports retained the page URL only in their per-page asset observations.
+    for (const auto& page : browsers) {
+        if (!page.isObject() || !page["requested_url"].isString() || !page["quality"].isObject()) continue;
+        const auto& cache = page["quality"]["cache"];
+        if (!cache.isObject() || !cache["assets"].isArray()) continue;
+        for (const auto& asset : cache["assets"]) if (asset.isObject() && asset["finding"].isString() && asset["url"].isString()) {
+            auto match = assets.find({asset["finding"].asString(), asset["url"].asString()});
+            if (match != assets.end()) match->second.pages.insert(page["requested_url"].asString());
+        }
+    }
+    for (const auto& [key, entry] : assets) {
+        if (entry.pages.empty()) continue;
+        auto& evidence = unique[entry.index].evidence;
+        if (!evidence.isObject()) evidence = Value(Json::objectValue);
+        evidence["observed_on"] = Value(Json::arrayValue);
+        for (const auto& page : entry.pages) evidence["observed_on"].append(page);
+    }
+    findings = std::move(unique);
 }
 
 Value Report::json() const {
@@ -111,15 +167,98 @@ std::string_view next_step(const Finding& issue) {
     return "Check the affected URL and the available evidence, then rerun the same scan after making a change.";
 }
 
-void report_url(std::ostream& out, std::string_view url) {
+string visible_address(std::string_view url, const string& origin) {
+    if (!origin.empty() && (url.starts_with("https://") || url.starts_with("http://"))) {
+        const auto parsed = parse_url(string(url));
+        if (parsed && parsed->origin == origin) return parsed->absolute.substr(origin.size());
+    }
+    return string(url);
+}
+
+void report_url(std::ostream& out, std::string_view url, const string& origin = {}) {
+    const auto text = visible_address(url, origin);
     if (url.starts_with("https://") || url.starts_with("http://"))
-        out << "<a rel=noreferrer href=\"" << escape(url) << "\"><code>" << escape(url) << "</code></a>";
-    else out << "<code>" << escape(url) << "</code>";
+        out << "<a rel=noreferrer href=\"" << escape(url) << "\"><code>" << escape(text) << "</code></a>";
+    else out << "<code>" << escape(text) << "</code>";
+}
+
+string evidence_label(const string& key) {
+    static const std::map<string, string> labels{
+        {"attempted", "URLs checked"}, {"crawl_complete", "Crawl status"}, {"expected_urls", "URLs expected"},
+        {"reached_urls", "URLs reached"}, {"remaining", "URLs remaining"}, {"url", "URL"}, {"status", "HTTP status"},
+        {"help_url", "Rule guidance"}, {"id", "Rule"}, {"html", "Element HTML"}, {"nodes", "Affected elements"},
+        {"observed_on", "Observed on"}, {"resource_url", "Resource URL"}, {"source_url", "Source URL"},
+        {"freshness_seconds", "Freshness lifetime"}, {"remaining_freshness_seconds", "Freshness remaining"},
+        {"etag", "ETag"}, {"cache-control", "Cache-Control"}, {"selector", "Element selector"}
+    };
+    if (auto match = labels.find(key); match != labels.end()) return match->second;
+    string label;
+    size_t i = 0;
+    while (i < key.size()) {
+        auto end = key.find_first_of("_-", i);
+        const auto word = key.substr(i, end == string::npos ? end : end - i);
+        if (!word.empty()) {
+            if (!label.empty()) label += ' ';
+            if (word == "url" || word == "urls" || word == "http" || word == "xml" ||
+                word == "csp" || word == "ttl" || word == "html" || word == "ip" || word == "wcag") {
+                for (unsigned char ch : word) label += static_cast<char>(std::toupper(ch));
+                if (word == "urls") label.back() = 's';
+            } else {
+                label += word;
+            }
+        }
+        if (end == string::npos) break;
+        i = end + 1;
+    }
+    if (!label.empty()) label[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(label[0])));
+    return label;
+}
+
+void readable_evidence(std::ostream& out, const Value& value, const string& origin,
+                       std::string_view key = {}, unsigned depth = 0) {
+    if (depth >= 12) { out << "More detail in the portable report"; return; }
+    if (value.isObject()) {
+        out << "<dl class=evidence-fields>";
+        for (const auto& name : value.getMemberNames()) {
+            const auto& child = value[name];
+            if (child.isNull() || ((child.isArray() || child.isObject()) && child.empty()) ||
+                (child.isString() && child.asString().empty())) continue;
+            out << "<dt>" << escape(evidence_label(name)) << "</dt><dd>";
+            readable_evidence(out, child, origin, name, depth + 1);
+            out << "</dd>";
+        }
+        out << "</dl>";
+    } else if (value.isArray()) {
+        if (value.empty()) { out << "None"; return; }
+        out << "<ul class=evidence-items>";
+        for (const auto& child : value) {
+            out << "<li>";
+            readable_evidence(out, child, origin, key, depth + 1);
+            out << "</li>";
+        }
+        out << "</ul>";
+    } else if (value.isBool()) {
+        if (key == "crawl_complete") out << (value.asBool() ? "Complete" : "Incomplete");
+        else out << (value.asBool() ? "Yes" : "No");
+    } else if (value.isString()) {
+        const auto raw = value.asString();
+        if (raw.starts_with("https://") || raw.starts_with("http://")) report_url(out, raw, origin);
+        else if (key == "html" || raw.find('\n') != string::npos) out << "<pre>" << escape(raw) << "</pre>";
+        else out << escape(raw);
+    } else if (value.isNumeric()) {
+        out << value.asString();
+        if (key.ends_with("_seconds")) out << " s";
+        if (key.ends_with("_ms")) out << " ms";
+    } else {
+        out << "Unavailable";
+    }
 }
 
 }
 
 void write_html(const std::filesystem::path& path, const Report& report) {
+    const auto target = parse_url(report.target);
+    const auto origin = target ? target->origin : string();
     std::ofstream out(path);
     out.exceptions(std::ios::badbit | std::ios::failbit);
     out << R"HTML(<!doctype html>
@@ -150,6 +289,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .finding-meta{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.3rem .8rem}
 .finding-meta dt{font-weight:600}.finding-meta dd{margin:0;overflow-wrap:anywhere}
 .evidence{margin:.5rem 0 0;padding:.4rem 0;border:0}
+.evidence-fields{display:grid;grid-template-columns:fit-content(14rem) minmax(0,1fr);gap:.25rem .75rem;margin:.5rem 0}
+.evidence-fields dt{font-weight:600;overflow-wrap:anywhere}
+.evidence-fields dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.evidence-fields dd pre{margin:0}
+.evidence-items{margin:.3rem 0;padding-left:1.2rem}
+@media (max-width:38rem){.evidence-fields{grid-template-columns:minmax(0,1fr)}.evidence-fields dd{margin-bottom:.35rem}}
 :target{scroll-margin-block:1rem}
 
 </style>
@@ -187,7 +332,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                 const auto& issue = report.findings[i];
                 out << "<li><a href=\"#finding-" << i << "\">" << escape(issue.message) << "</a>"
                     << " <span class=muted>" << escape(issue.severity) << "</span>"
-                    << "<br><code>" << escape(issue.url) << "</code></li>";
+                    << "<br><code>" << escape(visible_address(issue.url, origin)) << "</code></li>";
             }
             out << "</ul>";
         }
@@ -204,7 +349,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             quality_visible = true;
         }
         out << "<section><h3>";
-        report_url(out, page["requested_url"].asString());
+        report_url(out, page["requested_url"].asString(), origin);
         out << "</h3><dl class=finding-meta>";
         for (const auto& [key, label] : std::map<string,string>{
             {"lab", "Lab performance"}, {"cache", "Asset caching"}, {"accessibility", "Automated accessibility"}}) {
@@ -227,7 +372,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                    "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Cache-Control</th><th>TTL</th></tr></thead><tbody>";
             for (const auto& asset : assets) {
                 out << "<tr><td>";
-                report_url(out, asset["url"].asString());
+                report_url(out, asset["url"].asString(), origin);
                 out << "</td><td><code>" << escape(asset["headers"]["cache-control"].asString())
                     << "</code></td><td>";
                 if (asset["freshness_seconds"].isNumeric()) out << asset["freshness_seconds"].asUInt() << " s";
@@ -241,34 +386,36 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
     out << "<h2>Sitemaps</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
            "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th><th scope=col>Parent</th></tr></thead><tbody>";
     for (const auto& sitemap : report.sitemaps) {
-        out << "<tr><td><code>" << escape(sitemap["url"].asString()) << "</code></td>";
+        out << "<tr><td>";
+        report_url(out, sitemap["url"].asString(), origin);
+        out << "</td>";
         for (const auto* key : {"entries", "lastmod_valid", "lastmod_missing", "status"}) {
             out << "<td>" << (sitemap.isMember(key) ? escape(sitemap[key].asString()) : "—") << "</td>";
         }
-        out << "<td><code>" << escape(sitemap["discovered_from"].asString()) << "</code></td></tr>";
+        out << "<td><code>" << escape(visible_address(sitemap["discovered_from"].asString(), origin)) << "</code></td></tr>";
     }
     out << "</tbody></table></div>";
     if (!report.crawl_files.empty()) {
         out << "<h2>Crawler and agent files</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th>"
                "<th scope=col>HTTP</th><th scope=col>Bytes</th><th scope=col>Links checked</th></tr></thead><tbody>";
         for (const auto& file : report.crawl_files) {
-            out << "<tr><td><code>" << escape(file["url"].asString()) << "</code></td><td>"
-                << escape(file["status"].asString()) << "</td><td>" << escape(file["bytes"].asString()) << "</td><td>"
+            out << "<tr><td>";
+            report_url(out, file["url"].asString(), origin);
+            out << "</td><td>" << escape(file["status"].asString()) << "</td><td>" << escape(file["bytes"].asString()) << "</td><td>"
                 << (file.isMember("checked_links") ? escape(file["checked_links"].asString()) : "—") << "</td></tr>";
         }
         out << "</tbody></table></div>";
     }
     if (!report.diagnostics.isNull()) {
-        Json::StreamWriterBuilder readable;
-        readable["indentation"] = "  ";
         out << "<h2>Diagnostics</h2>";
         const std::map<string, string> labels{{"fetch_probes", "Fetch observations"}, {"discovery", "Link crawl"},
             {"migration", "Site comparison"}, {"search_console", "Search Console"}, {"crawler_log", "Crawler logs"},
             {"extension_assets", "Media checks"}};
         for (const auto& [key, label] : labels) {
             if (!report.diagnostics.isMember(key)) continue;
-            out << "<details><summary>" << label << "</summary><pre>"
-                << escape(Json::writeString(readable, report.diagnostics[key])) << "</pre></details>";
+            out << "<details><summary>" << label << "</summary>";
+            readable_evidence(out, report.diagnostics[key], origin);
+            out << "</details>";
         }
     }
     if (!report.baseline.isNull()) {
@@ -281,7 +428,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             out << "<details><summary>" << state << "</summary><ul>";
             for (const auto& finding : report.baseline[state]) {
                 out << "<li><code>" << escape(finding["code"].asString()) << "</code> "
-                    << escape(finding["url"].asString()) << "</li>";
+                    << escape(visible_address(finding["url"].asString(), origin)) << "</li>";
             }
             out << "</ul></details>";
         }
@@ -291,7 +438,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                 << " added · " << delta["absent"].size() << " absent from current inventory · "
                 << delta["date_changes"].asUInt() << " changed dates</p><ul>";
             for (const auto* status : {"added", "absent"}) for (const auto& row : delta[status])
-                out << "<li>" << status << " <code>" << escape(row["url"].asString()) << "</code></li>";
+                out << "<li>" << status << " <code>" << escape(visible_address(row["url"].asString(), origin)) << "</code></li>";
             out << "</ul></details>";
         }
     }
@@ -320,8 +467,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         out << "</ul></details>";
     }
     out << "<p role=status id=count>" << report.findings.size() << " findings</p><section id=findings>";
-    Json::StreamWriterBuilder writer;
-    writer["indentation"] = "  ";
     for (size_t i = 0; i < report.findings.size(); ++i) {
         const auto& issue = report.findings[i];
         out << "<details id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
@@ -332,13 +477,26 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
                 << "</span> ";
         }
         out << escape(issue.message) << "</summary><dl class=finding-meta><dt>Affected URL</dt><dd>";
-        report_url(out, issue.url);
+        report_url(out, issue.url, origin);
         out << "</dd><dt>Rule</dt><dd><code>" << escape(issue.code) << "</code></dd>";
         if (!issue.sitemap.empty()) {
             out << "<dt>Source</dt><dd>";
-            report_url(out, issue.sitemap);
+            report_url(out, issue.sitemap, origin);
             if (issue.line) out << " · Line " << issue.line;
             out << "</dd>";
+        }
+        const bool cache_pages = is_asset_cache_finding(issue.code) && issue.evidence.isObject() &&
+                                 issue.evidence["observed_on"].isArray();
+        if (cache_pages) {
+            const auto& pages = issue.evidence["observed_on"];
+            if (!pages.empty()) {
+                out << "<dt>Observed on</dt><dd>";
+                for (Json::ArrayIndex page = 0; page < pages.size(); ++page) {
+                    if (page) out << ", ";
+                    report_url(out, pages[page].asString(), origin);
+                }
+                out << "</dd>";
+            }
         }
         out << "</dl><p><strong>What to do</strong><br>" << escape(next_step(issue)) << "</p>";
         if (issue.code.starts_with("a11y.") && issue.evidence.isObject() && issue.evidence["help_url"].isString()) {
@@ -346,8 +504,17 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
             report_url(out, issue.evidence["help_url"].asString());
             out << "</p>";
         }
-        if (!issue.evidence.empty()) out << "<details class=evidence><summary>Technical evidence</summary><pre>"
-                                         << escape(Json::writeString(writer, issue.evidence)) << "</pre></details>";
+        auto evidence = issue.evidence;
+        if (cache_pages) {
+            evidence.removeMember("observed_on");
+            evidence.removeMember("url");
+            evidence.removeMember("finding");
+        }
+        if (!evidence.empty()) {
+            out << "<details class=evidence><summary>Technical evidence</summary>";
+            readable_evidence(out, evidence, origin);
+            out << "</details>";
+        }
         out << "</details>";
     }
     out << R"HTML(</section></main>
@@ -507,5 +674,6 @@ Report report_from_json(const Value& value) {
                    finding["fix"].asString(), finding["evidence"]);
     }
     for (const auto& url : value["unverified_urls"]) report.incomplete_urls.insert(url.asString());
+    report.coalesce_cache_findings();
     return report;
 }

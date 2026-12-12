@@ -48,10 +48,13 @@ struct Report {
     void add(string severity, string code, string url, string message,
              string sitemap = {}, unsigned line = 0, string fix = {},
              Value evidence = Value(Json::objectValue));
+    void coalesce_cache_findings();
     Value json() const;
     bool failed(const string& threshold, bool new_only = false) const;
     void compare(const Value& previous);
 };
+
+bool is_asset_cache_finding(std::string_view code);
 
 struct Options {
     unsigned max_sitemaps = 50, max_pages = 100, jobs = 4, timeout = 15, browser_wait = 750;

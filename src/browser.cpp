@@ -135,7 +135,7 @@ public:
             "--enable-automation", "--remote-debugging-pipe",
 #ifdef __APPLE__
             // Branded builds can register or install an updater during an automated run.
-            "--disable-updater-scheduler", "--disable-component-update",
+            "--disable-updater-scheduler", "--disable-component-update", "--disable-default-apps", "--disable-sync",
 #endif
             "--user-data-dir=" + profile.path.string(), "about:blank"};
         std::vector<char*> argv;

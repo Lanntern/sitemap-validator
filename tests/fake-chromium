@@ -3,10 +3,13 @@
 import json
 import os
 import sys
+from urllib.parse import urljoin
 
 if sys.platform == "darwin":
     assert "--disable-updater-scheduler" in sys.argv
     assert "--disable-component-update" in sys.argv
+    assert "--disable-default-apps" in sys.argv
+    assert "--disable-sync" in sys.argv
 
 incoming = os.fdopen(3, "rb", buffering=0)
 outgoing = os.fdopen(4, "wb", buffering=0)
@@ -66,7 +69,7 @@ while packet := incoming.read(1):
                                      ("/mutable.js", "max-age=31536000,immutable"),
                                      ("/asset.0123abcd.js", "max-age=31536000,immutable")]:
                 event("Network.responseReceived", {"type": "Script", "response": {
-                    "url": address + resource, "status": 200, "headers": {"Cache-Control": policy}
+                    "url": urljoin(address, resource), "status": 200, "headers": {"Cache-Control": policy}
                 }})
         event("Page.loadEventFired", {})
     if method == "Runtime.evaluate":

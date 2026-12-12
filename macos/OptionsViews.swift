@@ -22,7 +22,7 @@ struct AuditOptionsView: View {
             if options.mode.supportsBrowser {
                 Toggle("Browser checks", isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
-                            "Choose an installed Chromium-based browser in Settings.")
+                            "Choose Chrome for Testing or chrome-headless-shell in Settings.")
                 Toggle("Strict page audit", isOn: Binding(
                     get: { options.strictQuality ?? false },
                     set: { options.strictQuality = $0 ? true : nil }
@@ -41,7 +41,7 @@ struct AuditOptionsView: View {
                     fileRow("Typo dictionary", $options.typoDictionary, types: [.plainText])
                 }
                 if (options.browser || options.strictQuality == true) && !browserAvailable {
-                    Text("Choose a browser in Settings to use this option.").foregroundStyle(.secondary)
+                    Text("Select a testing browser in Settings → General.").foregroundStyle(.secondary)
                 }
             }
         }
@@ -149,6 +149,7 @@ struct ApplicationSettings: View {
     @State private var tokenStored = false
     @State private var tokenStatus: String?
     @State private var requestingNotifications = false
+    @State private var browserSelectionError: String?
 
     init(workspace: Workspace) {
         self.workspace = workspace
@@ -159,15 +160,29 @@ struct ApplicationSettings: View {
         TabView {
             Form {
                 Section("Browser") {
-                    LabeledContent("Chromium browser") {
+                    LabeledContent("Testing browser") {
                         Text(workspace.configuredBrowser()?.lastPathComponent ?? "Unavailable")
                             .foregroundStyle(.secondary)
                     }
                     HStack {
                         Button("Choose Browser…", action: selectBrowser)
-                        if !browserPath.isEmpty { Button("Use Automatic Detection") { browserPath = "" } }
+                        if !browserPath.isEmpty {
+                            Button("Use Automatic Detection") {
+                                browserPath = ""
+                                browserSelectionError = nil
+                            }
+                        }
                     }
-                    if !browserPath.isEmpty { Text(browserPath).lineLimit(2).foregroundStyle(.secondary) }
+                    if let browserSelectionError {
+                        Text(browserSelectionError).foregroundStyle(.secondary)
+                    } else if !browserPath.isEmpty && workspace.configuredBrowser() == nil {
+                        Text("Choose a testing browser to replace the previous browser selection.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if workspace.configuredBrowser() == nil,
+                       let address = URL(string: "https://googlechromelabs.github.io/chrome-for-testing/") {
+                        Link("Download Chrome for Testing", destination: address)
+                    }
                 }
                 Section("Notifications") {
                     Toggle("Notify when a background scan finishes", isOn: Binding(
@@ -236,11 +251,12 @@ struct ApplicationSettings: View {
         panel.prompt = "Choose"
         panel.begin { result in
             guard result == .OK, let url = panel.url else { return }
-            if let bundle = Bundle(url: url), let executable = bundle.executableURL {
-                browserPath = executable.path
-            } else {
-                browserPath = url.path
+            guard let executable = Workspace.testingBrowserExecutable(at: url) else {
+                browserSelectionError = "Choose Chrome for Testing or chrome-headless-shell."
+                return
             }
+            browserPath = executable.path
+            browserSelectionError = nil
         }
     }
 }

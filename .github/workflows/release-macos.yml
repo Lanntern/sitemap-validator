@@ -65,12 +65,8 @@ jobs:
         run: |
           release=v2.10.1
           name="Sparkle-${release#v}.tar.xz"
-          metadata="$RUNNER_TEMP/sparkle-release.json"
           archive="$RUNNER_TEMP/$name"
-          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
-            -o "$metadata" "https://api.github.com/repos/sparkle-project/Sparkle/releases/tags/${release#v}"
-          digest=$(python3 -c 'import json, sys; a = [x["digest"] for x in json.load(open(sys.argv[1]))["assets"] if x["name"] == sys.argv[2]]; assert len(a) == 1; print(a[0].removeprefix("sha256:"))' "$metadata" "$name")
-          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          digest=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
           curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
             -o "$archive" "https://github.com/sparkle-project/Sparkle/releases/download/${release#v}/$name"
           echo "$digest  $archive" | shasum -a 256 -c

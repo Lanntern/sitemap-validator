@@ -767,15 +767,37 @@ final class Workspace: ObservableObject {
         exportWork = nil
     }
 
+    static func testingBrowserExecutable(at location: URL) -> URL? {
+        let path = location.standardizedFileURL.resolvingSymlinksInPath()
+        let files = FileManager.default
+        if path.lastPathComponent == "chrome-headless-shell",
+           !path.pathComponents.contains(where: { $0.lowercased().hasSuffix(".app") }),
+           (try? path.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+           files.isExecutableFile(atPath: path.path) {
+            return path
+        }
+
+        let isBundle = path.pathExtension.lowercased() == "app"
+        let bundleURL = isBundle ? path : path.deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        guard bundleURL.pathExtension.lowercased() == "app",
+              let bundle = Bundle(url: bundleURL),
+              bundle.bundleIdentifier?.lowercased() == "com.google.chrome.for.testing",
+              let executable = bundle.executableURL?.standardizedFileURL.resolvingSymlinksInPath(),
+              executable.path.hasPrefix(bundleURL.path + "/Contents/MacOS/"),
+              (isBundle || executable == path),
+              files.isExecutableFile(atPath: executable.path) else { return nil }
+        return executable
+    }
+
     func configuredBrowser() -> URL? {
         if let custom = defaults.string(forKey: "BrowserPath"), !custom.isEmpty {
-            return FileManager.default.isExecutableFile(atPath: custom) ? URL(fileURLWithPath: custom) : nil
+            return Self.testingBrowserExecutable(at: URL(fileURLWithPath: custom))
         }
-        for directory in [URL(fileURLWithPath: "/Applications"), URL.homeDirectory.appendingPathComponent("Applications")] {
-            for name in ["Google Chrome for Testing", "Chromium", "Google Chrome", "Microsoft Edge", "Brave Browser"] {
-                let url = directory.appendingPathComponent(name + ".app/Contents/MacOS/" + name)
-                if FileManager.default.isExecutableFile(atPath: url.path) { return url }
-            }
+        let directories = [URL(fileURLWithPath: "/Applications"), URL.homeDirectory.appendingPathComponent("Applications")]
+        for directory in directories {
+            let bundle = directory.appendingPathComponent("Google Chrome for Testing.app", isDirectory: true)
+            if let browser = Self.testingBrowserExecutable(at: bundle) { return browser }
         }
         return nil
     }
