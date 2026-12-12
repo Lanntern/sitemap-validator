@@ -29,6 +29,11 @@ struct AuditOptionsView: View {
                 ))
                 .help("Measure browser performance, inspect cache headers, run axe, and check visible copy.")
                 if options.strictQuality == true {
+                    let pages = Binding(
+                        get: { options.qualityPages ?? 3 },
+                        set: { options.qualityPages = $0 == 3 ? nil : $0 }
+                    )
+                    Stepper("Browser pages: \(pages.wrappedValue)", value: pages, in: 1...20)
                     Toggle("Test interactions and repeat visits", isOn: Binding(
                         get: { options.browserScenarios == true },
                         set: { options.browserScenarios = $0 ? true : nil }
@@ -51,7 +56,8 @@ struct AuditOptionsView: View {
                             Text($0).tag($0)
                         }
                     }
-                    fileRow("Typo dictionary", $options.typoDictionary, types: [.plainText])
+                    fileRow("Extra typo dictionary", $options.typoDictionary, types: [.plainText])
+                    Text("Spelling uses macOS dictionaries automatically.").font(.caption).foregroundStyle(.secondary)
                     fileRow("Editorial style", $options.copyStyle, types: [.json])
                 }
                 if (options.browser || options.strictQuality == true) && !browserAvailable {
@@ -66,6 +72,20 @@ struct AuditOptionsView: View {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { advanced = value }
             }) {
                 if options.mode.supportsBrowser {
+                    Picker("Google PageSpeed", selection: Binding(
+                        get: { options.pageSpeed ?? "" },
+                        set: { options.pageSpeed = $0.isEmpty ? nil : $0 }
+                    )) {
+                        Text("Off").tag("")
+                        Text("Mobile").tag("mobile")
+                        Text("Desktop").tag("desktop")
+                        Text("Mobile and desktop").tag("both")
+                    }
+                    .help("Sends up to three public page URLs to Google for Lighthouse scoring.")
+                    Toggle("Audit security and cache headers", isOn: Binding(
+                        get: { options.deliveryHeaders == true },
+                        set: { options.deliveryHeaders = $0 ? true : nil }
+                    ))
                     Toggle("Compare fetch and delivery behavior", isOn: $options.diagnostics)
                     if options.strictQuality == true && options.browserScenarios == true {
                         Toggle("Include Chrome UX Report data", isOn: Binding(
@@ -167,6 +187,7 @@ struct AuditOptionsView: View {
 
 struct ApplicationSettings: View {
     @ObservedObject var workspace: Workspace
+    @ObservedObject var updates: AppUpdates
     @AppStorage("BrowserPath") private var browserPath = ""
     @AppStorage("NotifyWhenDone") private var notifications = false
     @State private var defaults: ScanOptions
@@ -180,8 +201,9 @@ struct ApplicationSettings: View {
     @State private var requestingNotifications = false
     @State private var browserSelectionError: String?
 
-    init(workspace: Workspace) {
+    init(workspace: Workspace, updates: AppUpdates) {
         self.workspace = workspace
+        self.updates = updates
         _defaults = State(initialValue: workspace.defaultOptions)
     }
 
@@ -295,6 +317,18 @@ struct ApplicationSettings: View {
                 keychainAction {}
                 updateCruxKey {}
             }
+            Form {
+                Button("Check for Updates…") { updates.checkNow() }
+                    .disabled(updates.checking)
+                if updates.hasSignedChannel {
+                    Toggle("Install updates automatically", isOn: $updates.automaticallyInstall)
+                }
+                if let version = updates.version {
+                    Button("Download Site Audit \(version)…") { updates.openReleases() }
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
             Form {
                 AuditOptionsView(options: $defaults, browserAvailable: workspace.configuredBrowser() != nil)
                 Button("Restore Defaults") { defaults = ScanOptions() }

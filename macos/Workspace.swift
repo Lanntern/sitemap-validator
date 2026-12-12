@@ -664,6 +664,34 @@ final class Workspace: ObservableObject {
         } catch { issue = error.localizedDescription }
     }
 
+    @Published private(set) var agentCopyID: UUID?
+
+    func copyAgentReport(_ record: ReportRecord) {
+        guard !phase.isBusy else { return }
+        agentCopyID = nil
+        let baseline = comparison?.currentID == record.id
+            ? records.first { $0.id == comparison?.previousID } : nil
+        run(.export) { [self] in
+            let stage = try disk.createTemporaryWork()
+            defer { try? FileManager.default.removeItem(at: stage) }
+            let json = try await restore(record, in: stage, name: "current.json")
+            let output = stage.appendingPathComponent("findings.txt")
+            var arguments = ["report", json.path, "--agent", output.path]
+            if let baseline {
+                let previous = try await restore(baseline, in: stage, name: "baseline.json")
+                arguments += ["--baseline", previous.path]
+            }
+            try await engine.run(arguments, in: stage, findingsAreSuccess: false)
+            let findings = try await Task.detached { try String(contentsOf: output, encoding: .utf8) }.value
+            try Task.checkCancellation()
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(findings, forType: .string) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            agentCopyID = record.id
+        }
+    }
+
     func prepareExport(_ format: ReportFormat, record: ReportRecord) {
         guard !phase.isBusy, exportCandidate == nil else { return }
         exportFormat = format

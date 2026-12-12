@@ -94,7 +94,7 @@ size_t header_callback(char* buffer, size_t size, size_t count, void* opaque) no
 }
 
 Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
-               const HttpCache& cache, long ip_family, const string& user_agent) {
+               const HttpCache& cache, long ip_family, const string& user_agent, const Response* validate) {
     Response response;
     std::set<string> visited;
     Url next = url;
@@ -105,15 +105,19 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
 
     auto entry = origins.contains(url.origin) ? read_cache(url, limit, cache) : CachedResponse{};
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> validators(nullptr, curl_slist_free_all);
-    if (entry.stored) {
-        auto tag = entry.stored->header("etag");
-        auto last_modified = entry.stored->header("last-modified");
+    const Response* stored = validate ? validate : entry.stored ? &*entry.stored : nullptr;
+    if (stored) {
+        auto tag = stored->header("etag");
+        auto last_modified = stored->header("last-modified");
         auto value = std::string_view(tag);
         if (value.starts_with("W/")) value.remove_prefix(2);
         if (value.size() >= 2 && value.front() == '"' && value.back() == '"' &&
-            value.substr(1, value.size() - 2).find('"') == value.npos) {
+            std::ranges::all_of(value.substr(1, value.size() - 2), [](unsigned char ch) {
+                return ch >= 33 && ch != 34 && ch != 127;
+            })) {
             validators.reset(curl_slist_append(nullptr, ("If-None-Match: " + tag).c_str()));
-        } else if (!last_modified.empty() && curl_getdate(last_modified.c_str(), nullptr) != -1) {
+        } else if (!last_modified.empty() && last_modified.find_first_of("\r\n") == string::npos &&
+                   curl_getdate(last_modified.c_str(), nullptr) != -1) {
             validators.reset(curl_slist_append(nullptr, ("If-Modified-Since: " + last_modified).c_str()));
         }
     }
@@ -161,7 +165,7 @@ Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout
             response.error = curl_easy_strerror(result);
             return response;
         }
-        if (response.status == 304 && response.redirects.empty() && validators && entry.stored) {
+        if (response.status == 304 && response.redirects.empty() && validators && entry.stored && !validate) {
             const bool headers_changed = update_cached_headers(*entry.stored, response);
             auto peer_ip = std::move(response.peer_ip);
             response = std::move(*entry.stored);

@@ -78,6 +78,7 @@ struct HtmlHead {
     std::vector<string> canonicals;
     std::vector<std::pair<string, string>> alternates;
     bool noindex = false, complete = false;
+    Value setup;
 };
 
 std::map<string, string> scan_attributes(std::string_view body, size_t& pos) {
@@ -115,7 +116,7 @@ std::map<string, string> scan_attributes(std::string_view body, size_t& pos) {
     return attrs;
 }
 
-HtmlHead read_head(const Response& response) {
+HtmlHead read_head(const Response& response, bool collect_setup = false) {
     HtmlHead result;
     std::string_view body(response.body);
     auto folded = lower(response.body);
@@ -167,10 +168,30 @@ HtmlHead read_head(const Response& response) {
             if (has_rel(attrs["rel"], "canonical")) result.canonicals.push_back(attrs["href"]);
             if (has_rel(attrs["rel"], "alternate") && !attrs["hreflang"].empty())
                 result.alternates.emplace_back(lower(attrs["hreflang"]), attrs["href"]);
+            if (collect_setup && result.setup["links"].size() < 60) {
+                for (const auto* role : {"icon", "apple-touch-icon", "apple-touch-icon-precomposed", "mask-icon", "manifest"}) {
+                    if (!has_rel(attrs["rel"], role)) continue;
+                    Value link;
+                    link["role"] = role;
+                    for (const auto* field : {"href", "type", "sizes", "media", "color"})
+                        if (auto match = attrs.find(field); match != attrs.end())
+                            link[field] = match->second.substr(0, 2048);
+                    result.setup["links"].append(std::move(link));
+                }
+            }
         }
         else if (name == "meta") {
             auto scope = lower(trim(attrs["name"]));
             if ((scope == "robots" || scope == "googlebot") && noindex(attrs["content"], false)) result.noindex = true;
+            if (collect_setup) {
+                if (scope.empty()) scope = lower(trim(attrs["property"]));
+                if (scope.starts_with("og:") || scope.starts_with("twitter:") || scope == "theme-color" ||
+                    scope == "description" || scope == "viewport") {
+                    auto& metadata = result.setup["metadata"];
+                    if (metadata.size() < 32 && !metadata.isMember(scope))
+                        metadata[scope] = trim(std::string_view(attrs["content"]).substr(0, 2048));
+                }
+            }
         }
     }
     result.complete = !response.truncated;
@@ -313,6 +334,14 @@ void check_indexing(const Url& url, const Response& response, const Options& opt
         finding("error", "policy.noindex", "An expected public URL carries a noindex directive.",
                 "Check whether preview indexing settings reached production.", indexing);
     page["indexing"] = std::move(indexing);
+}
+
+Value document_setup_head(const Response& response) {
+    auto head = read_head(response, true);
+    auto base = head.base.empty() ? std::nullopt : parse_url(head.base, response.final_url);
+    head.setup["base_url"] = base ? base->absolute : response.final_url;
+    head.setup["head_complete"] = head.complete;
+    return head.setup;
 }
 
 bool html_response(const Response& response) {

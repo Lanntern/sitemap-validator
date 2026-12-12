@@ -49,6 +49,7 @@ Value audit_profile(const Options& options) {
         profile["typo_dictionary"] = options.typo_dictionary;
         profile["date_format"] = options.date_format;
     }
+    if (!options.pagespeed.empty()) profile["pagespeed"] = options.pagespeed;
     profile["browser_wait"] = static_cast<int>(options.browser_wait);
     profile["browser_urls"] = list(options.browser_urls);
     profile["sitemaps"] = list(options.sitemaps);
@@ -60,6 +61,7 @@ Value audit_profile(const Options& options) {
     profile["llms_link_checks"] = options.max_llms_links != 0;
     profile["page_checks"] = options.max_pages != 0;
     profile["expect_indexable"] = options.expect_indexable;
+    if (options.delivery || options.deep) profile["delivery_headers"] = true;
     profile["diagnose"] = options.diagnose;
     profile["extension_fetches"] = options.extension_fetches;
     profile["crawl_enabled"] = options.crawl_limit > 0;

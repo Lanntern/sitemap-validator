@@ -60,7 +60,7 @@ struct Options {
     unsigned max_sitemaps = 50, max_pages = 100, jobs = 4, timeout = 15, browser_wait = 750;
     string fail_on = "error", browser, target, json_path, html_path, only;
     unsigned max_llms_links = 30;
-    string baseline_path, cache_dir, source_map, source_repo = ".", changed_since;
+    string agent_path, baseline_path, cache_dir, source_map, source_repo = ".", changed_since;
     std::vector<string> changed_routes, preview_origins;
     bool new_only = false, full = false, expect_indexable = false;
     bool diagnose = false, changed_only = false, extension_fetches = false, inventory_requested = false;
@@ -68,8 +68,9 @@ struct Options {
     string gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
-    bool sitemap_only = false, quality = false, deep = false, crux = false;
-    unsigned quality_pages = 3, repeat = 3;
+    bool sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
+    unsigned quality_pages = 3, repeat = 3, pagespeed_pages = 3;
+    string pagespeed;
     string axe_script, typo_dictionary, date_format, copy_style;
     std::vector<string> webdriver;
     std::function<void(std::string_view, std::string_view, size_t, size_t)> progress;
@@ -97,7 +98,8 @@ struct HttpCache {
     bool refresh = false;
 };
 Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
-               const HttpCache& cache = {}, long ip_family = 0, const string& user_agent = {});
+               const HttpCache& cache = {}, long ip_family = 0, const string& user_agent = {},
+               const Response* validate = nullptr);
 std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
                                   unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache = {},
                                   const std::function<void(size_t)>& progress = {});
@@ -142,6 +144,9 @@ struct SourceHistory {
 SourceHistory load_sources(const Options& options, const Url& root);
 void check_indexing(const Url& url, const Response& response, const Options& options,
                     const string& sitemap, unsigned line, const std::map<string, string>& alternates, Value& page, Report& report);
+Value document_setup_head(const Response& response);
+void audit_site_setup(const Options& options, const Url& url, const std::set<string>& origins,
+                      const Response* existing, Report& report);
 std::vector<string> document_links(const Response& response);
 bool html_response(const Response& response);
 string classify_payload(const Response& response);
@@ -152,9 +157,15 @@ void write_csv(const std::filesystem::path& path, const Report& report, const st
 Report run_audit(const Options& options);
 void run_browser(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report);
 void audit_webdrivers(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report);
+void audit_pagespeed(const Options& options, const std::vector<Url>& urls, Report& report);
 Value field_vitals(const Url& url, unsigned timeout);
+void check_delivery(const Url& url, const Response& response, Value& page, Report& report);
+bool probe_delivery(const Url& url, const Response& response, unsigned timeout, Value& page, Report& report);
+void audit_frontend(const Url& page, Value& evidence, Report& report);
 void audit_site_graph(const Options& options, const std::set<string>& origins, Report& report);
 void audit_date_consistency(const Options& options, Report& report);
 Value audit_quality(const Options& options, const Url& url, const Value& rendered, const Value& assets,
                     const Value& axe, Report& report);
+string agent_findings(const Report& report);
+void write_agent_findings(const std::filesystem::path& path, const Report& report);
 void write_html(const std::filesystem::path& path, const Report& report);

@@ -1,7 +1,9 @@
 Site Audit for Apple silicon requires macOS 15 or later.
 
-- Turn on Test interactions and repeat visits under Strict page audit to check scrolling, keyboard focus, reflow, themes, browser coverage, caching, and Back navigation.
-- Reports show scenario coverage, repeat measurements, rendered link and indexing evidence, and editorial findings. Optional CrUX field metrics and local Safari or Firefox WebDriver checks can be configured in scan settings.
-- Compare scans to see measured performance regressions and changes to immutable asset bytes.
+- Fixed the duplicate General tab. Spelling uses compatible macOS dictionaries automatically.
+- Copy grouped findings for an agent from reports. Cache rows show pass or attention, the reason, and the next step.
+- Reports show what is working, enhancements, and a Visual Style score based on measured design consistency.
+- Site setup checks favicon variants, Apple touch icons, social previews, and web app manifests, including launch settings and assets.
+- Strict scans inspect CSS and DOM, security and cache headers, and HTTP validators. Google PageSpeed comparisons are optional.
 
 Accessibility checks bundle [axe-core 4.12.1 source](https://github.com/dequelabs/axe-core/tree/v4.12.1) under the Mozilla Public License 2.0.

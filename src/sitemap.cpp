@@ -277,7 +277,7 @@ public:
         if (!valid_sitemaps) report.add("error", "sitemap.none_valid", root.absolute,
             "No supported sitemap could be parsed.", {}, 0, "Check robots.txt or supply --sitemap explicitly.");
         report.discovered = static_cast<unsigned>(pages.size());
-        if (options.inventory_requested || options.diagnose || options.crawl_limit || !options.compare_site.empty() ||
+        if (options.inventory_requested || options.deep || options.diagnose || options.crawl_limit || !options.compare_site.empty() ||
             !options.crawl_manifest.empty() || !options.gsc_file.empty() || !options.gsc_property.empty()) {
             for (const auto& key : page_order) {
                 const auto& entry = pages.at(key);
@@ -292,6 +292,10 @@ public:
         options.step("alternates");
         check_reciprocity();
         if (!options.sitemap_only) check_pages();
+        if (!options.sitemap_only && options.only.empty() && !options.changed_only) {
+            options.step("site-setup", setup_url().absolute);
+            audit_site_setup(options, setup_url(), origins, setup_response ? &*setup_response : nullptr, report);
+        }
         if (!options.browser.empty()) {
             std::vector<Url> urls;
             if (options.browser_urls.empty()) {
@@ -321,13 +325,7 @@ public:
                     urls.push_back(*url);
             }
             if (options.quality && options.browser_urls.empty() && !options.changed_only) {
-                for (const auto& candidate : page_order) {
-                    if (urls.size() >= options.quality_pages) break;
-                    const auto& page = pages.at(candidate).url;
-                    if (origins.contains(page.origin) && std::ranges::none_of(urls, [&](const auto& existing) {
-                        return existing.absolute == page.absolute;
-                    })) urls.push_back(page);
-                }
+                select_quality_pages(urls, options.quality_pages);
             }
             run_browser(options, urls, origins, report);
             if (!options.webdriver.empty()) audit_webdrivers(options, urls, origins, report);
@@ -335,6 +333,13 @@ public:
                 audit_date_consistency(options, report);
                 report.coalesce_cache_findings();
             }
+        }
+        if (!options.pagespeed.empty()) {
+            std::vector<Url> urls;
+            if (!root.path.ends_with(".xml") && !root.path.ends_with(".txt") && !root.path.ends_with(".xml.gz"))
+                urls.push_back(root);
+            select_quality_pages(urls, options.pagespeed_pages);
+            audit_pagespeed(options, urls, report);
         }
         advanced_audit(options, root, origins, report);
         if (options.deep) audit_site_graph(options, origins, report);
@@ -766,6 +771,36 @@ private:
                    entry.sitemap, entry.line, "Check the deployed route and compare rendered content if the site uses a shared shell.", evidence);
     }
 
+    std::optional<Response> setup_response;
+
+    Url setup_url() const {
+        if (root.path.ends_with(".xml") || root.path.ends_with(".xml.gz") || root.path.ends_with(".txt"))
+            return *parse_url(root.origin + "/");
+        return root;
+    }
+
+    void select_quality_pages(std::vector<Url>& selected, unsigned budget) const {
+        const auto group = [](const Url& url) {
+            return url.origin + url.path.substr(0, url.path.find('/', 1));
+        };
+        std::set<string> used_groups, used_urls;
+        for (const auto& url : selected) {
+            used_groups.insert(group(url));
+            used_urls.insert(url.absolute);
+        }
+        for (const bool prefer_new_group : {true, false}) {
+            for (const auto& address : page_order) {
+                if (selected.size() >= budget) return;
+                const auto& url = pages.at(address).url;
+                if (!origins.contains(url.origin) || used_urls.contains(address)) continue;
+                if (prefer_new_group && used_groups.contains(group(url))) continue;
+                used_urls.insert(address);
+                used_groups.insert(group(url));
+                selected.push_back(url);
+            }
+        }
+    }
+
     void check_pages() {
         std::vector<const Entry*> selected;
         unsigned eligible = 0;
@@ -827,6 +862,8 @@ private:
             }
         }
         options.step("pages", {}, 0, selected.size());
+        unsigned delivery_probes = 0;
+        const auto setup_address = setup_url().absolute;
         for (size_t first = 0; first < selected.size(); first += 64) {
             auto end = std::min(first + 64, selected.size());
             std::vector<Url> urls;
@@ -868,10 +905,17 @@ private:
                 }
                 check_indexing(entry.url, response, options, entry.sitemap, entry.line, entry.alternates, evidence, report);
                 if (options.diagnose) check_soft_404(entry, response);
+                if (options.delivery || options.deep) {
+                    check_delivery(entry.url, response, evidence, report);
+                    if (delivery_probes < 4 && probe_delivery(entry.url, response, options.timeout, evidence, report))
+                        ++delivery_probes;
+                }
                 if (!response.error.empty() || response.status < 200 || response.status >= 300 ||
                     (evidence["indexing"].isObject() && evidence["indexing"]["html_head_complete"].isBool() &&
                      !evidence["indexing"]["html_head_complete"].asBool()))
                     report.incomplete_urls.insert(entry.url.absolute);
+                if (!options.changed_only && options.only.empty() && entry.url.absolute == setup_address)
+                    setup_response = response;
                 report.pages.append(evidence);
             }
         }
