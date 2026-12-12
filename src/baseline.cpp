@@ -111,6 +111,7 @@ Groups group(const Value& findings) {
     }
     for (auto& [key, list] : result) {
         std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.severity > b.severity; });
+        if (list.size() > 1 && is_asset_cache_finding((*list.front().finding)["code"].asString())) list.resize(1);
     }
     return result;
 }

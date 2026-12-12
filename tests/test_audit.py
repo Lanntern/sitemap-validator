@@ -543,6 +543,32 @@ class AuditTest(unittest.TestCase):
             self.assertIn("Asset cache policy", html.read_text(encoding="utf-8"))
             self.assertIn("MMMM D, YYYY", audit["copy"]["date_formats"])
 
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_share_one_cache_warning_across_pages_and_render_readable_evidence(self):
+        report = self.audit("--sitemap-only", "--browser", str(PROJECT / "tests/fake-chromium"),
+                            "--quality", "--browser-url", "/quality", "--browser-url", "/tiers/quality",
+                            "--browser-wait", "0", "--fail-on", "never")
+        warnings = [item for item in report["findings"] if item["code"] == "cache.asset_short_ttl"]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["evidence"]["observed_on"],
+                         [self.base + "/quality", self.base + "/tiers/quality"])
+        # An archived report can still contain the original duplicate issue.
+        warnings[0]["evidence"].pop("observed_on")
+        report["findings"].append(warnings[0])
+        report["diagnostics"] = {"discovery": {"attempted": 100, "crawl_complete": False,
+                                 "reached_urls": 100, "remaining": 36}}
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            saved, html = directory / "report.json", directory / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            rendered = html.read_text(encoding="utf-8")
+            self.assertEqual(rendered.count('data-rule="cache.asset_short_ttl"><summary>'), 1)
+            self.assertIn(f'href="{self.base}/tiers/quality"><code>/tiers/quality</code>', rendered)
+            self.assertIn("<dt>Crawl status</dt><dd>Incomplete</dd>", rendered)
+            self.assertIn("<dt>URLs remaining</dt><dd>36</dd>", rendered)
+            self.assertNotIn("&quot;crawl_complete&quot;", rendered)
+
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME") and os.environ.get("SITE_AUDIT_AXE_PATH"),
                          "Set SITE_AUDIT_CHROME and SITE_AUDIT_AXE_PATH for a real axe run")
     def test_real_strict_audit(self):

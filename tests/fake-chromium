@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from urllib.parse import urljoin
 
 if sys.platform == "darwin":
     assert "--disable-updater-scheduler" in sys.argv
@@ -68,7 +69,7 @@ while packet := incoming.read(1):
                                      ("/mutable.js", "max-age=31536000,immutable"),
                                      ("/asset.0123abcd.js", "max-age=31536000,immutable")]:
                 event("Network.responseReceived", {"type": "Script", "response": {
-                    "url": address + resource, "status": 200, "headers": {"Cache-Control": policy}
+                    "url": urljoin(address, resource), "status": 200, "headers": {"Cache-Control": policy}
                 }})
         event("Page.loadEventFired", {})
     if method == "Runtime.evaluate":

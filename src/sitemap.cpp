@@ -330,7 +330,10 @@ public:
                 }
             }
             run_browser(options, urls, report);
-            if (options.quality) audit_date_consistency(options, report);
+            if (options.quality) {
+                audit_date_consistency(options, report);
+                report.coalesce_cache_findings();
+            }
         }
         advanced_audit(options, root, origins, report);
         if (!assets.isNull()) {

@@ -119,8 +119,10 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
             if (emitted++ < 120) {
                 const auto advice = editable ? safe_cache :
                     "Check the provider's cache policy. If the license permits it, serve a versioned copy from your own origin with a long cache lifetime.";
+                auto finding_evidence = evidence;
+                finding_evidence["observed_on"].append(page.absolute);
                 report.add(editable && code == "cache.asset_not_fresh" ? "error" : "warning", code,
-                           address, message, {}, 0, advice, evidence);
+                           address, message, {}, 0, advice, finding_evidence);
             }
         }
         result["assets"].append(std::move(evidence));
