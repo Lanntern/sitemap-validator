@@ -165,9 +165,11 @@ A crawl checkpoint describes the current frontier. Reuse it to continue that cra
 
 ## CI
 
-- Pull requests to `main` run the Linux integration suite, real Chrome and the desktop layout tests. A PR that touches only this README or `desktop/invariants.md` completes the Linux check without building. If GitHub cannot verify the changed files, the workflow runs the tests.
+- Pull requests to `main` run the optimized Linux integration suite, real Chrome and the desktop layout tests. A PR that touches only this README or `desktop/invariants.md` completes the Linux check without building. If GitHub cannot verify the changed files, the workflow runs the tests.
 - A code push to `main` runs the optimized Linux build and the Windows package build, including the native window smoke test and real Chrome. Windows caches vcpkg binary packages, and vcpkg checks their ABI before reuse.
 - Changes under `macos/` also build and test the Mac app. Use **Build and test → Run workflow** on GitHub for an individual platform package or the full Linux, Windows and macOS matrix. Manual dispatch is available once the workflow is on the default branch.
+- A merge to `main` reuses a successful optimized Linux PR result when the pushed commit and tested PR head have identical Git trees. Unverified pushes and changes to the CI workflow get a fresh Linux run. Windows builds skip macOS-only and documentation-only pushes.
+- Native HTTP batches reuse a libcurl connection cache per worker. Redirect scope, conditional request headers, and request timeouts still apply independently.
 - Starting a newer run for the same PR cancels the superseded run. For a fast local cold build, use `make -j4 BUILD_DIR=build/fast OPTIMIZE=-O0 test`. Use the default `make test` to test your regular optimized build.
 
 ## macOS app

@@ -166,11 +166,13 @@ void check_delivery(const Url& url, const Response& response, Value& page, Repor
                    "The response supplies no enforced Content Security Policy.",
                    "Test a suitable policy in report-only mode, then enforce it once legitimate requests pass.");
     const auto xfo = lower(response.header("x-frame-options"));
-    if (!framing && xfo != "deny" && xfo != "sameorigin")
+    summary["frame_protection"] = framing || xfo == "deny" || xfo == "sameorigin";
+    summary["nosniff"] = lower(response.header("x-content-type-options")) == "nosniff";
+    if (!summary["frame_protection"].asBool())
         emit("warning", "headers.framing_policy", "Content-Security-Policy",
              "No recognized restrictive framing policy was observed.",
              "Use frame-ancestors to declare intended embedding origins. Allow intentional embeds explicitly.");
-    if (lower(response.header("x-content-type-options")) != "nosniff")
+    if (!summary["nosniff"].asBool())
         emit("warning", "headers.no_nosniff", "X-Content-Type-Options", "The document does not supply nosniff.",
              "Serve accurate Content-Type headers and add X-Content-Type-Options: nosniff.");
     const auto referrer = split(lower(response.header("referrer-policy")), ',');
