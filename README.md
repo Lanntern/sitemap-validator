@@ -176,6 +176,7 @@ The macOS ZIP contains the app, C++23 audit engine, and its third-party runtime 
 
 - Start a scan with **⌘N**, run it with **⌘R**, or stop an active operation with **⌘.**. Save sites and scan options in the sidebar. Scope choices cover a standard or full audit, sitemap files, robots.txt, and llms.txt.
 - Follow the current scan stage, exact completed counts where the workload is known, and time since the last update. A background scan leaves the report you are viewing in place.
+- Select a saved site or a history site to open its latest scan. Use **Run Again** to rescan. The **Schedule** menu runs daily or weekly while Site Audit is running, including with its window closed. It skips missed runs and catches up once the app is running again. Allow macOS notifications to receive alerts for errors, warnings, and failed scheduled scans.
 - History groups scans by origin and shows locally cached site icons. Search history, compare a report with an earlier scan of the same URL, and keep notes in the inspector. Use **⌘Y** for Quick Look, **⌘⇧F** to reveal a report in Finder, or share from the report menu.
 - Import a report by opening a `.siteaudit` file, dropping it onto the window, or pressing **⌘O**. Export a portable `.siteaudit` file, HTML, or CSV. Settings include default scan options, browser selection, a Keychain-backed Search Console token, and opt-in notifications for background scans.
 - Reports are stored in `~/Library/Application Support/Site Audit/Reports`. Repeated scans share unchanged content across independently recoverable scan folders. Existing reports migrate on first launch, and HTML is rendered on demand. Removing a report moves its folder to the Trash.
@@ -190,7 +191,7 @@ SITE_AUDIT_MAC_SMOKE=1 bash macos/package.sh
 
 The build produces a native ZIP for the build machine's architecture in `build/macos`. The GitHub workflow packages Apple silicon by default for macOS app changes. Choose **macos-intel** in the manual workflow for Intel. Default CI bundles are ad hoc signed. A build with a Developer ID may set `SITE_AUDIT_MAC_SIGN_IDENTITY`; notarization still requires an Apple developer account and a separate submission.
 
-Browser checks use an installed Chromium-based browser. Enable live Search Console in Advanced scan options after saving a read-only token in Settings. Report notes stay in the local library when exporting or sharing a report.
+Browser checks use an installed Chromium-based browser and a temporary profile. On macOS, the scan launch disables Chromium’s updater scheduler and component updates for that browser process. Enable live Search Console in Advanced scan options after saving a read-only token in Settings. Report notes stay in the local library when exporting or sharing a report.
 
 ### macOS releases and updates
 

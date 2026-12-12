@@ -461,7 +461,7 @@ class AuditTest(unittest.TestCase):
                            capture_output=True, check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
             self.assertIn("Baseline comparison", rendered)
-            self.assertIn("No new or worsened findings", rendered)
+            self.assertIn("No changes in the findings checked", rendered)
             baseline = directory / "baseline.json"
             original = json.loads(saved.read_text(encoding="utf-8"))
             original["findings"] = []
@@ -472,6 +472,8 @@ class AuditTest(unittest.TestCase):
             rendered = html.read_text(encoding="utf-8")
             self.assertIn('href="#finding-0"', rendered)
             self.assertIn("id=finding-0", rendered)
+            self.assertIn("What to do", rendered)
+            self.assertIn("Technical evidence", rendered)
             self.assertLess(rendered.index("New and worsened findings"), rendered.index("<h2>Sitemaps"))
             self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html.read_text(encoding="utf-8"))
             self.assertIn("severity,code", csv.read_text(encoding="utf-8"))
@@ -479,6 +481,18 @@ class AuditTest(unittest.TestCase):
                                       capture_output=True, timeout=15)
             self.assertEqual(response.returncode, 2)
             self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["schema_version"], 1)
+
+    def test_clean_report_has_no_empty_findings_filters(self):
+        report = self.audit("--sitemap-only", target="/discovery.xml")
+        report["findings"] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            saved, html = directory / "report.json", directory / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
+            rendered = html.read_text(encoding="utf-8")
+            self.assertIn("No findings in the checks that ran.", rendered)
+            self.assertNotIn("id=severity", rendered)
 
     def test_exact_changed_routes_and_xml_error_positions(self):
         exact = self.audit("--only", "sitemap", "--changed-only", "--changed", "/good",

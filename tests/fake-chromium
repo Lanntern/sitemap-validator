@@ -2,6 +2,11 @@
 """Exercise the native DevTools transport with reproducible protocol messages."""
 import json
 import os
+import sys
+
+if sys.platform == "darwin":
+    assert "--disable-updater-scheduler" in sys.argv
+    assert "--disable-component-update" in sys.argv
 
 incoming = os.fdopen(3, "rb", buffering=0)
 outgoing = os.fdopen(4, "wb", buffering=0)

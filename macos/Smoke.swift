@@ -44,9 +44,22 @@ struct MacSmoke {
             try await Task.sleep(for: .milliseconds(25))
         }
         try check(workspace.favicons.images[iconKey] != nil, "The site-declared favicon was not loaded")
-        workspace.startComposedScan()
+        let site = workspace.sites[0]
+        workspace.selection = .site(site.id)
+        try check(workspace.selectedReport?.id == workspace.records[0].id, "Saved site did not show latest scan")
+        let past = Date(timeIntervalSinceNow: -9 * 86400)
+        workspace.setSchedule(.weekly, for: site, now: past)
+        let now = Date()
+        workspace.runDueScan(now: now)
+        workspace.runDueScan(now: now)
         try await finish(workspace)
+        try check(workspace.records.count == 2, "Due schedule was missed or ran more than once")
+        try check(workspace.selection == .site(site.id), "Scheduled scan changed the sidebar selection")
+        try check(workspace.sites[0].schedule.map { $0.nextRun > now && $0.frequency == .weekly } == true,
+                  "Weekly schedule did not advance")
         let recent = workspace.records[0]
+        workspace.selection = .history(recent.siteKey)
+        try check(workspace.selectedReport?.id == recent.id, "History site did not show latest scan")
         guard let old = workspace.previous(for: recent).first else { throw SmokeFailure("Previous scan missing") }
         await workspace.display(recent)
         guard let changes = workspace.comparison, changes.previousID == old.id else {
@@ -112,6 +125,7 @@ struct MacSmoke {
         let reopened = Workspace(disk: ReportDisk(root: root), defaults: defaults, engineOverride: engine)
         await reopened.load()
         try check(reopened.records.count == 3 && reopened.sites.count == 1, "History or saved site not restored")
+        try check(reopened.sites[0].schedule == workspace.sites[0].schedule, "Schedule was not persisted")
         try check(reopened.records.first(where: { $0.id == recent.id })?.metadata.note == "Saved observation",
                   "Report note was not restored")
         guard let migrated = reopened.records.first(where: { $0.id == legacy.id }) else {
@@ -125,7 +139,7 @@ struct MacSmoke {
         reopened.selection = .report(imported.id)
         await reopened.display(imported)
         try check(reopened.availableHTML(imported) != nil, "Reopened report did not render from archived data")
-        print("macOS scan progress, cancellation, comparison, export, import, deduplication, and migration passed")
+        print("macOS progress, scheduled scan, latest report, cancellation, comparison, archive and export passed")
     }
 
     private static func check(_ condition: Bool, _ message: String) throws {

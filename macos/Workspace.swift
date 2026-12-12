@@ -246,6 +246,7 @@ final class Workspace: ObservableObject {
     let favicons: FaviconStore
     @Published private(set) var records: [ReportRecord] = []
     @Published private(set) var sites: [SavedSite] = []
+    @Published private(set) var scheduledNotificationDenied = false
     @Published private(set) var loaded = false
     private var loading = false
     @Published private(set) var comparison: Comparison?
@@ -276,13 +277,27 @@ final class Workspace: ObservableObject {
     }
 
     var selectedReport: ReportRecord? {
-        guard case let .report(id) = selection else { return nil }
-        return records.first { $0.id == id }
+        switch selection {
+        case let .report(id): records.first { $0.id == id }
+        case let .history(origin): records.first { $0.siteKey == origin }
+        case .site: selectedSite.flatMap { site in
+            records.first { sameTarget($0, site.target) }
+        }
+        default: nil
+        }
     }
 
     var selectedSite: SavedSite? {
         guard case let .site(id) = selection else { return nil }
         return sites.first { $0.id == id }
+    }
+
+    private func sameTarget(_ record: ReportRecord, _ target: URL) -> Bool {
+        record.snapshot.target == target.absoluteString || (try? ScanTarget.parse(record.snapshot.target)) == target
+    }
+
+    func savedSite(for report: ReportRecord) -> SavedSite? {
+        sites.first { sameTarget(report, $0.target) }
     }
 
     var filteredRecords: [ReportRecord] {
@@ -365,6 +380,54 @@ final class Workspace: ObservableObject {
         if let data = try? JSONEncoder().encode(sites) { defaults.set(data, forKey: "SavedSites") }
     }
 
+    func setSchedule(_ frequency: ScanFrequency?, for site: SavedSite, now: Date = Date()) {
+        guard let index = sites.firstIndex(where: { $0.id == site.id }) else { return }
+        guard sites[index].schedule?.frequency != frequency else { return }
+        sites[index].schedule = frequency.map { ScanSchedule(frequency: $0, nextRun: $0.next(after: now)) }
+        persistSites()
+        if frequency != nil { requestScheduleNotifications() }
+    }
+
+    func setSchedule(_ frequency: ScanFrequency?, for record: ReportRecord) {
+        if let site = savedSite(for: record) {
+            setSchedule(frequency, for: site)
+        } else if let frequency, let target = try? ScanTarget.parse(record.snapshot.target) {
+            let site = SavedSite(id: UUID(), name: record.title, target: target,
+                                 options: record.metadata.options ?? defaultOptions)
+            sites.append(site)
+            setSchedule(frequency, for: site)
+        }
+    }
+
+    private func requestScheduleNotifications() {
+        guard Bundle.main.bundleIdentifier == "com.lanntern.site-audit" else { return }
+        Task { @MainActor in
+            let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+            scheduledNotificationDenied = !granted
+        }
+    }
+
+    func monitorSchedules() async {
+        while !Task.isCancelled {
+            runDueScan()
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch { return }
+        }
+    }
+
+    func runDueScan(now: Date = Date()) {
+        guard loaded, !phase.isBusy else { return }
+        let due = sites.indices.filter { (sites[$0].schedule?.nextRun ?? .distantFuture) <= now }
+        guard let index = due.min(by: { (sites[$0].schedule?.nextRun ?? .distantFuture) <
+                                        (sites[$1].schedule?.nextRun ?? .distantFuture) }),
+              var schedule = sites[index].schedule else { return }
+        schedule.nextRun = schedule.frequency.advance(due: schedule.nextRun, past: now)
+        sites[index].schedule = schedule
+        persistSites()
+        let site = sites[index]
+        start(site.target.absoluteString, options: site.options, title: site.name, scheduled: true)
+    }
+
     func previous(for record: ReportRecord) -> [ReportRecord] {
         records.filter { $0.id != record.id && $0.snapshot.target == record.snapshot.target &&
             ReportDisk.newestFirst(record, $0) }
@@ -381,7 +444,7 @@ final class Workspace: ObservableObject {
         start(record.snapshot.target, options: record.metadata.options ?? defaultOptions, title: record.metadata.title)
     }
 
-    private func start(_ text: String, options: ScanOptions, title: String?) {
+    private func start(_ text: String, options: ScanOptions, title: String?, scheduled: Bool = false) {
         guard loaded, !phase.isBusy else { return }
         do {
             let target = try ScanTarget.parse(text)
@@ -396,10 +459,13 @@ final class Workspace: ObservableObject {
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
             let startingSelection = selection
-            completedInBackground = nil
+            if !scheduled { completedInBackground = nil }
             scanTarget = target
             updateProgress(ScanProgress(stage: "preparing"))
-            run(.scan) { [self] in
+            let failure: ((Error) -> Void)? = scheduled ? { [weak self] error in
+                self?.postNotification("Scheduled scan failed", site: title ?? text, detail: error.localizedDescription)
+            } : nil
+            run(.scan, onFailure: failure) { [self] in
                 let stage = try disk.createWork()
                 defer { try? FileManager.default.removeItem(at: stage) }
                 let json = stage.appendingPathComponent("report.json")
@@ -414,15 +480,24 @@ final class Workspace: ObservableObject {
                 favicons.refresh(target)
                 records.insert(record, at: 0)
                 records.sort(by: ReportDisk.newestFirst)
-                if selection == startingSelection {
-                    search = ""
-                    selection = .report(record.id)
-                } else {
-                    completedInBackground = record.id
+                if !scheduled {
+                    if selection == startingSelection {
+                        switch selection {
+                        case .site, .history: break
+                        default:
+                            search = ""
+                            selection = .report(record.id)
+                        }
+                    } else {
+                        completedInBackground = record.id
+                    }
                 }
-                notify(record)
+                notify(record, scheduled: scheduled)
             }
-        } catch { issue = error.localizedDescription }
+        } catch {
+            if scheduled { postNotification("Scheduled scan failed", site: title ?? text, detail: error.localizedDescription) }
+            else { issue = error.localizedDescription }
+        }
     }
 
     private func updateProgress(_ event: ScanProgress) {
@@ -473,7 +548,7 @@ final class Workspace: ObservableObject {
         await task.value
     }
 
-    private func run(_ kind: Kind, operation: @escaping @MainActor () async throws -> Void) {
+    private func run(_ kind: Kind, onFailure: ((Error) -> Void)? = nil, operation: @escaping @MainActor () async throws -> Void) {
         guard loaded, !phase.isBusy else { return }
         let id = UUID()
         let task = Task { @MainActor [self] in
@@ -483,7 +558,10 @@ final class Workspace: ObservableObject {
                 try await operation()
             } catch is CancellationError {
                 // A cancelled operation has no visible result.
-            } catch { issue = error.localizedDescription }
+            } catch {
+                if let onFailure { onFailure(error) }
+                else { issue = error.localizedDescription }
+            }
         }
         phase = .busy(Job(started: Date(), id: id, kind: kind, task: task))
     }
@@ -574,7 +652,8 @@ final class Workspace: ObservableObject {
             try FileManager.default.trashItem(at: record.directory, resultingItemURL: nil)
             if completedInBackground == record.id { completedInBackground = nil }
             records.removeAll { $0.id == record.id }
-            if selection == .report(record.id) { selection = .compose }
+            if selection == .report(record.id) ||
+                (selection == .history(record.siteKey) && selectedReport == nil) { selection = .compose }
             if comparison?.currentID == record.id || comparison?.previousID == record.id { comparison = nil }
         } catch { issue = error.localizedDescription }
     }
@@ -689,7 +768,7 @@ final class Workspace: ObservableObject {
             return FileManager.default.isExecutableFile(atPath: custom) ? URL(fileURLWithPath: custom) : nil
         }
         for directory in [URL(fileURLWithPath: "/Applications"), URL.homeDirectory.appendingPathComponent("Applications")] {
-            for name in ["Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"] {
+            for name in ["Google Chrome for Testing", "Chromium", "Google Chrome", "Microsoft Edge", "Brave Browser"] {
                 let url = directory.appendingPathComponent(name + ".app/Contents/MacOS/" + name)
                 if FileManager.default.isExecutableFile(atPath: url.path) { return url }
             }
@@ -697,13 +776,38 @@ final class Workspace: ObservableObject {
         return nil
     }
 
-    private func notify(_ record: ReportRecord) {
-        guard defaults.bool(forKey: "NotifyWhenDone"), !NSApp.isActive else { return }
+    private func notify(_ record: ReportRecord, scheduled: Bool) {
+        if scheduled {
+            let summary = record.snapshot.summary
+            guard summary.errors > 0 || summary.warnings > 0 else { return }
+            var parts: [String] = []
+            if summary.errors > 0 { parts.append(summary.errors == 1 ? "1 error" : "\(summary.errors) errors") }
+            if summary.warnings > 0 { parts.append(summary.warnings == 1 ? "1 warning" : "\(summary.warnings) warnings") }
+            if !record.snapshot.coverageComplete { parts.append("limited coverage") }
+            postNotification("Scheduled scan needs review", site: record.title,
+                             detail: parts.joined(separator: " · "), reportID: record.id)
+        } else if defaults.bool(forKey: "NotifyWhenDone"), !NSApp.isActive {
+            postNotification("Scan complete", site: record.title, reportID: record.id)
+        }
+    }
+
+    private func postNotification(_ title: String, site: String, detail: String? = nil, reportID: UUID? = nil) {
+        guard Bundle.main.bundleIdentifier == "com.lanntern.site-audit" else { return }
         let message = UNMutableNotificationContent()
-        message.title = "Scan complete"
-        message.body = record.title
-        let request = UNNotificationRequest(identifier: record.id.uuidString, content: message, trigger: nil)
+        message.title = title
+        message.subtitle = site
+        message.sound = .default
+        if let detail { message.body = detail }
+        if let reportID { message.userInfo = ["reportID": reportID.uuidString] }
+        let request = UNNotificationRequest(identifier: reportID?.uuidString ?? UUID().uuidString,
+                                            content: message, trigger: nil)
         UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+    }
+
+    func showReport(id: UUID) {
+        guard records.contains(where: { $0.id == id }) else { return }
+        search = ""
+        selection = .report(id)
     }
 
     deinit {
