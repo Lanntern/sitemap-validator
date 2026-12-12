@@ -42,6 +42,11 @@ def main(destination):
                     raise
                 continue
             (destination / ("axe-" + notice)).write_bytes(contents)
+        (destination / "axe-SOURCE.txt").write_text(
+            f"axe-core {VERSION} is distributed under the Mozilla Public License 2.0.\n"
+            f"Source: https://github.com/dequelabs/axe-core/tree/v{VERSION}\n",
+            encoding="utf-8",
+        )
         (destination / "axe.min.js").write_bytes(script)
 
 
