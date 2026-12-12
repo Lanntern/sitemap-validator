@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <utility>
 #include <tuple>
+#include <array>
 
 Value Finding::json() const {
     Value value;
@@ -330,6 +331,14 @@ std::vector<FindingGroup> group_findings(const Report& report) {
             if (status == "new" || status == "escalated") group.regression = true;
         }
     }
+    auto priority = [&](const FindingGroup& group) {
+        const auto& severity = report.findings[group.first].severity;
+        return std::tuple{severity == "error" ? 0 : severity == "warning" ? 1 : 2, !group.regression};
+    };
+    std::stable_sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) {
+        if (priority(a) != priority(b)) return priority(a) < priority(b);
+        return a.urls.size() > b.urls.size();
+    });
     return groups;
 }
 
@@ -386,19 +395,15 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
     } else out << "</div>";
     if (!report.findings.empty()) {
         std::map<string, unsigned> totals;
-        size_t first = 0;
-        for (const auto& group : groups) {
-            const auto i = group.first;
-            const auto& severity = report.findings[i].severity;
-            ++totals[severity];
-            if (severity == "error" && report.findings[first].severity != "error") first = i;
-            else if (severity == "warning" && report.findings[first].severity == "info") first = i;
-        }
+        const size_t first = groups.front().first;
+        for (const auto& group : groups) ++totals[report.findings[group.first].severity];
         out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(groups.size())) << "</a>";
         for (const auto* severity : {"error", "warning", "info"})
             if (totals.contains(severity))
                 out << "<a href='#all-findings' data-severity-link='" << severity << "'>"
                     << severity_label(severity) << badge(std::to_string(totals[severity])) << "</a>";
+        const auto changed = std::count_if(groups.begin(), groups.end(), [](const auto& g) { return g.regression; });
+        if (changed) out << "<a href='#all-findings' data-changed>New or worse" << badge(std::to_string(changed)) << "</a>";
         out << "</nav><a class=priority href='#finding-" << first << "'><strong>Review first</strong> "
             << escape(report.findings[first].message) << "</a>";
     }
@@ -528,6 +533,17 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 .asset-popover img{display:block;width:100%;height:100%;object-fit:contain}
 @media(prefers-reduced-motion:no-preference){.asset-popover{animation:enter .14s ease-out}}
 @media print{.asset-popover{display:none}}
+#matrix{font-variant-numeric:tabular-nums}
+#matrix th,#matrix td{padding:.55rem .45rem;vertical-align:middle}
+#matrix td:first-child{min-width:9rem}
+#matrix button{white-space:nowrap;font-size:.84rem}
+#matrix th button{border:0;background:transparent;padding:.35rem;color:var(--link)}
+#matrix th[aria-sort=ascending] button::after{content:" ↑"}
+#matrix th[aria-sort=descending] button::after{content:" ↓"}
+#matrix tr:hover{background:var(--wash)}
+.page-actions{display:flex;align-items:center;gap:1rem;font-size:.85rem;margin-bottom:.7rem}
+.filters .changes-only{display:flex;gap:.45rem;align-items:center;padding:.5rem 0}
+.filters .changes-only input{width:auto;margin:0}
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
         << escape(report.target) << "</code></p><p><span class=badge>" << report.discovered << " unique URLs</span> <span class=badge>"
@@ -591,7 +607,30 @@ function showControls() {
     if (panel && location.hash === '#controls') panel.open = true;
 }
 window.addEventListener('hashchange', showControls);
-document.addEventListener('DOMContentLoaded', showControls);
+document.addEventListener('DOMContentLoaded', () => {
+    showControls();
+    const matrix = document.getElementById('matrix');
+    if (!matrix) return;
+    const body = matrix.tBodies[0];
+    const buttons = matrix.querySelectorAll('[data-sort]');
+    for (const button of buttons) button.addEventListener('click', () => {
+        const th = button.parentElement;
+        const col = th.cellIndex;
+        const descending = th.hasAttribute('aria-sort') ? th.getAttribute('aria-sort') === 'ascending' : th === th.parentElement.lastElementChild;
+        for (const other of buttons) other.parentElement.removeAttribute('aria-sort');
+        th.setAttribute('aria-sort', descending ? 'descending' : 'ascending');
+        const value = row => Number(row.cells[col].dataset.value);
+        const sorted = [...body.rows].sort((a,b) => {
+            const x = value(a), y = value(b);
+            if (x < 0 || y < 0) return (x < 0) - (y < 0);
+            return descending ? y - x : x - y;
+        });
+        const fragment = document.createDocumentFragment();
+        for (const row of sorted) fragment.append(row);
+        body.append(fragment);
+    });
+    buttons[0].click();
+});
 document.getElementById('copy-agent').addEventListener('click', async () => {
     const data = document.getElementById('agent-findings');
     const status = document.getElementById('copy-status');
@@ -653,15 +692,14 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 out << "<p>No new or worsened findings.</p>";
             }
         } else {
-            out << "<p>" << actionable.size() << " findings</p><ul>";
+            out << "<details><summary>" << actionable.size() << (actionable.size() == 1 ? " change" : " changes") << "</summary><ul>";
             for (auto i : actionable) {
                 const auto& issue = report.findings[i];
                 out << "<li><a href=\"#finding-" << i << "\">" << escape(issue.message) << "</a>"
                     << badge(issue.severity) << "</li>";
             }
-            out << "</ul>";
+            out << "</ul></details>";
         }
-        if (!report.findings.empty()) out << "<p><a href=\"#all-findings\">All findings</a></p>";
         out << "</section>";
     }
     std::set<string> enhancements;
@@ -686,23 +724,77 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         out << "</ul></details>";
     };
     highlights("Enhancements to consider", enhancements);
-    struct MeasuredPage { unsigned index; string url; int score; };
+    // Link a shared resource to each page where the browser actually observed it.
+    std::map<string, std::set<size_t>> by_page, changed_by_page;
+    std::set<string> measured_urls;
+    for (const auto& page : report.browsers)
+        if (page["quality"].isObject()) measured_urls.insert(page["requested_url"].asString());
+    for (const auto& group : groups) {
+        for (const auto& [url, statuses] : group.urls) {
+            if (!measured_urls.contains(url)) continue;
+            by_page[url].insert(group.first);
+            if (statuses.contains("new") || statuses.contains("escalated")) changed_by_page[url].insert(group.first);
+        }
+        const auto& evidence = report.findings[group.first].evidence;
+        if (evidence.isObject() && evidence["observed_on"].isArray())
+            for (const auto& url : evidence["observed_on"])
+                if (url.isString() && measured_urls.contains(url.asString())) {
+                    by_page[url.asString()].insert(group.first);
+                    if (group.regression) changed_by_page[url.asString()].insert(group.first);
+                }
+    }
+    struct MeasuredPage {
+        unsigned index;
+        string url;
+        std::array<int, 4> scores;
+    };
+    auto grade = [](const Value& score) {
+        return score.isNumeric() && score.asDouble() >= 0 && score.asDouble() <= 100 ? score.asInt() : -1;
+    };
     std::vector<MeasuredPage> ordered;
     unsigned browser_index = 0;
     for (const auto& page : report.browsers) {
         ++browser_index;
-        const auto& score = page["quality"]["lab"]["score"];
-        if (page["quality"].isObject())
-            ordered.push_back({browser_index, page["requested_url"].asString(), score.isNumeric() ? score.asInt() : -1});
+        const auto& quality = page["quality"];
+        if (!quality.isObject()) continue;
+        const auto& front = page["frontend"].isObject() ? page["frontend"] : page["deep"]["observations"]["frontend"];
+        ordered.push_back({browser_index, page["requested_url"].asString(),
+            {grade(quality["lab"]["score"]), grade(quality["cache"]["score"]),
+             grade(quality["accessibility"]["score"]), grade(front["visual_style"]["score"])}});
     }
+    std::map<string, unsigned> page_ids;
+    for (const auto& page : ordered)
+        if (by_page.contains(page.url)) page_ids.try_emplace(page.url, page.index);
+    auto page_button = [&](const string& url) {
+        auto found = by_page.find(url);
+        if (found == by_page.end()) return;
+        const auto count = found->second.size();
+        out << "<button type=button data-page=" << page_ids.at(url) << ">" << count
+            << (count == 1 ? " issue" : " issues") << "</button>";
+    };
     if (ordered.size() > 1) {
-        std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.score < b.score; });
-        out << "<section><h2>Browser pages</h2><table><thead><tr><th>Page</th><th>Lab performance</th></tr></thead><tbody>";
-        for (const auto& page : ordered)
-            out << "<tr><td><a href=\"#page-" << page.index << "\"><code>"
-                << escape(visible_address(page.url, origin)) << "</code></a></td><td>"
-                << (page.score < 0 ? "Insufficient measurements" : std::to_string(page.score) + "/100") << "</td></tr>";
-        out << "</tbody></table></section>";
+        out << "<section id=pages><h2>Browser pages</h2><div class=table-scroll><table id=matrix><thead><tr>"
+               "<th scope=col>Page</th>";
+        for (const auto* label : {"Performance", "Caching", "Accessibility", "Visual style", "Issues"})
+            out << "<th scope=col><button type=button data-sort>" << label << "</button></th>";
+        out << "</tr></thead><tbody>";
+        for (const auto& page : ordered) {
+            out << "<tr><td><a href='#page-" << page.index << "'><code>"
+                << escape(visible_address(page.url, origin)) << "</code></a></td>";
+            for (const auto score : page.scores) {
+                out << "<td data-value=" << score << ">";
+                if (score < 0) out << "<span aria-label='Not measured'>—</span>";
+                else out << "<strong style='color:var(--" << (score >= 90 ? "pass" : score >= 50 ? "review" : "fail")
+                         << ")'>" << score << "</strong>";
+                out << "</td>";
+            }
+            const auto found = by_page.find(page.url);
+            out << "<td data-value=" << (found == by_page.end() ? 0 : found->second.size()) << ">";
+            if (found == by_page.end()) out << "0";
+            else page_button(page.url);
+            out << "</td></tr>";
+        }
+        out << "</tbody></table></div></section>";
     }
     bool quality_visible = false;
     browser_index = 0;
@@ -717,7 +809,10 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
         out << "<section><h3 id=page-" << browser_index << ">";
         report_url(out, page["requested_url"].asString(), origin);
-        out << "</h3><div class=score-cards>";
+        out << "</h3><div class=page-actions>";
+        page_button(page["requested_url"].asString());
+        if (ordered.size() > 1) out << "<a href='#pages'>All pages</a>";
+        out << "</div><div class=score-cards>";
         const auto score_card = [&](const char* label, const Value& score) {
             const bool valid = score.isNumeric() && score.asDouble() >= 0 && score.asDouble() <= 100;
             score_ring(out, label, valid, valid ? score.asUInt() : 0);
@@ -983,7 +1078,23 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
            "<label>Rule <select id=rule><option value=''>All</option>";
     for (const auto& [code, total] : counts)
         out << "<option value=\"" << escape(code) << "\">" << escape(code) << " (" << total << ")</option>";
-    out << "</select></label><button id=reset type=button>Clear filters</button></div>";
+    out << "</select></label>";
+    if (!page_ids.empty()) {
+        out << "<label>Page<select id=page-filter><option value=''>All</option>";
+        for (const auto& [address, index] : page_ids) {
+            out << "<option value='" << index << "' data-ids='";
+            for (auto id : by_page.at(address)) out << id << " ";
+            out << "' data-changes='";
+            if (auto changed = changed_by_page.find(address); changed != changed_by_page.end())
+                for (auto id : changed->second) out << id << " ";
+            out << "'>" << escape(visible_address(address, origin)) << "</option>";
+        }
+        out << "</select></label>";
+    }
+    if (!report.baseline.isNull())
+        out << "<label class=changes-only><input type=checkbox id=changed> New or worse</label>";
+    out << "<button id=reset type=button>Clear filters</button></div>";
+    if (ordered.size() > 1) out << "<p><a href='#pages'>Back to pages</a></p>";
     if (!counts.empty()) {
         out << "<details><summary>Counts by rule</summary><ul class=rule-list id=rule-counts>";
         for (const auto& [code, total] : counts)
@@ -991,7 +1102,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 << badge(std::to_string(total)) << "</button></li>";
         out << "</ul></details>";
     }
-    out << "<p role=status id=count>" << groups.size() << " findings</p><section id=findings>";
+    out << "<p role=status id=count>" << groups.size() << (groups.size() == 1 ? " finding" : " findings") << "</p><section id=findings>";
     for (const auto& group : groups) {
         const auto i = group.first;
         const auto& issue = report.findings[i];
@@ -1001,7 +1112,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         const bool multiple = group.urls.size() > 1;
         out << escape(issue.message);
         if (multiple) out << badge(std::to_string(group.urls.size()) + " URLs");
-        if (multiple && group.regression) out << badge("Includes changes");
+        if (group.regression) out << "<span data-regression>" << (multiple ? badge("Includes changes") : "") << "</span>";
         if (!multiple) for (const auto& status : group.urls.begin()->second) out << badge(status);
         out << "</summary><dl class=finding-meta><dt>" << (multiple ? "Affected URLs" : "Affected URL")
             << "</dt><dd class=affected>";
@@ -1057,34 +1168,46 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
 const search = document.querySelector('#search');
 const severity = document.querySelector('#severity');
 const rule = document.querySelector('#rule');
+const pages = document.querySelector('#page-filter');
+const changed = document.querySelector('#changed');
 const rows = [...document.querySelectorAll('#findings > details')].map(element => ({
-  element, text: element.textContent.toLowerCase(), severity: element.dataset.severity, rule: element.dataset.rule
+  element, regression: !!element.querySelector('[data-regression]'), text: element.textContent.toLowerCase(), severity: element.dataset.severity, rule: element.dataset.rule
 }));
 function restore() {
   const values = new URLSearchParams(location.hash.slice(1));
   search.value = values.get('q') || '';
   severity.value = values.get('severity') || '';
   rule.value = values.get('rule') || '';
+  if (pages) pages.value = values.get('page') || '';
+  if (changed) changed.checked = values.has('changed');
+  if (pages && pages.selectedIndex < 0) pages.selectedIndex = 0;
   if (severity.selectedIndex < 0) severity.selectedIndex = 0;
   if (rule.selectedIndex < 0) rule.selectedIndex = 0;
 }
 function filter(save = true) {
   const query = search.value.trim().toLowerCase();
+  const changesOnly = !!changed?.checked;
+  const ids = pages?.selectedOptions[0]?.dataset[changesOnly ? 'changes' : 'ids'];
+  const allowed = ids === undefined ? null : new Set(ids.trim().split(' '));
   for (const link of document.querySelectorAll('.jump a')) {
-    const selected = !query && !rule.value && (link.dataset.severityLink || '') === severity.value;
+    const selected = !query && !rule.value && !allowed && link.hasAttribute('data-changed') === changesOnly && (link.dataset.severityLink || '') === severity.value;
     if (selected) link.setAttribute('aria-current', 'true');
     else link.removeAttribute('aria-current');
   }
   let visible = 0;
   for (const row of rows) {
-    row.element.hidden = !row.text.includes(query) || (!!severity.value && row.severity !== severity.value) ||
+    row.element.hidden = (changesOnly && !row.regression) ||
+      (!!allowed && !allowed.has(row.element.id.slice(8))) || !row.text.includes(query) || (!!severity.value && row.severity !== severity.value) ||
       (!!rule.value && row.rule !== rule.value);
     if (!row.element.hidden) visible++;
   }
-  document.querySelector('#count').textContent = visible + ' of ' + rows.length + (rows.length === 1 ? ' finding' : ' findings');
-  document.querySelector('#reset').disabled = !(search.value || severity.value || rule.value);
+  document.querySelector('#count').textContent = visible ? visible + ' of ' + rows.length +
+    (rows.length === 1 ? ' finding' : ' findings') : 'No matches. Clear filters to see all findings.';
+  document.querySelector('#reset').disabled = !(search.value || severity.value || rule.value || allowed || changesOnly);
   if (save) {
     const values = new URLSearchParams();
+    if (pages?.value) values.set('page', pages.value);
+    if (changesOnly) values.set('changed', '1');
     if (search.value) values.set('q', search.value);
     if (severity.value) values.set('severity', severity.value);
     if (rule.value) values.set('rule', rule.value);
@@ -1094,6 +1217,8 @@ function filter(save = true) {
 }
 document.querySelector('#reset').addEventListener('click', () => {
   search.value = severity.value = rule.value = '';
+  if (pages) pages.value = '';
+  if (changed) changed.checked = false;
   filter();
   search.focus();
 });
@@ -1113,7 +1238,12 @@ function reveal() {
   target.scrollIntoView();
 }
 reveal();
-window.addEventListener('hashchange', () => { restore(); filter(false); reveal(); });
+window.addEventListener('hashchange', () => {
+  if (/^#(page-\d+|pages|controls|overview)$/.test(location.hash)) return;
+  restore(); filter(false); reveal();
+});
+pages?.addEventListener('change', () => filter());
+changed?.addEventListener('change', () => filter());
 search.addEventListener('input', () => filter());
 severity.addEventListener('change', () => filter());
 rule.addEventListener('change', () => filter());
@@ -1121,11 +1251,13 @@ document.querySelector('#rule-counts')?.addEventListener('click', event => {
   const value = event.target.closest('button')?.dataset.rule;
   if (value) { rule.value = value; filter(); }
 });
-document.querySelectorAll('.jump a').forEach(link => link.addEventListener('click', event => {
+document.querySelectorAll('.jump a, button[data-page]').forEach(link => link.addEventListener('click', event => {
     event.preventDefault();
     search.value = '';
     rule.value = '';
     severity.value = link.dataset.severityLink || '';
+    if (pages) pages.value = link.dataset.page || '';
+    if (changed) changed.checked = link.hasAttribute('data-changed');
     filter();
     search.focus({preventScroll:true});
     document.getElementById('all-findings').scrollIntoView();
