@@ -124,7 +124,13 @@ private enum SiteIcon {
     }
 
     private static func thumbnail(_ data: Data) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let metadata = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, metadata),
+              (1...64).contains(CGImageSourceGetCount(source)),
+              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, metadata) as? [CFString: Any],
+              let width = info[kCGImagePropertyPixelWidth] as? Int,
+              let height = info[kCGImagePropertyPixelHeight] as? Int,
+              (1...2048).contains(width), (1...2048).contains(height) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: 64

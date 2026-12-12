@@ -58,7 +58,10 @@ xcrun swiftc "${swift_flags[@]}" "${sparkle_flags[@]}" -O "${app_sources[@]}" -o
 
 mkdir "$work/SiteAudit.iconset"
 xcrun swift "$root/macos/Icon.swift" "$work/SiteAudit.iconset"
-iconutil -c icns "$work/SiteAudit.iconset" -o "$contents/Resources/SiteAudit.icns"
+iconutil -c icns "$work/SiteAudit.iconset" -o "$contents/Resources/AuditLens.icns"
+test -s "$contents/Resources/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$contents/Info.plist").icns"
+mkdir -p "$contents/Resources/en.lproj"
+printf '%s\n' '"CFBundleDisplayName" = "Site Audit";' '"CFBundleName" = "Site Audit";' > "$contents/Resources/en.lproj/InfoPlist.strings"
 
 minimum=$(python3 "$root/macos/minimum-system.py" "$contents/MacOS/SiteAudit" "$contents/Helpers/site-audit" "$contents"/Frameworks/*.dylib)
 /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion $minimum" "$contents/Info.plist"
