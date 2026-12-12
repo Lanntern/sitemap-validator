@@ -640,7 +640,14 @@ class AuditTest(unittest.TestCase):
             self.assertIn("(prefers-color-scheme: dark)", page)
 
     def test_delivery_lint_distinguishes_report_only_csp_and_revalidation(self):
-        report = self.audit("--only", "sitemap", "--delivery", "--fail-on", "never", target="/delivery.xml")
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "security.html"
+            report = self.audit("--only", "sitemap", "--delivery", "--fail-on", "never",
+                                "--html", str(html), target="/delivery.xml")
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("Security basics<small>1 document", view)
+            self.assertIn("Enforced CSP present 0", view)
+            self.assertIn("Framing restriction 0", view)
         page = report["pages"][0]["delivery"]
         self.assertFalse(page["enforced_csp"])
         self.assertTrue(page["report_only_csp"])
@@ -689,6 +696,10 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(4, len(audit["cache"]["assets"]))
             self.assertNotIn("finding", next(x for x in audit["cache"]["assets"] if "0123abcd" in x["url"]))
             view = html.read_text(encoding="utf-8")
+            self.assertIn("0/1 CLS ≤ 0.03", view)
+            self.assertIn("href='#page-1'", view)
+            self.assertIn("Review first", view)
+            self.assertIn("Security basics<small>Not measured", view)
             self.assertIn("3 need attention / 4 checked", view)
             self.assertIn("Pass · Versioned URL and immutable cache", view)
             self.assertIn("no-store prevents storing the asset", view)
