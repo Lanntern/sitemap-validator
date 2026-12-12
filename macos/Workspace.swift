@@ -257,6 +257,7 @@ final class Workspace: ObservableObject {
     private let engine = Engine()
     private let defaults: UserDefaults
     private var comparisonWork: [URL] = []
+    private var dismissedAutomaticComparison = Set<UUID>()
     private var exportWork: URL?
 
     init(disk: ReportDisk = ReportDisk(), defaults: UserDefaults = .standard, engineOverride: URL? = nil) {
@@ -552,7 +553,10 @@ final class Workspace: ObservableObject {
         }
     }
 
-    func removeComparison() { comparison = nil }
+    func removeComparison() {
+        if let comparison { dismissedAutomaticComparison.insert(comparison.currentID) }
+        comparison = nil
+    }
 
     func updateNote(_ record: ReportRecord, note: String) {
         guard let index = records.firstIndex(where: { $0.id == record.id }) else { return }
@@ -642,11 +646,31 @@ final class Workspace: ObservableObject {
             let html = folder.appendingPathComponent("report.html")
             let json = try await restore(record, in: folder, name: "current.json")
             try await renderer.run(["report", json.path, "--html", html.path], in: folder, findingsAreSuccess: false)
+            var automatic: Comparison?
+            if let options = record.metadata.options, !dismissedAutomaticComparison.contains(record.id),
+               let earlier = previous(for: record).first(where: { $0.metadata.options == options }) {
+                do {
+                    let baseline = try await restore(earlier, in: folder, name: "baseline.json")
+                    defer { try? FileManager.default.removeItem(at: baseline) }
+                    let changes = folder.appendingPathComponent("changes.html")
+                    try await renderer.run(["report", json.path, "--baseline", baseline.path, "--html", changes.path],
+                                           in: folder, findingsAreSuccess: false)
+                    automatic = Comparison(currentID: record.id, previousID: earlier.id, html: changes)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // The single scan is still viewable if an earlier report cannot be read.
+                }
+            }
             try FileManager.default.removeItem(at: json)
             try Task.checkCancellation()
             guard selectedReport?.id == record.id else { return }
             comparisonWork.append(folder)
             retained = true
+            if let automatic, comparison?.currentID != record.id,
+               records.contains(where: { $0.id == automatic.previousID }) {
+                comparison = automatic
+            }
             displayedReport = DisplayedReport(id: record.id, content: .success(html))
         } catch is CancellationError {
         } catch {

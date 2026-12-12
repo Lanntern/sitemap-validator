@@ -119,6 +119,28 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
         << " browser checks</p><p class=muted>"
         << (report.complete ? "Configured checks completed." : "Coverage was limited. See findings for details.")
         << "</p></header>";
+    if (!report.baseline.isNull()) {
+        out << "<section aria-labelledby=changes><h2 id=changes>New and worsened findings</h2>";
+        const auto& statuses = report.baseline["current_status"];
+        std::vector<size_t> actionable;
+        for (size_t i = 0; i < report.findings.size(); ++i) {
+            const auto& status = statuses[static_cast<Json::ArrayIndex>(i)];
+            if (status == "new" || status == "escalated") actionable.push_back(i);
+        }
+        if (actionable.empty()) {
+            out << "<p>No new or worsened findings in the checks that ran.</p>";
+        } else {
+            out << "<p>" << actionable.size() << " findings</p><ul>";
+            for (auto i : actionable) {
+                const auto& issue = report.findings[i];
+                out << "<li><a href=\"#finding-" << i << "\">" << escape(issue.message) << "</a>"
+                    << " <span class=muted>" << escape(issue.severity) << "</span>"
+                    << "<br><code>" << escape(issue.url) << "</code></li>";
+            }
+            out << "</ul>";
+        }
+        out << "<p><a href=\"#all-findings\">All findings</a></p></section>";
+    }
     out << "<h2>Sitemaps</h2><div class=table-scroll><table><thead><tr><th scope=col>URL</th><th scope=col>Entries</th>"
            "<th scope=col>Valid lastmod</th><th scope=col>Missing lastmod</th><th scope=col>HTTP</th><th scope=col>Parent</th></tr></thead><tbody>";
     for (const auto& sitemap : report.sitemaps) {
@@ -178,7 +200,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
     }
     std::map<string, unsigned> counts;
     for (const auto& issue : report.findings) ++counts[issue.code];
-    out << "<h2>Findings</h2><div class=filters>"
+    out << "<h2 id=all-findings>Findings</h2><div class=filters>"
            "<label>Search <input id=search type=search></label>"
            "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
            "<option>warning</option><option>info</option></select></label>"
@@ -198,7 +220,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}
     writer["indentation"] = "  ";
     for (size_t i = 0; i < report.findings.size(); ++i) {
         const auto& issue = report.findings[i];
-        out << "<details data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
+        out << "<details id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
             << "\"><summary><span class=tag>"
             << escape(issue.severity) << "</span>";
         if (!report.baseline.isNull()) {
@@ -249,7 +271,19 @@ function filter(save = true) {
 }
 restore();
 filter(false);
-window.addEventListener('hashchange', () => { restore(); filter(false); });
+function reveal() {
+  const match = /^#(finding-\d+|all-findings)$/.exec(location.hash);
+  if (!match) return;
+  const target = document.getElementById(match[1]);
+  if (!target) return;
+  if (target.tagName === 'DETAILS') {
+    target.open = true;
+    target.querySelector('summary').focus();
+  }
+  target.scrollIntoView();
+}
+reveal();
+window.addEventListener('hashchange', () => { restore(); filter(false); reveal(); });
 search.addEventListener('input', () => filter());
 severity.addEventListener('change', () => filter());
 rule.addEventListener('change', () => filter());

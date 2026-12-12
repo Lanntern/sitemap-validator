@@ -48,6 +48,13 @@ struct MacSmoke {
         try await finish(workspace)
         let recent = workspace.records[0]
         guard let old = workspace.previous(for: recent).first else { throw SmokeFailure("Previous scan missing") }
+        await workspace.display(recent)
+        guard let changes = workspace.comparison, changes.previousID == old.id else {
+            throw SmokeFailure("Repeat scan did not open on its prior compatible baseline")
+        }
+        let changesHTML = try String(contentsOf: changes.html, encoding: .utf8)
+        try check(changesHTML.contains("New and worsened findings"), "Regression overview missing")
+        workspace.removeComparison()
         workspace.compare(recent, with: old)
         try await finish(workspace)
         try check(workspace.comparison.map { FileManager.default.fileExists(atPath: $0.html.path) } == true,

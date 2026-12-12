@@ -191,3 +191,11 @@ SITE_AUDIT_MAC_SMOKE=1 bash macos/package.sh
 The build produces a native ZIP for the build machine's architecture in `build/macos`. The GitHub workflow packages Apple silicon by default for macOS app changes. Choose **macos-intel** in the manual workflow for Intel. Default CI bundles are ad hoc signed. A build with a Developer ID may set `SITE_AUDIT_MAC_SIGN_IDENTITY`; notarization still requires an Apple developer account and a separate submission.
 
 Browser checks use an installed Chromium-based browser. Enable live Search Console in Advanced scan options after saving a read-only token in Settings. Report notes stay in the local library when exporting or sharing a report.
+
+### macOS releases and updates
+
+Install a tagged build from [GitHub Releases](https://github.com/Lanntern/sitemap-validator/releases). In the app, use **Site Audit → Check for Updates**. On a build with a signed update channel, **Settings → Updates** also offers automatic installation. On builds without the channel, the app checks the public release list and offers the GitHub download.
+
+The release workflow runs from the `release/macos` branch. Set the version in `macos/VERSION`, edit `macos/ReleaseNotes.md`, test the commit, then advance that branch. Each published version gets a permanent Git tag and SHA-256 checksum. The current pipeline targets Apple silicon.
+
+To activate Sparkle, generate an Ed25519 PEM key offline (`openssl genpkey -algorithm ED25519`). Store the PEM as the repository Actions secret `SPARKLE_PRIVATE_KEY`. Extract the public key as raw 32-byte Base64 with `openssl pkey -in key.pem -pubout -outform DER | tail -c 32 | openssl base64 -A` and set the repository Actions variable `SITE_AUDIT_SPARKLE_PUBLIC_KEY`. GitHub Releases must be publicly readable for the appcast and archive to download without credentials. Keep a secure backup of the private key. Existing users install one build with the embedded public key to enroll in the signed channel.

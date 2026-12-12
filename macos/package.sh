@@ -18,6 +18,9 @@ contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Frameworks,Resources}
 cp "$root/macos/Info.plist" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" >/dev/null
+if [[ -n ${SITE_AUDIT_MAC_VERSION:-} ]]; then
+    python3 "$root/macos/release.py" version "$contents/Info.plist" "$SITE_AUDIT_MAC_VERSION"
+fi
 # Require explicit opt-in rather than silently overwrite an earlier package.
 archive="$output/Site-Audit-macOS-$arch.zip"
 [[ ! -e "$archive" ]] || { echo "Package already exists: $archive" >&2; exit 2; }
@@ -39,11 +42,18 @@ core_sources=(
 app_sources=(
     "${core_sources[@]}"
     "$root/macos/ReportBrowser.swift"
+    "$root/macos/Updates.swift"
     "$root/macos/OptionsViews.swift"
     "$root/macos/SiteAuditApp.swift"
 )
 swift_flags=(-parse-as-library -swift-version 5 -enable-bare-slash-regex -target "$arch-apple-macosx14.0")
-xcrun swiftc "${swift_flags[@]}" -O "${app_sources[@]}" -o "$contents/MacOS/SiteAudit"
+sparkle_flags=("-Xlinker" "-rpath" "-Xlinker" "@executable_path/../Frameworks")
+if [[ -n ${SITE_AUDIT_SPARKLE_FRAMEWORK:-} ]]; then
+    python3 "$root/macos/release.py" configure "$contents/Info.plist"
+    ditto "$SITE_AUDIT_SPARKLE_FRAMEWORK" "$contents/Frameworks/Sparkle.framework"
+    sparkle_flags+=(-F "$contents/Frameworks" -framework Sparkle)
+fi
+xcrun swiftc "${swift_flags[@]}" "${sparkle_flags[@]}" -O "${app_sources[@]}" -o "$contents/MacOS/SiteAudit"
 
 mkdir "$work/SiteAudit.iconset"
 xcrun swift "$root/macos/Icon.swift" "$work/SiteAudit.iconset"
@@ -58,7 +68,16 @@ sign_args=(--force --sign "$identity")
 if [[ "$identity" != "-" ]]; then sign_args+=(--options runtime --timestamp); fi
 while IFS= read -r -d '' library; do
     codesign "${sign_args[@]}" "$library"
-done < <(find "$contents/Frameworks" -type f -print0)
+done < <(find "$contents/Frameworks" -maxdepth 1 -name '*.dylib' -type f -print0)
+if [[ -n ${SITE_AUDIT_SPARKLE_FRAMEWORK:-} && "$identity" != "-" ]]; then
+    framework="$contents/Frameworks/Sparkle.framework/Versions/B"
+    codesign "${sign_args[@]}" "$framework/Autoupdate"
+    codesign "${sign_args[@]}" "$framework/Updater.app"
+    for service in "$framework"/XPCServices/*.xpc; do
+        if [[ -d "$service" ]]; then codesign "${sign_args[@]}" "$service"; fi
+    done
+    codesign "${sign_args[@]}" "$contents/Frameworks/Sparkle.framework"
+fi
 codesign "${sign_args[@]}" "$contents/Helpers/site-audit"
 codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"

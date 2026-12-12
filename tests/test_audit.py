@@ -451,11 +451,28 @@ class AuditTest(unittest.TestCase):
             saved = directory / "report.json"
             html = directory / "rendered.html"
             csv = directory / "findings.csv"
+            report["findings"].append({
+                "severity": "warning", "code": "test.regression", "url": report["target"],
+                "message": "A test regression.", "evidence": {"observed": "fixture"},
+            })
             report["sitemaps"][0]["entries"] = "<img src=x onerror=alert(1)>"
             saved.write_text(json.dumps(report), encoding="utf-8")
             subprocess.run([BINARY, "report", saved, "--baseline", saved, "--html", html, "--csv", csv],
                            capture_output=True, check=True, timeout=15)
-            self.assertIn("Baseline comparison", html.read_text(encoding="utf-8"))
+            rendered = html.read_text(encoding="utf-8")
+            self.assertIn("Baseline comparison", rendered)
+            self.assertIn("No new or worsened findings", rendered)
+            baseline = directory / "baseline.json"
+            original = json.loads(saved.read_text(encoding="utf-8"))
+            original["findings"] = []
+            baseline.write_text(json.dumps(original), encoding="utf-8")
+            self.assertTrue(report["findings"])
+            subprocess.run([BINARY, "report", saved, "--baseline", baseline, "--html", html],
+                           capture_output=True, check=True, timeout=15)
+            rendered = html.read_text(encoding="utf-8")
+            self.assertIn('href="#finding-0"', rendered)
+            self.assertIn("id=finding-0", rendered)
+            self.assertLess(rendered.index("New and worsened findings"), rendered.index("<h2>Sitemaps"))
             self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html.read_text(encoding="utf-8"))
             self.assertIn("severity,code", csv.read_text(encoding="utf-8"))
             response = subprocess.run([BINARY, "report", saved, "--html", saved],

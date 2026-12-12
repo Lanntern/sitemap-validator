@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct SiteAuditApplication: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var workspace = Workspace()
+    @StateObject private var updates = AppUpdates()
 
     var body: some Scene {
         Window("Site Audit", id: "workspace") {
@@ -36,6 +37,13 @@ struct SiteAuditApplication: App {
                     appDelegate.workspace = workspace
                     await workspace.load()
                 }
+                .task { await updates.scheduledChecks() }
+                .alert("Software Update", isPresented: Binding(
+                    get: { updates.message != nil }, set: { if !$0 { updates.message = nil } }
+                )) {
+                    Button("OK") { updates.message = nil }
+                    Button("Open Releases") { updates.openReleases(); updates.message = nil }
+                } message: { Text(updates.message ?? "") }
                 .onOpenURL { url in
                     if url.isFileURL { workspace.importReport(url) }
                 }
@@ -43,6 +51,13 @@ struct SiteAuditApplication: App {
         .defaultSize(width: 1080, height: 752)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") { updates.checkNow() }
+                    .disabled(updates.checking)
+                if let version = updates.version {
+                    Button("Download Site Audit \(version)…") { updates.openReleases() }
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Scan") { workspace.newScan() }
                     .keyboardShortcut("n")
@@ -80,7 +95,25 @@ struct SiteAuditApplication: App {
                 .disabled(workspace.selectedReport == nil)
             }
         }
-        Settings { ApplicationSettings(workspace: workspace) }
+        Settings {
+            TabView {
+                ApplicationSettings(workspace: workspace)
+                    .tabItem { Label("General", systemImage: "gearshape") }
+                Form {
+                    Button("Check for Updates…") { updates.checkNow() }
+                        .disabled(updates.checking)
+                    if updates.hasSignedChannel {
+                        Toggle("Install updates automatically", isOn: $updates.automaticallyInstall)
+                    }
+                    if let version = updates.version {
+                        Button("Download Site Audit \(version)…") { updates.openReleases() }
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(minWidth: 430, minHeight: 230)
+                .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
+            }
+        }
     }
 
     private func runCurrent() {
