@@ -236,6 +236,7 @@ final class Workspace: ObservableObject {
 
     @Published var selection: SidebarSelection? = .compose
     @Published var address = ""
+    @Published var restartingForUpdate = false
     @Published var options = ScanOptions()
     @Published private(set) var presets: [String: ScanOptions] = [:]
     @Published var search = ""
@@ -449,7 +450,7 @@ final class Workspace: ObservableObject {
     }
 
     func runDueScan(now: Date = Date()) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         let due = sites.indices.filter { (sites[$0].schedule?.nextRun ?? .distantFuture) <= now }
         guard let index = due.min(by: { (sites[$0].schedule?.nextRun ?? .distantFuture) <
                                         (sites[$1].schedule?.nextRun ?? .distantFuture) }),
@@ -478,7 +479,7 @@ final class Workspace: ObservableObject {
     }
 
     private func start(_ text: String, options: ScanOptions, title: String?, scheduled: Bool = false) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             let target = try ScanTarget.parse(text)
             var audit = try options.arguments(browserPath: configuredBrowser())
@@ -593,7 +594,7 @@ final class Workspace: ObservableObject {
     }
 
     private func run(_ kind: Kind, onFailure: ((Error) -> Void)? = nil, operation: @escaping @MainActor () async throws -> Void) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         let id = UUID()
         let task = Task { @MainActor [self] in
             defer { finish(id) }
@@ -691,7 +692,7 @@ final class Workspace: ObservableObject {
     }
 
     func moveToTrash(_ record: ReportRecord) {
-        guard loaded, !phase.isBusy else { return }
+        guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             try FileManager.default.trashItem(at: record.directory, resultingItemURL: nil)
             if completedInBackground == record.id { completedInBackground = nil }

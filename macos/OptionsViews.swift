@@ -66,11 +66,22 @@ struct AuditOptionsView: View {
             }
         }
         Section {
-            DisclosureGroup("Advanced", isExpanded: Binding {
-                advanced
-            } set: { value in
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { advanced = value }
-            }) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { advanced.toggle() }
+            } label: {
+                HStack {
+                    Text("Advanced")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(advanced ? 90 : 0))
+                }
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(advanced ? "Expanded" : "Collapsed")
+            if advanced {
                 if options.mode.supportsBrowser {
                     Picker("Google PageSpeed", selection: Binding(
                         get: { options.pageSpeed ?? "" },
@@ -329,10 +340,13 @@ struct ApplicationSettings: View {
                         NSWorkspace.shared.activateFileViewerSelecting([app])
                     }
                 }
-                Button("Check for Updates…") { updates.checkNow() }
+                Button(updates.hasSignedChannel ? "Check and Install Updates" : "Check for Updates…") { updates.checkNow() }
                     .disabled(updates.checking)
                 if updates.hasSignedChannel {
-                    Toggle("Install updates automatically", isOn: $updates.automaticallyInstall)
+                    if updates.progress != nil { UpdateProgressRow(updates: updates) }
+                    Text("Manual checks install available updates and restart Site Audit when your work finishes.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Toggle("Download scheduled updates automatically", isOn: $updates.automaticallyInstall)
                 }
                 if let version = updates.version {
                     Button("Download Site Audit \(version)…") { updates.openReleases() }
@@ -378,5 +392,20 @@ struct ApplicationSettings: View {
             browserSelectionError = workspace.selectBrowser(url) ?
                 nil : "Choose Chrome for Testing or chrome-headless-shell."
         }
+    }
+}
+
+struct UpdateProgressRow: View {
+    @ObservedObject var updates: AppUpdates
+
+    var body: some View {
+        HStack {
+            if updates.checking { ProgressView().controlSize(.small) }
+            else { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green) }
+            Text(updates.progress ?? "").font(.callout)
+            Spacer()
+            if let cancel = updates.cancel { Button("Cancel", action: cancel) }
+        }
+        .accessibilityElement(children: .contain)
     }
 }

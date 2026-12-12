@@ -703,7 +703,16 @@ class AuditTest(unittest.TestCase):
                 item.querySelector('a').focus({preventScroll:true});
                 if (panel.hidden) return;
                 document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
-                if (panel.hidden) document.body.dataset.previewResult = 'pass';
+                if (!panel.hidden) return;
+                const row = document.querySelector('summary');
+                row.scrollIntoView({block:'center'});
+                const rect = row.getBoundingClientRect();
+                const target = document.elementFromPoint(rect.right - 5, rect.top + rect.height / 2);
+                if (target.closest('summary') !== row) return;
+                target.click();
+                if (!row.parentElement.open) return;
+                target.click();
+                if (!row.parentElement.open) document.body.dataset.previewResult = 'pass';
             });
             </script>""".replace("NONCE", nonce)
             html.write_text(page.replace("</main>", probe + "</main>"), encoding="utf-8")
