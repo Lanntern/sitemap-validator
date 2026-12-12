@@ -209,3 +209,21 @@ Turn on **Strict page audit** in the Mac app. The CLI equivalent is `--quality -
 - The cache grade audits observed scripts, stylesheets, fonts, images, and media. It penalizes absent freshness, stale responses, lifetimes shorter than one year, and unsafe long-lived mutable URLs. Use a new filename hash or release version whenever an asset changes. HTML stays outside the static-asset policy.
 - Axe runs its default rules on rendered pages. Findings retain rule IDs, selectors, WCAG tags, examples, and manual-review items. This is automated coverage of the pages visited.
 - Visible copy checks use common English typo rules, optional codespell-format `typo->suggestion` dictionaries, and cross-page consistency for numeric and English month-name dates. Set `--date-format YYYY-MM-DD` to enforce a specific style in the CLI.
+
+## Browser scenarios
+
+Add `--deep` for focused page scenarios. Regular HTTP scans and `--quality` still use their existing scope.
+
+```sh
+site-audit https://example.com/ --browser chromium --deep --axe-script /path/to/axe.min.js \
+  --browser-url / --browser-url /search --repeat 3 --crawl 100 \
+  --json current.json --html current.html
+```
+
+On macOS, turn on **Strict page audit** and **Test interactions and repeat visits**. The report lists each scenario and its coverage, including scrolling, keyboard focus, reflow, themes, repeated cold measurements and a primed warm visit. Run separate scans with the same options for baseline comparisons. The browser uses temporary profiles. Deep Chromium scans isolate each page in its own browser context. Cache results distinguish browser cache, conditional revalidation, service worker, network, and unobserved loads. CDN response headers are listed independently. Repeated lab timings use the local browser and network.
+
+Use native `<details>` for automatically discoverable menu checks. On a test deployment, add `data-site-audit-menu` to an open/close control, `data-site-audit-search` to a search input, or `data-site-audit-filter` to a filter button. The audit can type “audit” into the marked search input and activate marked controls. Keep markers on read-only actions. Mark a read-only internal link with `data-site-audit-navigation` to test returning from a real page. Without a marked link, the Back probe returns from a blank document. Browser findings can include diagnostic screenshots.
+
+Set a canonical date format with `--date-format YYYY-MM-DD`. Use `--copy-style style.json` for site-specific spellings, capitalizations, and units. For example, `{"language":"en","ignore":["Gryphline"],"preferred":{"kb":"kB","database server":"database host"}}`. Keys in `preferred` are observed forms. Values are the forms to use. The browser checks visible copy. Automated accessibility findings and manual review results appear separately.
+
+Add `--crux` and provide `SITE_AUDIT_CRUX_KEY` for optional CrUX p75 field metrics. The audit sends the supplied HTTPS page path without query parameters and falls back to origin scope when page data is unavailable. Leave the option off for local-only reports. For engine-specific focus and layout checks, start a local Safari or Firefox WebDriver and add `--webdriver safari=http://127.0.0.1:4444` or `--webdriver firefox=http://127.0.0.1:4445`. These checks use the first three selected pages. Open the driver only on the local interface.

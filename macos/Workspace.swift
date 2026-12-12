@@ -104,7 +104,7 @@ final class Engine {
     var executableOverride: URL?
 
     func run(_ arguments: [String], in directory: URL, findingsAreSuccess: Bool,
-             searchConsoleToken: String? = nil, progress: ((ScanProgress) -> Void)? = nil) async throws {
+             searchConsoleToken: String? = nil, cruxKey: String? = nil, progress: ((ScanProgress) -> Void)? = nil) async throws {
         try Task.checkCancellation()
         guard child == nil else { throw AppError.launchFailed }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/site-audit")
@@ -121,6 +121,7 @@ final class Engine {
         process.arguments = arguments
         var environment = ProcessInfo.processInfo.environment
         environment["SITE_AUDIT_GSC_TOKEN"] = searchConsoleToken
+        environment["SITE_AUDIT_CRUX_KEY"] = cruxKey
         environment["SITE_AUDIT_MAC_SYSTEM_CA"] = "1"
         process.environment = environment
         process.standardOutput = FileHandle.nullDevice
@@ -449,7 +450,7 @@ final class Workspace: ObservableObject {
         do {
             let target = try ScanTarget.parse(text)
             var audit = try options.arguments(browserPath: configuredBrowser())
-            if audit.contains("--quality"),
+            if audit.contains("--quality") || audit.contains("--deep"),
                let script = Bundle.main.url(forResource: "axe.min", withExtension: "js") {
                 audit += ["--axe-script", script.path]
             }
@@ -460,6 +461,7 @@ final class Workspace: ObservableObject {
             } else {
                 searchConsoleToken = nil
             }
+            let cruxKey = audit.contains("--crux") ? try AuditKeychain.token(.crux) : nil
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
             let startingSelection = selection
@@ -475,7 +477,7 @@ final class Workspace: ObservableObject {
                 let json = stage.appendingPathComponent("report.json")
                 try await engine.run([target.absoluteString, "--progress", "--json", json.path,
                                       "--cache-dir", disk.cache.path] + audit, in: stage, findingsAreSuccess: true,
-                                     searchConsoleToken: searchConsoleToken) { [weak self] event in
+                                     searchConsoleToken: searchConsoleToken, cruxKey: cruxKey) { [weak self] event in
                     guard let self, self.phase.isScan else { return }
                     self.updateProgress(event)
                 }

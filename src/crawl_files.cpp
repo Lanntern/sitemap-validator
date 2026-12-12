@@ -58,8 +58,16 @@ bool valid_utf8(std::string_view text) {
 bool html_payload(const Response& response) {
     auto head = lower(trim(std::string_view(response.body).substr(0, 512)));
     if (head.starts_with("\xef\xbb\xbf")) head = trim(std::string_view(head).substr(3));
+    while (head.starts_with("<!--")) {
+        const auto end = head.find("-->");
+        if (end == string::npos) break;
+        head = trim(std::string_view(head).substr(end + 3));
+    }
+    const auto mime = lower(response.header("content-type"));
     return head.starts_with("<!doctype html") || head.starts_with("<html") ||
-           head.starts_with("<head") || head.starts_with("<body");
+           head.starts_with("<head") || head.starts_with("<body") ||
+           ((mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml")) &&
+            head.starts_with('<'));
 }
 
 bool successful_file(const Url& url, const Response& response, const string& name, size_t limit,
@@ -239,6 +247,9 @@ void audit_robots(const Url& url, const Response& response, const Options& optio
             else if (!sitemaps.insert(sitemap->absolute).second)
                 emit("info", "duplicate_sitemap", "Sitemap directive is repeated.", line.number);
             else ++sitemap_count;
+        } else if (key == "content-signal" || key == "agentmap") {
+            if (line.value.empty()) emit("warning", "empty_extension", "Optional extension directive has no value.", line.number);
+            else emit("info", "extension_directive", "Optional extension does not alter core crawl rules: " + key, line.number);
         } else if (key == "crawl-delay" || key == "noindex") {
             emit("info", "google_unsupported_directive", line.key + " has no effect on Googlebot in robots.txt.", line.number);
         } else if (key.empty()) {

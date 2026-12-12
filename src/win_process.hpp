@@ -132,10 +132,30 @@ public:
         startup.StartupInfo.hStdOutput = output.get();
         startup.StartupInfo.hStdError = error.get();
         startup.lpAttributeList = attributes;
+        struct Environment {
+            wchar_t* block = GetEnvironmentStringsW();
+            ~Environment() { if (block) FreeEnvironmentStringsW(block); }
+        } parent;
+        if (!parent.block) fail("Cannot read the child environment");
+        std::vector<wchar_t> environment;
+        for (auto entry = parent.block; *entry;) {
+            const std::wstring_view value(entry);
+            const auto confidential = [&](const wchar_t* prefix) {
+                const std::wstring_view key(prefix);
+                return value.size() >= key.size() &&
+                       CompareStringOrdinal(value.data(), static_cast<int>(key.size()), prefix,
+                                            static_cast<int>(key.size()), TRUE) == CSTR_EQUAL;
+            };
+            if (!confidential(L"SITE_AUDIT_GSC_TOKEN=") && !confidential(L"SITE_AUDIT_CRUX_KEY="))
+                environment.insert(environment.end(), entry, entry + value.size() + 1);
+            entry += value.size() + 1;
+        }
+        if (environment.empty()) environment.push_back(L'\0');
+        environment.push_back(L'\0');
         PROCESS_INFORMATION info{};
         if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-                            CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
-                            nullptr, nullptr, &startup.StartupInfo, &info)) fail("Cannot start child process");
+                            CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                            environment.data(), nullptr, &startup.StartupInfo, &info)) fail("Cannot start child process");
         result.process = Handle(info.hProcess);
         Handle thread(info.hThread);
         if (!AssignProcessToJobObject(result.job.get(), result.process.get()) ||

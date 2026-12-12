@@ -329,13 +329,15 @@ public:
                     })) urls.push_back(page);
                 }
             }
-            run_browser(options, urls, report);
+            run_browser(options, urls, origins, report);
+            if (!options.webdriver.empty()) audit_webdrivers(options, urls, origins, report);
             if (options.quality) {
                 audit_date_consistency(options, report);
                 report.coalesce_cache_findings();
             }
         }
         advanced_audit(options, root, origins, report);
+        if (options.deep) audit_site_graph(options, origins, report);
         if (!assets.isNull()) {
             options.step("media");
             audit_extensions(options, origins, assets, report);

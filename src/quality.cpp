@@ -28,14 +28,14 @@ std::optional<unsigned> seconds(std::string_view text) {
 }
 
 struct Policy {
-    std::optional<unsigned> age;
-    bool revalidate = false, store = true, immutable = false;
+    std::optional<unsigned> age, shared_age;
+    bool revalidate = false, store = true, immutable = false, private_cache = false;
 };
 
 Policy policy(const Value& headers) {
     Policy result;
     const auto directives = lower(read(headers, "cache-control"));
-    bool seen_max_age = false;
+    bool seen_max_age = false, seen_shared_age = false;
     size_t i = 0;
     while (i < directives.size()) {
         auto end = directives.find(',', i);
@@ -45,6 +45,11 @@ Policy policy(const Value& headers) {
         if (key == "no-cache") result.revalidate = true;
         if (key == "no-store") result.store = false;
         if (key == "immutable") result.immutable = true;
+        if (key == "private") result.private_cache = true;
+        if (key == "s-maxage") {
+            result.shared_age = seen_shared_age || eq == string::npos ? std::nullopt : seconds(part.substr(eq + 1));
+            seen_shared_age = true;
+        }
         if (key == "max-age") {
             result.age = seen_max_age || eq == string::npos ? std::nullopt : seconds(part.substr(eq + 1));
             seen_max_age = true;
@@ -90,6 +95,10 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
             std::ranges::any_of(hash[1].str(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
         const bool versioned = std::regex_search(filename, version) || hashed_build;
         evidence["versioned_filename"] = versioned;
+        evidence["immutable"] = settings.immutable;
+        evidence["private"] = settings.private_cache;
+        if (settings.shared_age && !settings.private_cache && settings.store)
+            evidence["shared_freshness_seconds"] = *settings.shared_age;
         evidence["third_party"] = parsed && parsed->origin != (final_origin.empty() ? page.origin : final_origin);
         if (settings.age) {
             evidence["freshness_seconds"] = *settings.age;
@@ -124,6 +133,14 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
                 report.add(editable && code == "cache.asset_not_fresh" ? "error" : "warning", code,
                            address, message, {}, 0, advice, finding_evidence);
             }
+        }
+        if (parsed && !evidence["third_party"].asBool() && settings.store && !settings.private_cache) {
+            const auto vary = lower(read(asset["headers"], "vary"));
+            if (vary.find("cookie") != string::npos || vary.find("user-agent") != string::npos ||
+                vary.find("authorization") != string::npos)
+                report.add("warning", "cache.high_cardinality_vary", address,
+                           "A public static asset varies by a request field with many possible values.", {}, 0,
+                           "Verify that these variants are needed and measure their effect on shared cache reuse.", evidence);
         }
         result["assets"].append(std::move(evidence));
     }
@@ -194,18 +211,33 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
         static const std::regex word(R"([A-Za-z]+(?:['-][A-Za-z]+)*)");
         try {
             const auto replacements = dictionary(options);
-            std::set<string> reported;
+            std::set<string> ignored;
+            if (!options.copy_style.empty()) {
+                const auto style = read_json(utf8_path(options.copy_style));
+                if (!style.isObject()) throw std::runtime_error("Copy style expects a JSON object.");
+                for (const auto& entry : style["ignore"]) if (entry.isString()) ignored.insert(lower(entry.asString()));
+            }
+            struct Match { string example, excerpt; unsigned count = 0; };
+            std::map<string, Match> reported;
             for (auto it = std::sregex_iterator(text.begin(), text.end(), word); it != std::sregex_iterator(); ++it) {
                 const auto key = lower(it->str());
                 const auto suggested = replacements.find(key);
-                if (suggested == replacements.end() || reported.size() >= 60 || !reported.insert(key).second) continue;
-                Value evidence;
-                evidence["matched"] = it->str();
-                evidence["suggestion"] = suggested->second;
+                if (suggested == replacements.end() || ignored.contains(key) ||
+                    (!reported.contains(key) && reported.size() >= 60)) continue;
+                auto& row = reported[key];
+                if (row.count++ > 0) continue;
+                row.example = it->str();
                 const auto offset = static_cast<size_t>(it->position());
                 const auto begin = offset > 24 ? offset - 24 : 0;
-                evidence["excerpt"] = text.substr(begin, offset - begin + it->length() + 24);
-                report.add("warning", "copy.possible_typo", url.absolute, "Possible typo: " + it->str(),
+                row.excerpt = text.substr(begin, offset - begin + it->length() + 24);
+            }
+            for (const auto& [key, row] : reported) {
+                Value evidence;
+                evidence["matched"] = row.example;
+                evidence["suggestion"] = replacements.at(key);
+                evidence["count"] = row.count;
+                evidence["excerpt"] = row.excerpt;
+                report.add("warning", "copy.possible_typo", url.absolute, "Possible typo: " + row.example,
                            {}, 0, "Review the excerpt and suggested spelling in the page source.", evidence);
             }
             copy["possible_typos"] = static_cast<unsigned>(reported.size());
@@ -214,6 +246,47 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
         }
     }
 
+    if (!options.copy_style.empty() && !text.empty()) try {
+        const auto style = read_json(utf8_path(options.copy_style));
+        const auto requested_locale = lower(read(style, "language"));
+        const auto& forms = style["preferred"];
+        if ((requested_locale.empty() || language == requested_locale ||
+             language.starts_with(requested_locale + "-")) && forms.isObject()) {
+            const auto folded = lower(text);
+            unsigned checked = 0;
+            const auto word_char = [](unsigned char ch) {
+                return ch >= 128 || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+            };
+            for (const auto& variant : forms.getMemberNames()) {
+                const auto wanted = read(forms, variant.c_str());
+                if (variant.empty() || wanted.empty() || wanted == variant || variant.size() > 120 || ++checked > 200) continue;
+                const auto needle = lower(variant);
+                unsigned count = 0;
+                Value examples(Json::arrayValue);
+                size_t start = 0;
+                while ((start = folded.find(needle, start)) != string::npos) {
+                    const auto end = start + needle.size();
+                    if ((start == 0 || !word_char(folded[start-1])) &&
+                        (end == folded.size() || !word_char(folded[end])) &&
+                        text.compare(start, needle.size(), wanted) != 0 &&
+                        (needle == lower(wanted) || text.compare(start, needle.size(), variant) == 0)) {
+                        ++count;
+                        if (examples.size() < 5) examples.append(text.substr(start, needle.size()));
+                    }
+                    start = end;
+                }
+                if (!count) continue;
+                Value row;
+                row["preferred"] = wanted;
+                row["count"] = count;
+                row["examples"] = std::move(examples);
+                report.add("warning", "copy.preferred_form", url.absolute, "Visible copy uses a different editorial form.", {}, 0,
+                           "Use the preferred form from the project’s style file.", row);
+            }
+        }
+    } catch (const std::exception& error) {
+        report.add("warning", "copy.style_unavailable", url.absolute, error.what());
+    }
     static const std::regex date(R"(\b([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/\.][0-9]{1,2}[/\.][0-9]{4})\b)");
     auto& formats = copy["date_formats"];
     formats = Value(Json::objectValue);
