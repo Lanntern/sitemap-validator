@@ -68,7 +68,7 @@ string location(const string& address) {
     return parsed->path.substr(parsed->path.rfind('/') + 1);
 }
 
-int cache_checks(const Url& page, const Value& assets, Value& result, Report& report) {
+int cache_checks(const Url& page, const string& final_origin, const Value& assets, Value& result, Report& report) {
     static const std::regex version(R"((?:^|[._-])(?:[0-9a-f]{8,}|[0-9]+\.[0-9]+\.[0-9]+|v[0-9]+)(?:[._-]|$))", std::regex::icase);
     static const std::regex build_hash(R"(-([A-Za-z0-9_-]{8,16})\.[A-Za-z0-9]+$)");
     unsigned missed = 0, short_lived = 0, mutable_long = 0, emitted = 0;
@@ -90,7 +90,7 @@ int cache_checks(const Url& page, const Value& assets, Value& result, Report& re
             std::ranges::any_of(hash[1].str(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
         const bool versioned = std::regex_search(filename, version) || hashed_build;
         evidence["versioned_filename"] = versioned;
-        evidence["third_party"] = parsed && parsed->origin != page.origin;
+        evidence["third_party"] = parsed && parsed->origin != (final_origin.empty() ? page.origin : final_origin);
         if (settings.age) {
             evidence["freshness_seconds"] = *settings.age;
             evidence["remaining_freshness_seconds"] = *settings.age - std::min(*settings.age, age);
@@ -271,7 +271,7 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
 Value audit_quality(const Options& options, const Url& url, const Value& rendered, const Value& assets,
                     const Value& axe, Report& report) {
     Value result;
-    const auto network_penalty = cache_checks(url, assets, result["cache"], report);
+    const auto network_penalty = cache_checks(url, read(rendered, "page_origin"), assets, result["cache"], report);
     const auto timing_penalty = timing(url, rendered, result["lab"], report);
     if (!assets.empty() && assets.size() < 1500) result["cache"]["score"] = 100 - network_penalty;
     if (assets.size() >= 1500)

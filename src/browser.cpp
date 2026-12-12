@@ -280,16 +280,18 @@ constexpr auto inspection = R"JS((() => {
 })())JS";
 
 constexpr auto quality_observer = R"JS((() => {
-  const state = globalThis.__siteAuditVitals = { lcp_ms: null, cls: 0, blocking_ms: 0, observers: [] };
+  if (globalThis.__siteAuditVitals) return;
+  const state = globalThis.__siteAuditVitals = { lcp_ms: null, cls: null, blocking_ms: null, observers: [] };
   let first = 0, last = 0, session = 0;
   const observe = (type, record) => {
-    if (!PerformanceObserver.supportedEntryTypes.includes(type)) return;
+    if (!PerformanceObserver.supportedEntryTypes.includes(type)) return false;
     const observer = new PerformanceObserver(list => list.getEntries().forEach(record));
     observer.observe({type, buffered: true});
     state.observers.push([observer, record]);
+    return true;
   };
   observe('largest-contentful-paint', e => state.lcp_ms = e.startTime);
-  observe('layout-shift', e => {
+  if (observe('layout-shift', e => {
     if (e.hadRecentInput) return;
     if (!session || e.startTime - last >= 1000 || e.startTime - first >= 5000) {
       session = 0;
@@ -298,8 +300,8 @@ constexpr auto quality_observer = R"JS((() => {
     last = e.startTime;
     session += e.value;
     state.cls = Math.max(state.cls, session);
-  });
-  observe('longtask', e => state.blocking_ms += Math.max(0, e.duration - 50));
+  })) state.cls = 0;
+  if (observe('longtask', e => state.blocking_ms += Math.max(0, e.duration - 50))) state.blocking_ms = 0;
 })())JS";
 
 constexpr auto quality_snapshot = R"JS((() => {
@@ -308,7 +310,7 @@ constexpr auto quality_snapshot = R"JS((() => {
   const nav = performance.getEntriesByType('navigation')[0];
   return {lcp_ms: state?.lcp_ms ?? null, cls: state?.cls ?? null, blocking_ms: state?.blocking_ms ?? null,
     ttfb_ms: nav ? nav.responseStart - nav.startTime : null,
-    language: document.documentElement.lang,
+    page_origin: location.origin, language: document.documentElement.lang,
     text: (document.body?.innerText || '').slice(0, 180000)};
 })())JS";
 
@@ -516,6 +518,7 @@ public:
                         if (output.isMember("exceptionDetails")) throw std::runtime_error("Page inspection script failed.");
                         return output["result"]["value"];
                     };
+                    evaluate(quality_observer);
                     vitals = evaluate(quality_snapshot);
                     if (!axe_source.empty()) {
                         options.step("accessibility", url.absolute);
