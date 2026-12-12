@@ -69,17 +69,26 @@ string location(const string& address) {
 }
 
 int cache_checks(const Url& page, const Value& assets, Value& result, Report& report) {
-    static const std::regex version(R"((?:^|[._-])(?:[0-9a-f]{8,}|[0-9]+.[0-9]+.[0-9]+)(?:[._-]|$))", std::regex::icase);
+    static const std::regex version(R"((?:^|[._-])(?:[0-9a-f]{8,}|[0-9]+\.[0-9]+\.[0-9]+|v[0-9]+)(?:[._-]|$))", std::regex::icase);
+    static const std::regex build_hash(R"(-([A-Za-z0-9_-]{8,16})\.[A-Za-z0-9]+$)");
     unsigned missed = 0, short_lived = 0, mutable_long = 0, emitted = 0;
     result["assets"] = Value(Json::arrayValue);
-    constexpr auto safe_cache = "Put a content hash or a release version in the filename and update references when it changes. Then serve that versioned URL with Cache-Control: public, max-age=31536000, immutable. Keep HTML revalidatable.";
+    constexpr auto safe_cache =
+        "For assets shared by all visitors, put a content hash or release version in the filename, "
+        "update references on deploy, and use Cache-Control: public, max-age=31536000, immutable. "
+        "Keep personalized responses private and HTML revalidatable.";
     for (const auto& asset : assets) {
         auto evidence = asset;
         const auto address = read(asset, "url");
         const auto parsed = parse_url(address);
         const auto settings = policy(asset["headers"]);
         const auto age = seconds(read(asset["headers"], "age")).value_or(0);
-        const bool versioned = std::regex_search(location(address), version);
+        const auto filename = location(address);
+        std::smatch hash;
+        const bool hashed_build = std::regex_search(filename, hash, build_hash) &&
+            std::ranges::any_of(hash[1].str(), [](unsigned char ch) { return ch >= 'A' && ch <= 'Z'; }) &&
+            std::ranges::any_of(hash[1].str(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
+        const bool versioned = std::regex_search(filename, version) || hashed_build;
         evidence["versioned_filename"] = versioned;
         evidence["third_party"] = parsed && parsed->origin != page.origin;
         if (settings.age) {
