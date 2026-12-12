@@ -115,7 +115,7 @@ jobs:
   linux:
     needs: scope
     if: >-
-      always() &&
+      !cancelled() &&
       ((github.event_name != 'workflow_dispatch' && needs.scope.outputs.skip_linux != 'true') ||
        (github.event_name == 'workflow_dispatch' && inputs.checks == 'full'))
     runs-on: ubuntu-24.04
@@ -157,7 +157,7 @@ jobs:
   macos:
     needs: [scope, linux]
     if: >-
-      always() &&
+      !cancelled() &&
       ((github.event_name == 'pull_request' && needs.linux.result == 'success' && needs.scope.outputs.mac_app != 'false') ||
        (github.event_name == 'workflow_dispatch' && inputs.checks != 'windows' &&
         (needs.linux.result == 'success' || needs.linux.result == 'skipped')))
@@ -196,7 +196,7 @@ jobs:
   windows:
     needs: scope
     if: >-
-      always() &&
+      !cancelled() &&
       ((github.event_name == 'push' && needs.scope.outputs.skip_windows != 'true') ||
        (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'full')))
     runs-on: windows-2022
