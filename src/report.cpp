@@ -1499,7 +1499,7 @@ document.addEventListener('DOMContentLoaded',()=>{
             const auto loss = metric.deduction(value.asDouble());
             out << "<strong class=" << (value.asDouble() > metric.error ? "critical" : loss ? "caution" : "normal")
                 << ">" << value.asDouble() << unit << "</strong><small>Target ≤ " << metric.warning << unit << "</small>";
-            if (metric.near(value.asDouble())) out << badge("Near miss") << " +" << value.asDouble()-metric.warning << unit;
+            if (metric.is_near_miss(value.asDouble())) out << badge("Near miss") << " +" << value.asDouble()-metric.warning << unit;
             if (loss) {
                 if (explain) out << "<b>−" << loss << " points</b>";
                 else out << "<b>Over target</b>";
