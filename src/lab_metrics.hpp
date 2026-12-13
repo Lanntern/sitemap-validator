@@ -5,11 +5,11 @@ struct Metric {
     const char* key; const char* label;
     double warning, error;
     const char* guidance;
-    constexpr bool near(double value) const {
+    constexpr bool is_near_miss(double value) const {
         return value > warning && value < warning * 1.05;
     }
     constexpr int deduction(double value) const {
-        return near(value) ? 0 : value > error ? 35 : value > warning ? 16 : 0;
+        return is_near_miss(value) ? 0 : value > error ? 35 : value > warning ? 16 : 0;
     }
 };
 inline constexpr Metric metrics[] = {

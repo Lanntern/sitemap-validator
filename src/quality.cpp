@@ -289,7 +289,7 @@ int timing(const Url& page, const Value& rendered, Value& result, Report& report
         if (!value.isNumeric()) continue;
         ++observed;
         if (value.asDouble() <= metric.warning) continue;
-        const bool near = metric.near(value.asDouble());
+        const bool within_margin = metric.is_near_miss(value.asDouble());
         const bool error = value.asDouble() > metric.error;
         penalty += metric.deduction(value.asDouble());
         Value evidence;
@@ -313,8 +313,8 @@ int timing(const Url& page, const Value& rendered, Value& result, Report& report
             else guidance = "The first byte took the most time. Check redirects, edge cache hits and origin latency.";
             result["paint"]["guidance"] = guidance;
         }
-        report.add(near ? "near_miss" : error ? "error" : "warning", string("performance.") + metric.key, page.absolute,
-                   string(metric.label) + (near ? " was within 5% above target." : " exceeded the strict lab budget."), {}, 0, guidance, evidence);
+        report.add(within_margin ? "near_miss" : error ? "error" : "warning", string("performance.") + metric.key, page.absolute,
+                   string(metric.label) + (within_margin ? " was within 5% above target." : " exceeded the strict lab budget."), {}, 0, guidance, evidence);
     }
     result["observed_metrics"] = observed;
     return observed == 4 ? std::min(100, penalty) : -1;
