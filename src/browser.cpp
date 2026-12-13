@@ -114,6 +114,7 @@ class DevTools {
 #endif
     int id = 0;
     string buffer;
+    size_t message_start = 0, searched = 0;
     Json::StreamWriterBuilder writer;
     std::unique_ptr<Json::CharReader> reader;
 
@@ -234,15 +235,22 @@ public:
 
     std::optional<Value> receive(Clock::time_point deadline) {
         for (;;) {
-            auto separator = buffer.find('\0');
+            auto separator = buffer.find('\0', searched);
             if (separator != string::npos) {
                 Value message;
                 string errors;
-                if (!reader->parse(buffer.data(), buffer.data() + separator, &message, &errors))
+                if (!reader->parse(buffer.data() + message_start, buffer.data() + separator, &message, &errors))
                     throw std::runtime_error("Invalid DevTools protocol response");
-                buffer.erase(0, separator + 1);
+                message_start = searched = separator + 1;
                 return message;
             }
+            // Compact only when more bytes are needed. Never search an
+            // incomplete frame twice, including after a deadline expires.
+            if (message_start) {
+                buffer.erase(0, message_start);
+                message_start = 0;
+            }
+            searched = buffer.size();
             char chunk[8192];
 #ifdef _WIN32
             DWORD available = 0;
@@ -273,7 +281,7 @@ public:
         while (auto message = receive(deadline)) {
             if ((*message)["id"].asInt() == wanted) {
                 if (message->isMember("error")) throw std::runtime_error(method + ": " + (*message)["error"]["message"].asString());
-                return (*message)["result"];
+                return std::move((*message)["result"]);
             }
             handle_event(*message);
         }
@@ -887,7 +895,7 @@ public:
         auto state = call("Runtime.evaluate", evaluation);
         if (state.isMember("exceptionDetails") || !state["result"]["value"].isObject())
             throw std::runtime_error("Browser DOM inspection did not return a result");
-        auto metadata = state["result"]["value"];
+        auto& metadata = state["result"]["value"];
         if (inline_csp && xml) {
             finding("warning", "browser.xml_viewer_csp",
                     "An inline-style CSP violation occurred while displaying XML. Chromium’s built-in XML tree may be affected.");

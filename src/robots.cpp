@@ -66,7 +66,15 @@ bool matches(std::string_view path, std::string_view pattern) {
 }
 }
 
-std::vector<RobotsRule> crawler_rules(const string& body, const string& agent) {
+// Exact text that must precede the first wildcard or final anchor.
+static constexpr int linear_limit = 16;
+static std::string_view literal(const RobotsRule& rule) {
+    std::string_view text = rule.pattern;
+    if (text.ends_with('$')) text.remove_suffix(1);
+    return text.substr(0, text.find('*'));
+}
+
+RobotsRules crawler_rules(const string& body, const string& agent) {
     std::string_view raw(body);
     if (raw.starts_with("\xef\xbb\xbf")) raw.remove_prefix(3);
     const auto product = lower(agent);
@@ -98,17 +106,38 @@ std::vector<RobotsRule> crawler_rules(const string& body, const string& agent) {
             if (group.contains(product)) exact.push_back(std::move(rule));
         }
     }
-    return found_exact ? exact : generic;
+    RobotsRules result;
+    result.entries = found_exact ? std::move(exact) : std::move(generic);
+    if (result.entries.size() > linear_limit)
+        std::ranges::sort(result.entries, {}, literal);
+    return result;
 }
 
-std::optional<RobotsRule> blocking_rule(const std::vector<RobotsRule>& rules, const string& path) {
-    auto normalized = normalize(path);
+std::optional<RobotsRule> blocking_rule(const RobotsRules& rules, const string& path) {
+    if (rules.entries.empty()) return std::nullopt;
+    const auto normalized = normalize(path);
     const RobotsRule* selected = nullptr;
-    for (const auto& rule : rules) {
-        if (!matches(normalized, rule.pattern)) continue;
+    auto consider = [&](const RobotsRule& rule) {
+        if (!matches(normalized, rule.pattern)) return;
+        // Sorting must preserve allow-on-tie and the first disallow line.
         if (!selected || rule.pattern.size() > selected->pattern.size() ||
-            (rule.pattern.size() == selected->pattern.size() && rule.allow)) selected = &rule;
+            (rule.pattern.size() == selected->pattern.size() &&
+             (rule.allow || (!selected->allow && rule.line < selected->line)))) selected = &rule;
+    };
+    auto first = rules.entries.begin(), last = rules.entries.end();
+    // In each sorted range all literal prefixes agree up to depth.
+    // Test terminal rules, then follow only the matching next byte.
+    for (size_t depth = 0; last - first > linear_limit; ++depth) {
+        while (first != last && literal(*first).size() == depth) consider(*first++);
+        if (depth == normalized.size()) { last = first; break; }
+        if (last - first <= linear_limit) break;
+        auto next = [depth](const RobotsRule& r) { return static_cast<unsigned char>(r.pattern[depth]); };
+        const auto range = std::ranges::equal_range(first, last,
+            static_cast<unsigned char>(normalized[depth]), {}, next);
+        first = range.begin();
+        last = range.end();
     }
+    for (; first != last; ++first) consider(*first);
     if (selected && !selected->allow) return *selected;
     return std::nullopt;
 }

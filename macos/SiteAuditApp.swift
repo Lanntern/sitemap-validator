@@ -312,11 +312,13 @@ struct WorkspaceView: View {
     }
 
     private var sidebar: some View {
-        List(selection: $workspace.selection) {
+        let sites = workspace.filteredSites
+        let groups = historyGroups
+        return List(selection: $workspace.selection) {
             Label("New Scan", systemImage: "plus.circle").tag(SidebarSelection.compose)
-            if !workspace.filteredSites.isEmpty {
+            if !sites.isEmpty {
                 Section("Saved Sites") {
-                    ForEach(workspace.filteredSites) { site in
+                    ForEach(sites) { site in
                         Label {
                             Text(site.name).lineLimit(1)
                         } icon: {
@@ -333,9 +335,9 @@ struct WorkspaceView: View {
                     }
                 }
             }
-            if !workspace.filteredRecords.isEmpty {
+            if !groups.isEmpty {
                 Section("History") {
-                    ForEach(historyGroups) { group in
+                    ForEach(groups) { group in
                         let expanded = historyExpansion(group.id)
                         Button {
                             workspace.selection = .history(group.id)
@@ -374,7 +376,7 @@ struct WorkspaceView: View {
         .navigationTitle("Site Audit")
         .overlay {
             if workspace.loaded && !workspace.search.isEmpty &&
-                workspace.filteredRecords.isEmpty && workspace.filteredSites.isEmpty {
+                groups.isEmpty && sites.isEmpty {
                 ContentUnavailableView.search(text: workspace.search)
                     .allowsHitTesting(false)
             }
@@ -659,11 +661,13 @@ struct ReportDetail: View {
             })
         }
         .sheet(isPresented: $compareSheet) {
+            let history = workspace.previous(for: report)
+            let selected = history.first { $0.id == previousID }
             VStack(alignment: .leading, spacing: 16) {
                 Text("Compare Reports").font(.title2.bold())
                 Picker("Earlier scan", selection: $previousID) {
                     Text("Choose a scan").tag(UUID?.none)
-                    ForEach(workspace.previous(for: report)) { earlier in
+                    ForEach(history) { earlier in
                         Text(earlier.metadata.created.formatted(date: .abbreviated, time: .standard))
                             .tag(Optional(earlier.id))
                     }
@@ -672,14 +676,14 @@ struct ReportDetail: View {
                     Spacer()
                     Button("Cancel") { compareSheet = false }.keyboardShortcut(.cancelAction)
                     Button("Compare") {
-                        if let earlier = workspace.previous(for: report).first(where: { $0.id == previousID }) {
+                        if let earlier = selected {
                             compareSheet = false
                             workspace.compare(report, with: earlier)
                         }
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!workspace.previous(for: report).contains(where: { $0.id == previousID }))
+                    .disabled(selected == nil)
                 }
             }
             .padding(22)

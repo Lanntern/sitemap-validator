@@ -46,6 +46,8 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(text-ops-test tests/text_ops.cpp)
+    add_test(NAME text-ops COMMAND text-ops-test)
     add_executable(desktop-invariants desktop/invariants_test.cpp)
     add_test(NAME desktop-invariants COMMAND desktop-invariants)
     if(WIN32)
