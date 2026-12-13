@@ -184,6 +184,8 @@ enum ScanFrequency: String, Codable, CaseIterable, Sendable {
 struct ScanSchedule: Codable, Equatable, Sendable {
     var frequency: ScanFrequency
     var nextRun: Date
+    var lastAttempt: Date?
+    var lastComplete: Date?
 }
 
 struct SavedSite: Codable, Identifiable, Hashable, Sendable {

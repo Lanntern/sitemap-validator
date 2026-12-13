@@ -458,11 +458,12 @@ final class Workspace: ObservableObject {
         guard let index = due.min(by: { (sites[$0].schedule?.nextRun ?? .distantFuture) <
                                         (sites[$1].schedule?.nextRun ?? .distantFuture) }),
               var schedule = sites[index].schedule else { return }
+        schedule.lastAttempt = now
         schedule.nextRun = schedule.frequency.advance(due: schedule.nextRun, past: now)
         sites[index].schedule = schedule
         persistSites()
         let site = sites[index]
-        start(site.target.absoluteString, options: site.options, title: site.name, scheduled: true)
+        start(site.target.absoluteString, options: site.options, title: site.name, scheduledSite: site.id, attempt: now)
     }
 
     func previous(for record: ReportRecord) -> [ReportRecord] {
@@ -505,7 +506,8 @@ final class Workspace: ObservableObject {
         start(record.snapshot.target, options: record.metadata.options ?? defaultOptions, title: record.metadata.title)
     }
 
-    private func start(_ text: String, options: ScanOptions, title: String?, scheduled: Bool = false) {
+    private func start(_ text: String, options: ScanOptions, title: String?, scheduledSite: UUID? = nil, attempt: Date? = nil) {
+        let scheduled = scheduledSite != nil
         guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             let target = try ScanTarget.parse(text)
@@ -570,6 +572,12 @@ final class Workspace: ObservableObject {
                     } else {
                         completedInBackground = record.id
                     }
+                }
+                if let scheduledSite, let attempt, record.snapshot.coverageComplete,
+                   let index = sites.firstIndex(where: { $0.id == scheduledSite }),
+                   sites[index].schedule?.lastAttempt == attempt {
+                    sites[index].schedule?.lastComplete = Date()
+                    persistSites()
                 }
                 notify(record, scheduled: scheduled)
             }

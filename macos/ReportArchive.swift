@@ -43,6 +43,7 @@ struct ReportArchive: Codable {
             return bits ^ (bits >> 31)
         }
         try data.withUnsafeBytes { bytes in
+            var cuts = 0
             var start = 0
             var hash: UInt64 = 0
             for index in 0..<bytes.count {
@@ -52,7 +53,12 @@ struct ReportArchive: Codable {
                 let property = byte == 10 && end + 2 < bytes.count &&
                     bytes[end] == 32 && bytes[end + 1] == 32 && bytes[end + 2] == 34
                 let length = end - start
-                if property || length == 64 * 1024 || (length >= 2048 && (hash & 8191) == 0) {
+                // Keep ordinary chunk boundaries stable. After 32k cuts a
+                // 4 KiB floor bounds even a 256 MiB report to 98,305 entries.
+                let dense = cuts >= 32768
+                if length == 64 * 1024 || ((!dense || length >= 4096) &&
+                    (property || (length >= 2048 && (hash & 8191) == 0))) {
+                    cuts += 1
                     try body(start..<end)
                     start = end
                     hash = 0
