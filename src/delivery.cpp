@@ -50,7 +50,7 @@ void check_delivery(const Url& url, const Response& response, Value& page, Repor
     auto& summary = page["delivery"];
     const auto final = parse_url(response.final_url);
     const bool https = final && final->origin.starts_with("https://");
-    const auto emit = [&](const char* level, const char* rule, const char* header, const char* message, const char* fix) {
+    const auto emit = [&](const char* level, const char* rule, const char* header, const string& message, const char* fix) {
         Value evidence;
         evidence["header"] = header;
         evidence["final_url"] = response.final_url;
@@ -191,6 +191,27 @@ void check_delivery(const Url& url, const Response& response, Value& page, Repor
         emit("warning", "headers.referrer_broad", "Referrer-Policy", "The explicit referrer policy can share more URL detail than the browser default.",
              "Use strict-origin-when-cross-origin or a stricter policy that suits the site.");
 
+    for (const auto* key : {"cross-origin-opener-policy", "cross-origin-embedder-policy", "cross-origin-resource-policy"}) {
+        const auto value=response.header(key);
+        const auto token=lower(trim(value.substr(0,value.find(';'))));
+        if (token.empty()) continue;
+        const string name=key;
+        const bool valid=name=="cross-origin-resource-policy" ?
+            (token=="same-origin" || token=="same-site" || token=="cross-origin") :
+            name=="cross-origin-embedder-policy" ? (token=="unsafe-none" || token=="require-corp" || token=="credentialless") :
+            (token=="unsafe-none" || token=="same-origin" || token=="same-origin-allow-popups" || token=="noopener-allow-popups");
+        if (!valid) emit("info","headers.isolation_token",key,"Unrecognized cross-origin policy value.",
+            "Check the header token and test embedded resources and sign-in popups before deploying.");
+    }
+    for (const auto& permission: split(lower(response.header("permissions-policy")), ',')) {
+        const auto eq=permission.find('=');
+        if (eq==string::npos || trim(permission.substr(eq+1))!="*") continue;
+        const auto feature=trim(permission.substr(0,eq));
+        if (feature=="camera" || feature=="microphone" || feature=="geolocation")
+            emit("info","headers.permission_wildcard","Permissions-Policy",
+                "The policy allows any origin to request "+feature+".",
+                "Limit the feature to required origins. Use an empty allowlist if no frame needs it.");
+    }
     const auto cookies = response.headers.find("set-cookie");
     if (cookies != response.headers.end()) {
         for (const auto& cookie : cookies->second) {
@@ -209,10 +230,18 @@ void check_delivery(const Url& url, const Response& response, Value& page, Repor
                 (name.starts_with("__Secure-") && !secure))
                 emit("warning", "headers.cookie_prefix", "Set-Cookie", "A cookie does not meet its prefix requirements.",
                      "Review Secure, Domain and Path for the affected prefixed cookie.");
+            if (!attributes.contains("httponly")) summary["cookies_readable_by_script"]=summary["cookies_readable_by_script"].asUInt()+1;
+            if (!attributes.contains("samesite")) summary["cookies_implicit_samesite"]=summary["cookies_implicit_samesite"].asUInt()+1;
             if (https && !secure)
                 emit("info", "headers.cookie_without_secure", "Set-Cookie", "An HTTPS response sets a cookie without Secure.",
                      "Mark cookies restricted to HTTPS with Secure. Review whether the cookie is required.");
         }
+        if (summary.isMember("cookies_readable_by_script"))
+            emit("info","headers.cookie_script_access","Set-Cookie","A cookie omits HttpOnly.",
+                 "Set HttpOnly on server-managed session cookies. Leave intentional script access alone.");
+        if (summary.isMember("cookies_implicit_samesite"))
+            emit("info","headers.cookie_samesite_default","Set-Cookie","A cookie relies on the browser’s SameSite default.",
+                 "Choose Lax or Strict where possible. Test cross-site sign-in before changing the policy.");
     }
 }
 

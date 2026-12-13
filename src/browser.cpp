@@ -293,6 +293,7 @@ constexpr auto inspection = R"JS((() => {
     .filter(x => ['robots','googlebot'].includes(x.name.toLowerCase())).map(x => x.content);
   return {url: location.href, content_type: d.contentType, html, title: d.title,
     canonical, robots, h1: d.querySelectorAll('h1').length, language: d.documentElement?.lang || '',
+    description_text: d.querySelector('head meta[name="description" i]')?.content.trim().slice(0,2048)||'',
     description: [...d.querySelectorAll('head meta[name]')].some(x => x.name.toLowerCase() === 'description' && x.content.trim())};
 })())JS";
 
@@ -436,9 +437,10 @@ class PageAudit {
     Report& report;
     const std::set<string>& origins;
     string scenario;
+    Value transport;
     struct Transfer {
         string address;
-        bool browser_cache = false, service_worker = false;
+        bool browser_cache = false, service_worker = false, sets_cookie = false;
         int status = 0, wire_status = 0;
         std::optional<Json::UInt64> bytes;
     };
@@ -506,6 +508,9 @@ public:
         } else if (name == "Network.requestServedFromCache" && transfer != transfers.end()) {
             transfer->second.browser_cache = true;
         } else if (name == "Network.responseReceivedExtraInfo" && transfer != transfers.end()) {
+            if (params["headers"].isObject())
+                for (const auto& key : params["headers"].getMemberNames())
+                    if (lower(key)=="set-cookie") transfer->second.sets_cookie=true;
             transfer->second.wire_status = params["statusCode"].asInt();
         } else if (name == "Network.loadingFinished" && transfer != transfers.end()) {
             const auto& bytes = params["encodedDataLength"];
@@ -540,7 +545,18 @@ public:
                                     response["fromPrefetchCache"].asBool();
                 row.service_worker = response["fromServiceWorker"].asBool();
             }
-            if (inspect_quality && params["type"]=="Document" && field(params,"frameId")==frame_id) document_request=request_id;
+            if (inspect_quality && params["type"]=="Document" && field(params,"frameId")==frame_id) {
+                document_request=request_id;
+                transport=Value(Json::objectValue);
+                transport["http_protocol"]=field(response,"protocol");
+                const auto& security=response["securityDetails"];
+                if (security.isObject() && security["validTo"].isNumeric()) {
+                    transport["tls"]=field(security,"protocol");
+                    const auto now=std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+                    const auto days=(security["validTo"].asDouble()-double(now))/86400;
+                    if (days>=0 && days<100000) transport["certificate_days_remaining"]=static_cast<int>(days);
+                }
+            }
             if (started && blocked_api.empty() && status==200 && (field(response,"url").starts_with("https://") || field(response,"url").starts_with("http://")) && !response["fromDiskCache"].asBool() &&
                 !response["fromServiceWorker"].asBool() && cdn.size()<2000) {
                 const auto address=field(response,"url");
@@ -750,6 +766,32 @@ public:
                 deadline = Clock::now() + std::chrono::seconds(options.timeout);
                 unsigned sampled_files = 0;
                 const auto final_address = parse_url(field(metadata, "url"));
+                if (transport.isObject()) {
+                    metadata["transport"]=transport;
+                    if (transport["certificate_days_remaining"].isInt() && transport["certificate_days_remaining"].asInt()<14)
+                        report.add("info","delivery.certificate_renewal",url.absolute,
+                            "The observed certificate expires within two weeks.",{},0,
+                            "Confirm automatic renewal and check the certificate served by the edge.",transport);
+                }
+                std::map<string,Value> origins;
+                for (const auto& [id,transfer]:transfers) {
+                    if (!transfer.address.starts_with("https://") && !transfer.address.starts_with("http://")) continue;
+                    const auto address=parse_url(transfer.address);
+                    if (!address || !final_address) continue;
+                    auto& row=origins[address->origin];
+                    row["origin"]=address->origin;
+                    row["external"]=address->origin!=final_address->origin;
+                    row["requests"]=row["requests"].asUInt()+1;
+                    row["cookie_responses"]=row["cookie_responses"].asUInt()+unsigned(transfer.sets_cookie);
+                    if (transfer.bytes) row["bytes"]=row["bytes"].asUInt64()+*transfer.bytes;
+                    else row["pending"]=row["pending"].asUInt()+1;
+                }
+                std::vector<Value> costs;
+                for (const auto& [origin,row]:origins) costs.push_back(row);
+                std::stable_sort(costs.begin(),costs.end(),[](const auto& a,const auto& b){
+                    return a["bytes"].asUInt64()>b["bytes"].asUInt64();
+                });
+                for (const auto& cost:costs) metadata["origin_costs"].append(cost);
                 for (const auto& [request, transfer] : transfers) {
                     const auto it = quality_assets.find(transfer.address);
                     if (it == quality_assets.end() || !transfer.bytes) continue;
@@ -1075,6 +1117,21 @@ public:
                                 screen["deviceScaleFactor"] = dpr; screen["mobile"] = false;
                                 call("Emulation.setDeviceMetricsOverride", screen);
                             };
+                            for (const auto& [width,height] : {std::pair{1280,900}, {640,450}, {780,375}, {375,780}}) {
+                                apply(width,height,1);
+                                evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
+                                auto sample=evaluate(scenarios::layout);
+                                sample["height"]=height;
+                                if (sample["document_width"].asInt()>width+4) {
+                                    Value issue;
+                                    issue["viewport_width"]=width;
+                                    issue["document_width"]=sample["document_width"];
+                                    report.add("info","a11y.viewport_overflow",url.absolute,
+                                        "Page width exceeds the viewport.",{},0,
+                                        "Inspect fixed widths and long text. Keep intentional horizontal scrolling inside its component.",issue);
+                                }
+                                result["viewports"].append(sample);
+                            }
                             apply(320, 780, 1);
                             evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
                             result["reflow"] = evaluate(scenarios::layout);
@@ -1314,6 +1371,7 @@ public:
             for (Json::ArrayIndex i = 0; i < controls.size(); ++i) {
                 auto row = controls[i];
                 std::vector<double> times;
+                Value memory(Json::arrayValue);
                 bool clipped = false, keyboard = false, touch = false, mouse = false;
                 for (unsigned trial=0; trial<(slow?3u:1u); ++trial) for (const string mode : {"mouse","keyboard","touch"}) {
                     evaluate("siteAudit.mode='" + mode + "'");
@@ -1354,6 +1412,30 @@ public:
                     call("Input.dispatchMouseEvent",pos);
                     evaluate(review::reset);
                     wait_events(80);
+                    if (slow && mode=="touch") {
+                        const auto settled=metrics();
+                        if (settled["JSHeapUsedSize"].isNumeric() && settled["Nodes"].isNumeric()) {
+                            Value point;
+                            point["heap_bytes"]=settled["JSHeapUsedSize"];
+                            point["nodes"]=settled["Nodes"];
+                            memory.append(point);
+                        }
+                    }
+                }
+                if (memory.size()==3) {
+                    row["after_reset"]=memory;
+                    auto growth=[&](const char* key,double minimum) {
+                        return memory[1][key].asDouble()>memory[0][key].asDouble()+minimum &&
+                               memory[2][key].asDouble()>memory[1][key].asDouble()+minimum;
+                    };
+                    if (growth("nodes",100) && growth("heap_bytes",512*1024)) {
+                        Value evidence;
+                        evidence["selector"]=row["selector"];
+                        evidence["after_reset"]=memory;
+                        report.add("info","performance.control_growth",url.absolute,
+                            "Heap and node counts grew after three interaction cycles.",{},0,
+                            "Repeat with garbage collection between cycles. Check retained nodes and listeners before diagnosing a leak.",evidence);
+                    }
                 }
                 std::ranges::sort(times);
                 if (times.size()>=3) {
@@ -1375,12 +1457,43 @@ public:
 
     Value inspect_page(auto& call, auto& evaluate, auto& wait_events) {
         auto result = evaluate(review::inspect);
+        result["worker"]=evaluate(R"JS((async()=>{
+          if (!navigator.serviceWorker) return {status:"Unavailable"};
+          try {
+            const registration=await navigator.serviceWorker.getRegistration();
+            if (!registration) return {status:"No matching registration"};
+            return {scope:new URL(registration.scope).pathname,controlled:!!navigator.serviceWorker.controller,
+              update_via_cache:registration.updateViaCache,waiting:!!registration.waiting};
+          } catch { return {status:"Registration unavailable"} }
+        })())JS",true);
         auto notify = [&](const char* key, const char* rule, const char* message, const char* fix) {
             if (result[key].empty()) return;
             Value evidence;
             evidence[key]=result[key];
             report.add("info",rule,url.absolute,message,{},0,fix,evidence);
         };
+        notify("language_tag","i18n.language_tag","The browser could not parse the document language tag.",
+               "Check the BCP 47 tag on html, including hyphens between language and region.");
+        notify("direction","i18n.direction","Check the document reading direction.",
+               "Use dir=rtl for right-to-left pages and dir=auto for mixed user text.");
+        notify("unlabelled","forms.label","Visible fields have no obvious label.",
+               "Associate a visible label with each field using for and id.");
+        notify("autofill","forms.autocomplete","Fields omit an explicit autocomplete purpose.",
+               "For personal details use email, tel, current-password or new-password as applicable.");
+        notify("keyboard_hint","forms.keyboard","A text field requests email or telephone autofill without a matching keyboard.",
+               "Set type or inputmode to email or tel.");
+        notify("error_link","forms.error_link","Invalid fields lack an explicit link to error text.",
+               "Connect the error with aria-describedby or aria-errormessage and test the announcement.");
+        notify("paste","forms.paste","Inline code may cancel paste.",
+               "Allow password managers and clipboard input. Validate the resulting value.");
+        notify("focus_order","a11y.focus_order","Positive tabindex changes keyboard order.",
+               "Match DOM order to reading order and remove positive tabindex values.");
+        notify("rich_fields","seo.rich_fields","Structured data may be missing rich result fields.",
+               "Check the listed fields against the complete linked graph before adding markup.");
+        notify("low_priority_lcp","performance.low_priority_lcp","The largest paint image explicitly requests low priority.",
+               "Remove the low priority hint and compare median LCP before raising priority.");
+        notify("lcp_connection","performance.lcp_connection","Connecting to the largest paint image origin took over 100 ms.",
+               "Test a preconnect link for this origin early in the head and compare cold loads.");
         notify("reader_gaps","copy.reader_gap","Removing inline controls changes the text.",
                "Check the extracted sentence. Keep essential wording outside controls or provide an equivalent text alternative.");
         notify("expired","copy.past_deadline","An expiry label or countdown references a past date.",
@@ -1779,6 +1892,25 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                 break;
             }
             options.step("browser", {}, ++completed, urls.size());
+        }
+        for (const string key:{"title","description_text"}) {
+            std::map<string,std::set<string>> by_text;
+            for (const auto& page:report.browsers) {
+                if (!page["html"].asBool() || !page[key].isString()) continue;
+                auto text=lower(trim(page[key].asString()));
+                if (text.empty() || text.size()>=2048) continue;
+                const auto address=field(page,"url");
+                if (!address.empty()) by_text[text].insert(address);
+            }
+            for (const auto& [text,pages]:by_text) if (pages.size()>1) {
+                Value evidence;
+                evidence["sample"]=text;
+                evidence["pages"]=static_cast<unsigned>(pages.size());
+                for (const auto& page:pages)
+                    report.add("info",key=="title"?"seo.duplicate_title":"seo.duplicate_description",page,
+                        key=="title"?"Rendered pages share a title.":"Rendered pages share a meta description.",{},0,
+                        "Check canonical variants first. Give distinct indexable pages unique summaries.",evidence);
+            }
         }
     } catch (const std::exception& error) {
         report.complete = false;

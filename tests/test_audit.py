@@ -199,6 +199,8 @@ A brief introduction.
             body = f'<urlset xmlns="{NS}"><url><loc>{base}/delivery</loc></url></urlset>'
         elif self.path == "/delivery":
             extra["ETag"] = '"delivery"'
+            extra["Permissions-Policy"] = "camera=*, geolocation=()"
+            extra["Cross-Origin-Resource-Policy"] = "sameorigin"
             extra["X-Large-Fixture"] = "z" * 7400
             extra["Cache-Control"] = "public, max-age=60"
             extra["Content-Security-Policy-Report-Only"] = "script-src 'unsafe-inline'; frame-ancestors 'none'"
@@ -217,6 +219,8 @@ A brief introduction.
 <details><summary>Test menu</summary>More</details>
 <p>Expires 2020-01-01 <span role="button">today</span></p>
 <div aria-hidden="true" style="color:#eee;background:white" id="skip-contrast">Invisible to AT</div><p>2025-01-19 and 21/01/2025</p>
+<form><input type=email id=contact tabindex=2><input aria-label="Phone" autocomplete=tel></form>
+<script type="application/ld+json">{"@type":"Product","name":"Example"}</script>
 <p class=same>Existing interface</p><button></button><script src="/quality.js"></script></main></body></html>"""
         elif self.path == "/quality.js":
             content_type = "text/javascript"
@@ -578,6 +582,36 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(two["diagnostics"]["discovery"]["crawl_complete"])
             self.assertEqual(2, two["diagnostics"]["discovery"]["reached_urls"])
 
+    def test_project_policy_and_sarif(self):
+        data = self.audit("--sitemap-only", target="/discovery.xml")
+        url = self.base + "/example"
+        data["findings"] = [{"code":"test.example","url":url,"message":"Sample","severity":"error"}]
+        data["browser_pages"] = [{"requested_url":url,"origin_costs":[{"requests":21}],
+                                  "quality":{"transfer":{"bytes":102}},
+                                  "measurements":{"cold":{"metrics":{"lcp_ms":{"samples":3,"median":2000}}}}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            src, policy, output = [Path(tmp)/name for name in ("input.json","policy.json","out.sarif")]
+            src.write_text(json.dumps(data))
+            rules={"budgets":{"requests":20,"asset_bytes":100,"lcp_ms":1800},
+                   "accept":[{"url":url,"rule":"test.example","expires":"2099-12-31","reason":"Fixture"}]}
+            policy.write_text(json.dumps(rules))
+            cmd=[BINARY,"report",src,"--policy",policy,"--sarif",output,"--fail-on","warning"]
+            self.assertEqual(1,subprocess.run(cmd).returncode)
+            rows=json.loads(output.read_text())["runs"][0]["results"]
+            self.assertEqual({r["ruleId"]:r["level"] for r in rows},
+                             {"budget.requests":"warning","budget.asset_bytes":"note","budget.lcp_ms":"warning"})
+            subprocess.run(cmd+["--new-only","--baseline",src],check=True)
+            self.assertEqual([],json.loads(output.read_text())["runs"][0]["results"])
+            rules["accept"][0]["expires"]="2000-01-01"
+            policy.write_text(json.dumps(rules))
+            self.assertEqual(1,subprocess.run(cmd).returncode)
+            self.assertIn("test.example",output.read_text())
+            rules["accept"][0]["expires"]="2026-02-29"
+            policy.write_text(json.dumps(rules))
+            self.assertEqual(2,subprocess.run(cmd).returncode)
+            self.assertEqual(2,subprocess.run(cmd+["--sarif",src]).returncode)
+            self.assertEqual(data,json.loads(src.read_text()))
+
     def test_page_matrix_and_regression_scope(self):
         report = self.audit("--sitemap-only", target="/discovery.xml")
         urls = [self.base + path for path in ("/base", "/base-extra", "/tiers")]
@@ -822,7 +856,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual("revalidated", page["validator_probe"]["outcome"])
         codes = {item["code"] for item in report["findings"]}
         self.assertTrue({"headers.csp_absent", "headers.csp_report_only_broad_scripts",
-                         "headers.framing_policy"}.issubset(codes), codes)
+                         "headers.permission_wildcard", "headers.isolation_token", "headers.framing_policy"}.issubset(codes), codes)
 
     def test_group_identical_304_findings_without_losing_urls_or_evidence(self):
         report = self.audit("--sitemap-only", "--fail-on", "never", target="/viewer-fixed.xml")
@@ -1063,6 +1097,12 @@ class AuditTest(unittest.TestCase):
         steps = report["browser_pages"][0]["deep"]["observations"]
         self.assertEqual("measured", steps["review"]["status"], steps["review"])
         self.assertTrue(steps["review"]["expired"])
+        self.assertTrue(steps["review"]["autofill"])
+        self.assertTrue(steps["review"]["keyboard_hint"])
+        self.assertTrue(steps["review"]["focus_order"])
+        self.assertTrue(steps["review"]["rich_fields"])
+        self.assertEqual(len(steps["layout"]["viewports"]),4)
+        self.assertGreater(report["browser_pages"][0]["origin_costs"][0]["requests"],0)
         self.assertTrue(steps["review"]["reader_gaps"])
         self.assertEqual("measured", steps["slow-controls"]["status"], steps["slow-controls"])
         self.assertEqual(3,len(steps["slow-controls"]["controls"][0]["keyboard"]))

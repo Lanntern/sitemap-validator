@@ -257,3 +257,34 @@ The site-wide selection takes different top-level route groups first, then fills
 **Site setup** inspects the initial document for favicon variants, the traditional `/favicon.ico` fallback, Apple touch and mask icons, sharing metadata, and an app manifest. Inspect each detected format and size, media query, response status, and a small embedded preview where available. PNG and SVG favicons can be valid. The ICO-specific check applies to the conventional `/favicon.ico` URL.
 
 When a manifest is present, Site Audit checks its JSON, media type, name, launch URL, scope, icon sizes and screenshot responses. Descriptions, a stable app ID, maskable icons and screenshots are install enhancements. The app lists resources outside the configured origins with unverified coverage. A deep Chromium scan of the launch page can also observe active workers and try loading the app offline.
+
+### Project budgets and CI exports
+
+Apply a local policy to a saved deep scan. No site requests are made during this step.
+
+```sh
+site-audit report current.json --baseline previous.json --policy audit.json \
+  --html review.html --sarif changes.sarif --new-only --fail-on warning
+```
+
+Example audit.json
+
+```json
+{
+  "budgets": {"lcp_ms": 1800, "asset_bytes": 750000, "requests": 45},
+  "accept": [
+    {"rule":"forms.autocomplete", "url":"https://example.org/demo/",
+     "reason":"The example field never collects personal data", "expires":"2027-03-31"}
+  ]
+}
+```
+
+Each budget is optional. LCP uses the cold median with at least three samples. Asset bytes cover measured static transfers. Requests count initial HTTP(S) request IDs, including cache lookups. A redirect can reuse an ID. Missing measurements appear as information. Overruns under 5% are near misses. Exceptions require the exact rule and URL and expire after the specified UTC day. Both reports use the same policy. Keep the original JSON for review.
+
+With a baseline, --new-only limits SARIF and the exit decision to new or escalated issues. HTML retains recurring issues for context. The report command defaults to no severity gate. Exit 1 indicates a threshold failure and 2 an input or execution error. SARIF locations are web URLs, so source-line PR annotations require a separate mapping. Review messages for sensitive data before sharing.
+
+### Interpreting browser evidence
+
+**Initial requests by origin** shows observed bytes and responses carrying Set-Cookie before the first interaction. A cross-origin request may belong to your own CDN. A cookie header alone does not establish storage, tracking or consent. Run conditions include negotiated transport and certificate lifetime when Chromium supplies them.
+
+Deep scans test CSS layouts at 1280, 780, 640, 375 and 320 pixels. These are viewport changes on the loaded page, without switching user agents. Form checks inspect markup without pasting or submitting. Product and breadcrumb hints cover selected fields. Confirm linked JSON-LD entities separately. The memory check compares heap and node counts after three slow interaction cycles without forcing garbage collection. Confirm retention with a heap snapshot.
