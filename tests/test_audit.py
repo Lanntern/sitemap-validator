@@ -660,7 +660,7 @@ class AuditTest(unittest.TestCase):
             for url, score in zip(urls, [95, 30, None])]
         shared = {"code": "headers.example", "message": "Same rule", "severity": "warning"}
         report["findings"] = [dict(shared, url=urls[0]), dict(shared, url=urls[1]),
-                              {"code": "browser.example", "message": "Urgent", "severity": "error", "url": urls[2]},
+                              {"code": "a11y.example", "message": "Urgent", "severity": "error", "url": urls[2]},
                               {"code": "cache.example", "message": "Shared asset", "severity": "warning",
                                "url": self.base + "/site.js", "evidence": {"observed_on": urls[1:]}}]
         with tempfile.TemporaryDirectory() as tmp:
@@ -686,6 +686,21 @@ class AuditTest(unittest.TestCase):
                 const first = () => document.querySelector('#matrix tbody a').textContent;
                 document.querySelector('#matrix tbody .score-link').click();
                 if (shown() !== 'finding-3' || document.querySelector('#page-filter').value !== '2') return;
+                document.querySelector('#reset').click();
+                const categoryButton = document.querySelector('.jump button');
+                categoryButton.click();
+                const menu = document.getElementById('categories');
+                const caching = menu.querySelector('input[value="Caching"]');
+                if (!menu.open || !caching.checked) return;
+                const axeBox=menu.querySelector('input[value="Accessibility"]');
+                axeBox.click();
+                if (shown() !== 'finding-0,finding-3' || !location.hash.includes('hide=Accessibility')) return;
+                axeBox.click();
+                caching.click();
+                if (shown() !== 'finding-2,finding-0' || !location.hash.includes('hide=Caching')) return;
+                if (!document.querySelector('.priority[href="#finding-3"]').hidden) return;
+                menu.querySelector('[aria-label="Only Caching"]').click();
+                if (menu.open || shown() !== 'finding-3') return;
                 document.querySelector('#reset').click();
                 const topic = document.querySelector('#topic');
                 topic.value = 'Caching';
@@ -811,6 +826,28 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(["30", "92", "100", "100"] * 2, rings)
             self.assertNotIn(">measured<", view)
             self.assertIn("<span class=badge>incomplete</span>", view)
+            for label in ("Cache deductions", "Accessibility deductions", "Visual style evidence",
+                          "Visual style measures", "Scores stop at zero", "First-party assets only"):
+                self.assertNotIn(label,view)
+            self.assertNotIn("href='#asset-score-1'",view)
+            self.assertNotIn("href='#axe-score-1'",view)
+            sample=report["browser_pages"][0]
+            sample["deep"]["field"]={"scope":"unavailable","reason":"No data"}
+            sample["deep"]["observations"]["controls"]={"status":"No eligible controls","profile":"Unthrottled"}
+            sample["quality"]["cache"]={"score":100,"unfresh":0}
+            sample["quality"]["accessibility"]={"score":100,"violations":[]}
+            saved.write_text(json.dumps(report),encoding="utf-8")
+            subprocess.run([BINARY,"report",saved,"--html",html],check=True)
+            view=html.read_text(encoding="utf-8")
+            for label in ("Cache deductions","Accessibility deductions","CrUX field data","Control timings"):
+                self.assertNotIn(label,view)
+            sample["quality"]["cache"]={"score":92,"short_ttl":1}
+            sample["quality"]["accessibility"]={"score":65,"violations":[{"help":"Label the control","impact":"serious"}]}
+            saved.write_text(json.dumps(report),encoding="utf-8")
+            subprocess.run([BINARY,"report",saved,"--html",html],check=True)
+            view=html.read_text(encoding="utf-8")
+            for label in ("Cache deductions","Short lifetime","Accessibility deductions","Label the control"):
+                self.assertIn(label,view)
 
     def test_site_setup_verifies_icon_formats_and_manifest_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -828,6 +865,10 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(any(x["code"] == "setup.favicon_ico_format" for x in report["findings"]))
             page = html.read_text(encoding="utf-8")
             self.assertIn("Site setup", page)
+            self.assertIn("og:image:alt",page)
+            self.assertIn("background_color",page)
+            self.assertIn("Apple touch icon",page)
+            self.assertNotIn("<th>Detected format",page)
             self.assertIn("data:image/png;base64,", page)
             self.assertIn("data:image/x-icon;base64,", page)
             self.assertIn("data:image/jpeg;base64,", page)
@@ -850,6 +891,10 @@ class AuditTest(unittest.TestCase):
             nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", page)[1]
             probe = """<script nonce="NONCE">
             window.addEventListener('load', () => {
+                const wrap=document.querySelector('#setup .icons');
+                if (!wrap || wrap.scrollHeight > wrap.clientHeight+1) return;
+                const end=wrap.querySelector('tr:last-child td:last-child');
+                if (end.getBoundingClientRect().bottom > wrap.getBoundingClientRect().bottom+1) return;
                 const item = document.querySelector('.asset-link');
                 const panel = document.querySelector('.asset-popover');
                 item.dispatchEvent(new PointerEvent('pointerenter', {pointerType:'mouse'}));

@@ -148,6 +148,15 @@ void audit_site_setup(const Options& options, const Url& url, const std::set<str
     if (!social.empty()) assets.push_back({"Social preview", social, base, {}});
     else if (head["head_complete"].asBool()) setup["enhancements"].append("Add a sharing image for richer link previews.");
 
+    if (head["head_complete"].asBool() && !social.empty()) {
+        const bool og=!member(meta,"og:image").empty();
+        if (member(meta,og?"og:image:alt":"twitter:image:alt").empty())
+            setup["enhancements"].append(og?"Describe the sharing image in og:image:alt.":"Describe the sharing image in twitter:image:alt.");
+        if (og && (member(meta,"og:image:width").empty() || member(meta,"og:image:height").empty()))
+            setup["enhancements"].append("Declare the preview’s pixel dimensions in og:image:width and og:image:height.");
+        if (!setup["social_preview"]["description_declared"].asBool())
+            setup["enhancements"].append("Add og:description to control the text shown with the sharing image.");
+    }
     auto& app = setup["manifest"];
     app["status"] = manifests.empty() ? "not declared" : "declared";
     if (manifests.size() > 1)
@@ -185,6 +194,12 @@ void audit_site_setup(const Options& options, const Url& url, const std::set<str
                     if (member(app, "name").empty() && member(app, "short_name").empty())
                         emit("warning", "setup.pwa_name_missing", "The manifest supplies neither name nor short_name.",
                              "Add a user-facing name and a concise short_name for app launchers.");
+                    if (member(app,"theme_color").empty() && member(meta,"theme-color").empty())
+                        setup["enhancements"].append("Set theme_color to match the installed app’s toolbar to the site.");
+                    if (member(app,"background_color").empty())
+                        setup["enhancements"].append("Match background_color to the initial page background to reduce launch flashes.");
+                    if (member(app,"short_name").empty() && member(app,"name").size()>24)
+                        setup["enhancements"].append("Provide a short_name that fits beneath the app icon.");
                     if (member(app, "description").empty()) setup["enhancements"].append("Add a manifest description for the install dialog.");
                     if (member(app, "id").empty()) setup["enhancements"].append("Add an explicit stable app id before changing the launch URL.");
                     if (!manifest["screenshots"].isArray() || manifest["screenshots"].empty())
@@ -342,6 +357,12 @@ void audit_site_setup(const Options& options, const Url& url, const std::set<str
         setup["enhancements"].append("Declare a browser favicon with link rel=icon. An ICO fallback can cover older clients.");
     if (head["head_complete"].asBool() && !available_touch && !touch)
         setup["enhancements"].append("Add an explicit square PNG Apple touch icon for Home Screen shortcuts.");
+    if (head["head_complete"].asBool() && !setup["asset_budget_limited"].asBool()) {
+        if (available_touch && !touch)
+            setup["enhancements"].append("Declare the existing /apple-touch-icon.png with rel=apple-touch-icon.");
+        if (available_icon && !icon)
+            setup["enhancements"].append("Link the existing /favicon.ico explicitly with rel=icon.");
+    }
     if (member(app, "status") == "parsed") {
         app["icon_192"] = pwa192;
         app["icon_512"] = pwa512;
