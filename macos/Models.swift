@@ -98,7 +98,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
             if strictQuality == true {
                 if let qualityPages { result += ["--quality-pages", String(max(1, min(qualityPages, 20)))] }
                 if browserScenarios == true {
-                    result += ["--deep", "--repeat", String(max(1, min(qualityRepeats ?? 3, 5)))]
+                    result += ["--deep", "--repeat", String(max(3, min(qualityRepeats ?? 3, 5)))]
                     if cruxFieldData == true { result += ["--crux"] }
                     appendLines(webDrivers ?? "", as: "--webdriver", to: &result)
                 } else {
@@ -208,7 +208,7 @@ struct ReportSummary: Codable, Equatable, Sendable {
     var errors: Int { severityCounts["error", default: 0] }
     var warnings: Int { severityCounts["warning", default: 0] }
     var info: Int { severityCounts["info", default: 0] }
-    var isEmpty: Bool { errors == 0 && warnings == 0 && info == 0 }
+    var isEmpty: Bool { errors == 0 && warnings == 0 && info == 0 && severityCounts["near_miss", default: 0] == 0 }
 }
 
 struct ReportSnapshot: Codable, Equatable, Sendable {

@@ -33,7 +33,7 @@ Options
   --browser-url URL     Browser start URL, repeatable. Defaults to SITE and first XML sitemap.
   --quality             Strict browser audit for speed, asset caching, accessibility and copy.
   --deep                Add scroll, keyboard, layout, interaction and revisit scenarios.
-  --repeat N            Cold measurements in a deep scan (default 3, maximum 5).
+  --repeat N            Cold measurements in a deep scan (3–5, lower values use 3).
   --webdriver ADDRESS   Local W3C endpoint, safari=URL or firefox=URL. Repeatable.
   --pagespeed MODE      Opt in to Google PageSpeed (mobile, desktop or both).
   --pagespeed-pages N   Maximum public pages to send (default 3, maximum 20).
@@ -107,7 +107,7 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--allow-origin") options.allow_origins.push_back(take());
         else if (flag == "--quality") options.quality = true;
         else if (flag == "--deep") options.deep = options.quality = true;
-        else if (flag == "--repeat") options.repeat = integer(take(), 5, flag, 1);
+        else if (flag == "--repeat") options.repeat = std::max(3u, integer(take(), 5, flag, 1));
         else if (flag == "--webdriver") options.webdriver.push_back(take());
         else if (flag == "--pagespeed") {
             options.pagespeed = take();
