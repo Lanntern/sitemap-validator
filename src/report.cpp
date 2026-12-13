@@ -439,6 +439,7 @@ void render_lab(std::ostream& out,const Value& page,const string& origin,const R
                 out<<"<span class=delta>"<<std::abs(ms)<<" ms "<<(ms<0?"slower":ms>0?"faster":"change")<<" LCP</span>";
             }
             out<<"</summary>";
+            if (!test["targets"].empty()) readable_evidence(out,test["targets"],origin);
             if (!test["target"].asString().empty()) readable_evidence(out,test["target"],origin);
             if (test["risk"].asBool()) out<<"<p class=caution>Content, controls, errors or layout changed. Verify the page still works.</p>";
             if (test["metrics"].isObject() && !test["metrics"].empty()) {

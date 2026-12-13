@@ -20,6 +20,17 @@ struct AuditOptionsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if options.mode.supportsBrowser {
+                if let rule = options.focusedRule {
+                    LabeledContent("Retest") {
+                        Text(rule).font(.body.monospaced())
+                        Button("Clear") {
+                            options.focusedRule = nil
+                            options.changedRoutes = nil
+                        }
+                    }
+                    TextField("Affected pages", text: value($options.changedRoutes), axis: .vertical)
+                        .lineLimit(1...5)
+                }
                 Toggle("Browser checks", isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
                             "Pick an installed Chromium browser in Settings.")
@@ -143,8 +154,10 @@ struct AuditOptionsView: View {
                             LabeledContent("Page limit", value: options.pageBudget.formatted())
                         }
                     }
-                    TextField("Changed routes", text: value($options.changedRoutes), axis: .vertical)
-                        .lineLimit(1...4)
+                    if options.focusedRule == nil {
+                        TextField("Changed routes", text: value($options.changedRoutes), axis: .vertical)
+                            .lineLimit(1...4)
+                    }
                     TextField("Preview origins", text: $options.previewOrigins, axis: .vertical).lineLimit(1...4)
                     fileRow("Source map", $options.sourceMap, types: [.json])
                     fileRow("Source repository", $options.sourceRepository, folders: true)

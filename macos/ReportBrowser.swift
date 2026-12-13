@@ -7,6 +7,7 @@ import QuickLook
 final class ReportNavigation: ObservableObject {
     weak var browser: WKWebView?
     @Published var preview: URL?
+    @Published var retest: [String]?
     private var temporaryImage: URL?
 
     func clearImage() {
@@ -44,6 +45,7 @@ final class ReportNavigation: ObservableObject {
 
 struct ReportReader: View {
     let url: URL
+    let prepareRetest: ([String]) -> Void
     @StateObject private var navigation = ReportNavigation()
     @AppStorage("reportTextZoom") private var zoom = 100
 
@@ -51,6 +53,11 @@ struct ReportReader: View {
         VStack(spacing: 0) {
             LocalReportView(url: url, navigation: navigation, zoom: max(75, min(175, zoom)))
                 .quickLookPreview($navigation.preview)
+                .onChange(of: navigation.retest) { _, value in
+                    guard let value else { return }
+                    navigation.retest = nil
+                    prepareRetest(value)
+                }
                 .onChange(of: navigation.preview) { _, value in
                     if value == nil { navigation.clearImage() }
                 }
@@ -99,9 +106,22 @@ struct LocalReportView: NSViewRepresentable {
         configuration.websiteDataStore = .nonPersistent()
         configuration.userContentController.add(context.coordinator, name: "previewImage")
         configuration.userContentController.add(context.coordinator, name: "categoryPrefs")
+        configuration.userContentController.add(context.coordinator, name: "prepareRetest")
         configuration.userContentController.addUserScript(WKUserScript(
             source: """
             document.documentElement.dataset.embedded = 'true';
+            const root = document.querySelector('main > header code')?.textContent;
+            for (const row of document.querySelectorAll('#findings > details[data-rule]')) {
+                const code = row.dataset.rule;
+                if (!root || !/^(performance|browser|page|a11y|html|forms|layout|copy|css|dom|i18n|headers|http)[.]/.test(code)) continue;
+                if (/^(performance[.]asset_|performance[.]repeat_regression|browser[.]first_click|browser[.]search_)/.test(code)) continue;
+                const urls = [...row.querySelectorAll('.affected a')].map(a=>a.href);
+                if (!urls.length || urls.length>20 || urls.some(u=>new URL(u).origin!==new URL(root).origin)) continue;
+                const b=document.createElement('button');
+                b.type='button'; b.textContent='Prepare retest';
+                b.onclick=e=>{if(e.isTrusted)window.webkit.messageHandlers.prepareRetest.postMessage([code,...urls])};
+                row.append(b);
+            }
             const style = document.createElement('style');
             style.textContent = 'main > header{display:none}body{margin-top:0;padding-top:0}';
             document.head.append(style);
@@ -138,6 +158,7 @@ struct LocalReportView: NSViewRepresentable {
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         view.configuration.userContentController.removeScriptMessageHandler(forName: "previewImage")
         view.configuration.userContentController.removeScriptMessageHandler(forName: "categoryPrefs")
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "prepareRetest")
         view.stopLoading()
         view.navigationDelegate = nil
     }
@@ -146,6 +167,10 @@ struct LocalReportView: NSViewRepresentable {
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.frameInfo.isMainFrame, message.webView === controls.browser,
                   message.webView?.url?.standardizedFileURL.path == file?.standardizedFileURL.path else { return }
+            if message.name == "prepareRetest" {
+                controls.retest = message.body as? [String]
+                return
+            }
             if message.name == "categoryPrefs" {
                 guard let pair = message.body as? [String], pair.count == 2,
                       pair[0].hasPrefix("audit.filters."), pair[0].utf8.count <= 350,

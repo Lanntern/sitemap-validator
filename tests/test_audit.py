@@ -222,7 +222,8 @@ A brief introduction.
 <button type=button data-site-audit-toggle aria-expanded=false onclick="this.setAttribute('aria-expanded',this.getAttribute('aria-expanded')!=='true')">Toggle</button>
 <button type=button data-site-audit-accept onclick="this.hidden=true">Accept</button>
 <button type=button data-site-audit-reject onclick="this.hidden=true">Reject</button>
-<input type=search data-site-audit-search><div data-site-audit-results data-query=old></div></body></html>"""
+<input type=search data-site-audit-search><div data-site-audit-results data-query=old></div>
+<script>document.querySelector("input").oninput=e=>{if(e.target.value)fetch("/api-status?q="+encodeURIComponent(e.target.value))}</script></body></html>"""
         elif self.path == "/quality":
             body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
 <style>.same { color: red } .same { color: red } :root { --brand: red }</style>
@@ -1238,6 +1239,7 @@ class AuditTest(unittest.TestCase):
                             "--timeout", "12", "--fail-on", "never")
         probes = report["browser_pages"][0]["journeys"]
         self.assertEqual(20, probes["journey"]["toggle"]["cycles"])
+        self.assertTrue(probes["journey"]["search"]["earlier_request_held"])
         self.assertTrue(probes["reject"]["banner_returned"])
         self.assertTrue(probes["accept"]["dismissed"])
         self.assertIn("browser.search_stale", {row["code"] for row in report["findings"]})

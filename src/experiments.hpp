@@ -75,6 +75,10 @@ inline constexpr auto snapshot=R"JS((()=>{
  const tracking=external.filter(src=>/(^|\.)(googletagmanager\.com|google-analytics\.com|doubleclick\.net|cloudflareinsights\.com|connect\.facebook\.net)$/.test(new URL(src).hostname));
  if(tracking.length>1)tests.push({name:'Block observed analytics scripts',kind:'analytics',targets:tracking});
  if(external.length)add('Delay external script by 5 seconds','delay',external[0]);
+ const fontHint=[...document.querySelectorAll('link[rel~=preload][as=font]')].find(l=>safe(l.href)&&
+   entries.some(e=>e.name===l.href&&e.initiatorType==='link')&&!entries.some(e=>e.name===l.href&&e.initiatorType==='css'));
+ if(fontHint)add('Test without a font preload','font_hint',fontHint.href);
+ if(document.querySelector('[data-site-audit-prune][hidden]'))add('Remove marked hidden DOM','prune');
  if(fonts.some(f=>f.status==='loaded'))add('Use system fonts','system');
  if([...document.images].some(i=>i.loading!=='lazy'&&i.getBoundingClientRect().top>innerHeight))add('Defer offscreen images','lazy');
  if(v?.lcp_url&&safe(v.lcp_url)&&[...document.images].some(i=>i.currentSrc===v.lcp_url&&i.fetchPriority!=='high'))
@@ -92,7 +96,16 @@ inline constexpr auto install=R"JS(((kind,target)=>{
  const done=()=>{globalThis.__trialApplied=true;observer.disconnect()};
  const observer=new MutationObserver(()=>{
    if(!document.head)return;
-   if(kind==='priority'){
+   if(kind==='prune'){
+     for(const el of document.querySelectorAll('[data-site-audit-prune][hidden]')){
+       if(el===document.documentElement||el===document.body||el===document.head)continue;
+       el.remove();globalThis.__trialApplied=true;
+     }
+   }else if(kind==='font_hint'){
+     const hint=[...document.querySelectorAll('link[rel~=preload][as=font]')].find(el=>el.href===target);
+     if(!hint)return;
+     hint.remove();done();
+   }else if(kind==='priority'){
      const img=[...document.images].find(i=>i.src===target||i.currentSrc===target);
      if(!img||img.complete)return;
      img.fetchPriority='high';done();
@@ -135,7 +148,9 @@ inline constexpr auto install=R"JS(((kind,target)=>{
 
 inline constexpr auto health=R"JS((()=>{
  const body=document.body;
- return {transfer_bytes:performance.getEntriesByType('resource').reduce((n,e)=>n+e.transferSize,0),path:location.origin+location.pathname,applied:!!globalThis.__trialApplied,
+ const checks=[...document.querySelectorAll('[data-site-audit-required]')].slice(0,40);
+ const ready=checks.filter(el=>el.getClientRects().length&&getComputedStyle(el).visibility==='visible'&&!el.closest('[inert],[disabled]')).length;
+ return {ready,transfer_bytes:performance.getEntriesByType('resource').reduce((n,e)=>n+e.transferSize,0),path:location.origin+location.pathname,applied:!!globalThis.__trialApplied,
    content:body?.innerText.trim().length||0,controls:document.querySelectorAll('button,input,select,a[href]').length,
    broken:[...document.images].filter(el=>el.complete&&el.currentSrc&&!el.naturalWidth).length,
    overflow:document.documentElement.scrollWidth>innerWidth+4};
@@ -150,7 +165,7 @@ inline Value summarize(const Value& test,const Value& pairs) {
         const auto& b=pair["variant"];
         valid &= b["applied"].asBool() && a["path"]==b["path"] && a["path"].isString() &&
                  !a["failed"].asBool() && !b["failed"].asBool();
-        risk |= b["content"].asDouble()<a["content"].asDouble()*.95 ||
+        risk |= b["ready"].asUInt()<a["ready"].asUInt() || b["content"].asDouble()<a["content"].asDouble()*.95 ||
             b["controls"].asUInt()<a["controls"].asUInt() || b["broken"].asUInt()>a["broken"].asUInt() ||
             b["errors"].asUInt()>a["errors"].asUInt() || (b["overflow"].asBool()&&!a["overflow"].asBool()) ||
             (a["cls"].isNumeric()&&b["cls"].isNumeric()&&b["cls"].asDouble()>a["cls"].asDouble()+.02);

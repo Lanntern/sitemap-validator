@@ -679,7 +679,8 @@ public:
         const bool testing=trial.isObject();
         const auto kind=testing?field(trial,"kind"):string{};
         bool blocked=false;
-        Value deferred;
+        Value deferred,held_search;
+        bool search_active=false;
         Clock::time_point resume=Clock::time_point::max();
         inspect_quality = options.quality && !testing;
         auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
@@ -704,6 +705,14 @@ public:
                 }
                 if (field(params,"resourceType")=="Fetch" || field(params,"resourceType")=="XHR") {
                     Value reply; reply["requestId"]=params["requestId"];
+                    if (search_active && held_search.isNull() && field(params["request"],"method")=="GET" &&
+                        address.starts_with(url.origin+"/") && address.contains('?')) {
+                        const auto query=address.substr(address.find('?'))+"&";
+                        if (query.contains("=audit&")) {
+                            held_search=reply;
+                            return;
+                        }
+                    }
                     const bool block=!blocked_api.empty() && address==blocked_api && field(params["request"],"method")=="GET";
                     if (block) { intercepted=true; reply["errorReason"]="Failed"; }
                     cdp.send(block?"Fetch.failRequest":"Fetch.continueRequest",reply,session,deadline);
@@ -825,9 +834,26 @@ public:
             if (journey) {
                 deadline=Clock::now()+std::chrono::seconds(std::max(options.timeout,30u));
                 input["awaitPromise"]=true;
+                if (kind=="journey") {
+                    Value rules=interception;
+                    rules["patterns"][2]["resourceType"]="Fetch";
+                    rules["patterns"][3]["resourceType"]="XHR";
+                    call("Fetch.enable",rules);
+                    search_active=true;
+                }
                 input["expression"]="globalThis.runJourney?.()";
                 auto result=call("Runtime.evaluate",input)["result"]["value"];
                 if (!result.isObject()) throw std::runtime_error("Journey unavailable");
+                if (result.isMember("search_pending") && result["search_pending"].asBool()) {
+                    result.removeMember("search_pending");
+                    wait_events(650);
+                    search_active=false;
+                    if (held_search.isObject()) cdp.send("Fetch.continueRequest",held_search,session,deadline);
+                    input["expression"]="globalThis.finishSearch()";
+                    result["search"]=call("Runtime.evaluate",input)["result"]["value"];
+                    if (!result["search"].isObject()) throw std::runtime_error("Search probe interrupted");
+                    result["search"]["earlier_request_held"]=held_search.isObject();
+                }
                 if (kind!="journey" && result["dismissed"].asBool()) {
                     navigate("about:blank");navigate(url.absolute);wait_events(options.browser_wait);
                     world["frameId"]=call("Page.getFrameTree")["frameTree"]["frame"]["id"];
@@ -843,6 +869,11 @@ public:
             auto health=call("Runtime.evaluate",input)["result"]["value"];
             if (!health.isObject() || !sample.isObject()) throw std::runtime_error("Trial unavailable");
             for (auto key:{"lcp_ms","ttfb_ms","blocking_ms","cls"}) health[key]=sample[key];
+            if (kind=="font_hint") {
+                Json::StreamWriterBuilder writer;
+                input["expression"]="performance.getEntriesByName("+Json::writeString(writer,trial["target"])+").some(e=>e.initiatorType==='link')";
+                if (call("Runtime.evaluate",input)["result"]["value"].asBool()) health["applied"]=false;
+            }
             if (kind=="script" || kind=="analytics" || kind=="delay") health["applied"]=blocked && resume==Clock::time_point::max();
             health["errors"]=static_cast<unsigned>(std::ranges::count_if(report.findings,[](const auto& issue){
                 return issue.severity=="error" && issue.code!="browser.request_failed";
@@ -1112,6 +1143,7 @@ public:
                                 evidence[key]=result[key];
                                 report.add("info",code,url.absolute,message,{},0,fix,evidence);
                             };
+                            check("font_ranges","performance.font_subset","A loaded font range matches very few sampled characters.","Verify actual font bytes and language coverage. Consider splitting rarely used ranges without removing language support.");
                             check("covered_media","performance.covered_media","Large media was obscured at every sampled point.","Check whether the layer is needed before display. Defer hidden media when practical.");
                             check("anchors","layout.anchor_offset","An anchor may land beneath the header.","Open the fragment directly. Set scroll-padding-top on the scroller or scroll-margin-top on the destination.");
                             check("synthetic_links","a11y.synthetic_link","A link role lacks a native destination.","Use an anchor with href so users can copy the URL or open a new tab.");
@@ -1306,7 +1338,18 @@ public:
                             for (const auto& [width,height] : {std::pair{1280,900}, {640,450}, {780,375}, {375,780}}) {
                                 apply(width,height,1);
                                 evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
-                                if (width==375) metadata["views"]["mobile"]=thumbnail();
+                                if (width==375) {
+                                    metadata["views"]["mobile"]=thumbnail();
+                                    apply(width,height,2);
+                                    wait_events(200);
+                                    const auto images=evaluate(experience::images);
+                                    if (images.isArray() && !images.empty())
+                                        report.add("info","performance.mobile_candidate",url.absolute,
+                                            "A smaller source covers the mobile image slot at 2× density.",{},0,
+                                            "Verify sizes on a fresh mobile navigation. Resizing can reuse a previously downloaded larger source.",images);
+                                    apply(width,height,1);
+                                    evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
+                                }
                                 auto sample=evaluate(scenarios::layout);
                                 sample["height"]=height;
                                 if (sample["document_width"].asInt()>width+4) {
@@ -2191,7 +2234,7 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                     size_t progress=0;
                     unsigned planned=std::min(90u,tests.size()*6);
                     if (tests.isArray()) for (const auto& test:tests) {
-                        if (cleanup_failed || progress>=90) break;
+                        if (cleanup_failed || progress+6>90) break;
                         Value pairs(Json::arrayValue);
                         unsigned rounds=3;
                         for (unsigned round=0;round<rounds && !cleanup_failed && progress<90;++round) {

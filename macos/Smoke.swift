@@ -41,6 +41,12 @@ struct MacSmoke {
         try check(try robots.arguments(browserPath: nil) == ["--only", "robots"],
                   "Mode-specific options must not leak")
 
+        var focused = ScanOptions()
+        focused.changedRoutes = "/docs/"
+        focused.focusedRule = "page.redirect"
+        let focusedArgs = try focused.arguments(browserPath: nil)
+        try check(focusedArgs.contains("--changed-only") && focusedArgs.contains("--retest") &&
+                  focusedArgs.contains("page.redirect"), "Retest did not narrow the page sample")
         let fixtures = root.appendingPathComponent("TestingBrowsers", isDirectory: true)
         func fakeBrowser(_ name: String, identifier: String) throws -> (URL, URL) {
             let app = fixtures.appendingPathComponent(name + ".app", isDirectory: true)

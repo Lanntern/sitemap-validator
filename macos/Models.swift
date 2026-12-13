@@ -57,6 +57,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var crawlerAgents = ""
     var llmsURLs = ""
     var previewOrigins = ""
+    var focusedRule: String?
     var changedRoutes: String?
     var sourceMap: String?
     var sourceRepository: String?
@@ -122,6 +123,13 @@ struct ScanOptions: Codable, Equatable, Sendable {
             if followLinks { result += ["--crawl", String(max(1, min(crawlBudget, 250_000)))] }
             if limitPages { result += ["--max-pages", String(max(1, min(pageBudget, 250_000)))] }
             appendLines(changedRoutes ?? "", as: "--changed", to: &result)
+            if let focusedRule, !focusedRule.isEmpty {
+                guard let changedRoutes, !changedRoutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw AppError.invalidAddress
+                }
+                result += ["--changed-only", "--retest", focusedRule]
+                if browser || strictQuality == true { appendLines(changedRoutes, as: "--browser-url", to: &result) }
+            }
             if let sourceMap, !sourceMap.isEmpty {
                 result += ["--source-map", sourceMap, "--source-repo",
                            sourceRepository ?? URL(fileURLWithPath: sourceMap).deletingLastPathComponent().path]

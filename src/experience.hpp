@@ -50,6 +50,18 @@ inline constexpr auto snapshot=R"JS((async()=>{
      add('anchors',{target:pick(el),header_px:Math.round(inset),offset_px:Math.round(room)});
  }
  const seen=new Map();
+ const text=(document.body?.innerText||'').slice(0,24000);
+ const glyphs=[...new Set(text)].map(c=>c.codePointAt(0));
+ for(const font of [...document.fonts].slice(0,64)){
+   if(font.status!=='loaded'||!font.unicodeRange||font.unicodeRange.length>3000)continue;
+   const ranges=font.unicodeRange.split(',').map(r=>r.trim().match(/^U\+([0-9a-f]+)(?:-([0-9a-f]+))?$/i))
+     .filter(Boolean).map(m=>[parseInt(m[1],16),parseInt(m[2]||m[1],16)]);
+   const coverage=ranges.reduce((n,[a,b])=>n+b-a+1,0);
+   if(coverage<1500||coverage>=0x110000)continue;
+   const used=glyphs.filter(c=>c>127&&ranges.some(([a,b])=>c>=a&&c<=b));
+   if(used.length>0&&used.length<=4&&ranges.every(([a])=>a>127))
+     add('font_ranges',{family:font.family.slice(0,100),weight:font.weight,declared_points:coverage,matching_characters:used.length});
+ }
  for(const el of roots){
    if(!el.matches('video,canvas,img,[style]'))continue;
    const r=el.getBoundingClientRect();

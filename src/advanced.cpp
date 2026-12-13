@@ -394,7 +394,7 @@ void check_retired_assets(const Options& options,const Value& previous,Report& r
         const bool html=r.status==200 && lower(r.header("content-type")).starts_with("text/html");
         if (r.status==404 || r.status==410 || html) {
             Value evidence;
-            evidence["status"]=r.status;
+            evidence["status"]=static_cast<int>(r.status);
             evidence["content_type"]=r.header("content-type");
             report.add("warning","cache.previous_asset_missing",batch[i].absolute,
                 "A script or stylesheet referenced by the previous build is no longer available.",{},0,

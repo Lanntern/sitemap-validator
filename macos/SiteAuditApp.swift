@@ -639,7 +639,7 @@ struct ReportDetail: View {
             .padding(.horizontal, 16).padding(.vertical, 8)
             Divider()
             if let html = activeComparison?.html ?? workspace.availableHTML(report) {
-                ReportReader(url: html)
+                ReportReader(url: html) { workspace.prepareRetest(report, values: $0) }
                     .id(html)
                     .transition(.opacity)
             } else if let result = workspace.displayedReport, result.id == report.id,
