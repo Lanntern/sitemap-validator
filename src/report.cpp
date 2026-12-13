@@ -1,3 +1,4 @@
+#include "text_ops.hpp"
 #include <algorithm>
 #include "lab_metrics.hpp"
 #include "audit.hpp"
@@ -172,18 +173,7 @@ Value Report::json() const {
 
 namespace {
 string escape(std::string_view input) {
-    string output;
-    for (char c : input) {
-        switch (c) {
-            case '&': output += "&amp;"; break;
-            case '<': output += "&lt;"; break;
-            case '>': output += "&gt;"; break;
-            case '"': output += "&quot;"; break;
-            case '\'': output += "&#39;"; break;
-            default: output += c;
-        }
-    }
-    return output;
+    return text_ops::escape_html(input);
 }
 std::string_view severity_label(std::string_view severity) {
     if (severity == "near_miss") return "Near miss";

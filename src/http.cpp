@@ -1,3 +1,4 @@
+#include "text_ops.hpp"
 #include "audit.hpp"
 #include "curl_trust.hpp"
 #include "http_cache.hpp"
@@ -23,15 +24,12 @@ string trim(std::string_view text) {
 }
 
 string lower(string text) {
-    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
+    text_ops::lowercase(text);
     return text;
 }
 
 std::optional<Url> parse_url(const string& raw, const string& base) {
-    if (raw.empty() || raw.find_first_of("\r\n\t \\") != string::npos ||
-        raw.find('\0') != string::npos) return std::nullopt;
+    if (!text_ops::valid_url_bytes(raw)) return std::nullopt;
     std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), curl_url_cleanup);
     if (!url) throw std::runtime_error("Cannot allocate URL parser");
     if (!base.empty() && curl_url_set(url.get(), CURLUPART_URL, base.c_str(), 0)) return std::nullopt;
