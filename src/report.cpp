@@ -49,7 +49,7 @@ void Report::coalesce_cache_findings() {
     std::vector<Finding> unique;
     unique.reserve(findings.size());
     for (auto& issue : findings) {
-        if (!is_asset_cache_finding(issue.code)) {
+        if (!is_asset_cache_finding(issue.code) && !issue.code.starts_with("performance.asset_")) {
             unique.push_back(std::move(issue));
             continue;
         }
@@ -65,6 +65,10 @@ void Report::coalesce_cache_findings() {
         } else {
             auto& first = unique[entry->second.index];
             if (issue.severity == "error" && first.severity != "error") first = std::move(issue);
+            else if (issue.code.starts_with("performance.asset_") && issue.evidence.isObject() && first.evidence.isObject() &&
+                     issue.evidence["transfer_bytes"].isUInt64() && first.evidence["transfer_bytes"].isUInt64() &&
+                     issue.evidence["transfer_bytes"].asUInt64() > first.evidence["transfer_bytes"].asUInt64())
+                first = std::move(issue);
         }
     }
 
@@ -185,6 +189,15 @@ void report_url(std::ostream& out, std::string_view url, const string& origin = 
     if (url.starts_with("https://") || url.starts_with("http://"))
         out << "<a rel=noreferrer href=\"" << escape(url) << "\"><code>" << escape(text) << "</code></a>";
     else out << "<code>" << escape(text) << "</code>";
+}
+
+string transfer_size(Json::UInt64 bytes) {
+    if (bytes < 1024) return std::to_string(bytes) + " B";
+    const bool mib = bytes >= 1024 * 1024;
+    const auto unit = mib ? 1024 * 1024 : 1024;
+    const auto tenths = ((bytes % unit) * 10 + unit / 2) / unit;
+    return std::to_string(bytes / unit + tenths / 10) +
+        (tenths % 10 ? "." + std::to_string(tenths % 10) : "") + (mib ? " MiB" : " KiB");
 }
 
 void cache_tags(std::ostream& out, const string& header) {
@@ -321,6 +334,7 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
         else if (key == "html" || raw.find('\n') != string::npos) out << "<pre>" << escape(raw) << "</pre>";
         else out << escape(raw);
     } else if (value.isNumeric()) {
+        if (key.ends_with("_bytes") && value.isUInt64()) { out << transfer_size(value.asUInt64()); return; }
         out << value.asString();
         if (key.ends_with("_seconds")) out << " s";
         if (key.ends_with("_ms")) out << " ms";
@@ -679,7 +693,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const nav = document.createElement('nav');
     nav.className = 'report-nav';
     nav.setAttribute('aria-label', 'Report sections');
-    for (const [id,label] of [['overview','Overview'],['all-findings','Findings'],['pages','Pages'],
+    for (const [id,label] of [['overview','Overview'],['all-findings','Findings'],['pages','Pages'],['downloads','Downloads'],
             ['lab','Page details'],['setup','Site setup'],['comparison','Changes']]) {
         if (!document.getElementById(id)) continue;
         const link = document.createElement('a');
@@ -884,12 +898,35 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
     auto grade = [](const Value& score) {
         return score.isNumeric() && score.asDouble() >= 0 && score.asDouble() <= 100 ? score.asInt() : -1;
     };
+    struct Download {
+        Json::UInt64 total = 0, peak = 0;
+        unsigned samples = 0;
+        string type;
+    };
+    std::map<string, Download> downloads;
+    std::map<string, std::vector<std::pair<string, size_t>>> actions;
+    for (const auto& group : groups) {
+        const auto& finding = report.findings[group.first];
+        if (!finding.code.starts_with("performance.asset_")) continue;
+        for (const auto& [address, statuses] : group.urls)
+            actions[address].emplace_back(finding.code.substr(18), group.first);
+    }
     std::vector<MeasuredPage> ordered;
     unsigned browser_index = 0;
     for (const auto& page : report.browsers) {
         ++browser_index;
         const auto& quality = page["quality"];
         if (!quality.isObject()) continue;
+        if (quality["cache"]["assets"].isArray()) for (const auto& asset : quality["cache"]["assets"]) {
+            if (!asset.isObject() || !asset["url"].isString() || !asset["cold_transfer_bytes"].isUInt64()) continue;
+            const auto bytes = asset["cold_transfer_bytes"].asUInt64();
+            if (!bytes) continue;
+            auto& download = downloads[asset["url"].asString()];
+            download.total += bytes;
+            download.peak = std::max(download.peak, bytes);
+            ++download.samples;
+            if (asset["type"].isString()) download.type = asset["type"].asString();
+        }
         const auto& front = page["frontend"].isObject() ? page["frontend"] : page["deep"]["observations"]["frontend"];
         ordered.push_back({browser_index, page["requested_url"].asString(),
             {grade(quality["lab"]["score"]), grade(quality["cache"]["score"]),
@@ -925,6 +962,31 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             out << "<td data-value=" << (found == by_page.end() ? 0 : found->second.size()) << ">";
             if (found == by_page.end()) out << "0";
             else page_button(page.url);
+            out << "</td></tr>";
+        }
+        out << "</tbody></table></div></section>";
+    }
+    if (!downloads.empty()) {
+        std::vector<decltype(downloads)::const_iterator> ranked;
+        for (auto it = downloads.begin(); it != downloads.end(); ++it) ranked.push_back(it);
+        std::stable_sort(ranked.begin(), ranked.end(), [](auto a, auto b) { return a->second.total > b->second.total; });
+        out << "<section id=downloads><h2>Largest downloads</h2>"
+               "<p class=muted>Top 10 static assets plus flagged downloads, ranked by transfer across cold page loads.</p>"
+               "<div class=table-scroll><table><thead><tr><th>Resource</th><th>Total</th><th>Peak per load</th>"
+               "<th>Loads</th><th>Review</th></tr></thead><tbody>";
+        const std::map<string, string> labels{{"lazy_lcp", "Lazy LCP"}, {"repeated", "Repeat requests"},
+            {"compression", "Compression"}, {"blocking", "Render blocking"}, {"oversized", "Image size"}};
+        unsigned shown = 0;
+        for (const auto it : ranked) {
+            const auto& [address, row] = *it;
+            if (++shown > 10 && !actions.contains(address)) continue;
+            out << "<tr><td>";
+            report_url(out, address, origin);
+            out << badge(row.type) << "</td><td>" << transfer_size(row.total) << "</td><td>" << transfer_size(row.peak)
+                << "</td><td>" << row.samples << "</td><td>";
+            if (auto match = actions.find(address); match != actions.end())
+                for (const auto& [rule, id] : match->second)
+                    out << "<a class=badge href='#finding-" << id << "'>" << (labels.contains(rule) ? labels.at(rule) : "Details") << "</a> ";
             out << "</td></tr>";
         }
         out << "</tbody></table></div></section>";
@@ -1001,6 +1063,13 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             out << "</div>";
         }
         out << "</div>";
+        const auto& transfer = quality["transfer"];
+        if (transfer.isObject() && transfer["bytes"].isUInt64() && transfer["measured"].isUInt() && transfer["observed"].isUInt()) {
+            out << "<p><strong>" << transfer_size(transfer["bytes"].asUInt64()) << "</strong> across "
+                << transfer["measured"].asUInt() << " of " << transfer["observed"].asUInt() << " observed static assets";
+            if (transfer["omitted"].isUInt()) out << badge(std::to_string(transfer["omitted"].asUInt()) + " additional suggestions omitted");
+            out << "</p>";
+        }
         const auto& paint = timings["paint"];
         if (paint.isObject() && paint["resource"].isString() && paint["server_ms"].isNumeric()
             && paint["delay_ms"].isNumeric() && paint["load_ms"].isNumeric() && paint["render_ms"].isNumeric()
@@ -1311,7 +1380,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             if (issue.line) out << badge("Line " + std::to_string(issue.line));
             out << "</dd>";
         }
-        const bool cache_pages = is_asset_cache_finding(issue.code) && issue.evidence.isObject() &&
+        const bool cache_pages = (is_asset_cache_finding(issue.code) || issue.code.starts_with("performance.asset_")) && issue.evidence.isObject() &&
                                  issue.evidence["observed_on"].isArray();
         if (cache_pages) {
             const auto& pages = issue.evidence["observed_on"];
@@ -1340,6 +1409,8 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
         if (!evidence.empty()) {
             out << "<details class=evidence><summary>Technical evidence</summary>";
+            if (issue.code.starts_with("performance.asset_") && cache_pages && issue.evidence["observed_on"].size() > 1)
+                out << "<p>Sample with the largest transfer</p>";
             readable_evidence(out, evidence, origin);
             out << "</details>";
         }
@@ -1487,7 +1558,7 @@ function reveal() {
 }
 reveal();
 window.addEventListener('hashchange', () => {
-  if (/^#(page-\d+|pages|controls|overview|lab|setup|comparison|all-findings)$/.test(location.hash)) return;
+  if (/^#(page-\d+|pages|downloads|controls|overview|lab|setup|comparison|all-findings)$/.test(location.hash)) return;
   restore(); filter(false); reveal();
 });
 pages?.addEventListener('change', () => filter());
