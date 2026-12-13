@@ -129,7 +129,9 @@ struct MacSmoke {
             throw SmokeFailure("Repeat scan did not open on its prior compatible baseline")
         }
         let changesHTML = try String(contentsOf: changes.html, encoding: .utf8)
-        try check(changesHTML.contains("New and worsened findings"), "Regression overview missing")
+        try check(changesHTML.contains("<h2 id=changes>Baseline comparison</h2>") &&
+                  (changesHTML.contains("<p>No changes.") || changesHTML.contains("<p>No new or worsened findings.</p>")),
+                  "Repeat scan did not show a clean baseline summary")
         workspace.removeComparison()
         workspace.compare(recent, with: old)
         try await finish(workspace)
