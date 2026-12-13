@@ -323,6 +323,39 @@ constexpr auto quality_observer = R"JS((() => {
   if (observe('longtask', e => state.blocking_ms += Math.max(0, e.duration - 50))) state.blocking_ms = 0;
 })())JS";
 
+constexpr auto performance_snapshot = R"JS((() => {
+  const paint = globalThis.__siteAuditVitals?.lcp_url;
+  const items = new Map();
+  for (const entry of performance.getEntriesByType('resource').slice(0, 4000)) {
+    if (entry.name.length > 4096 || !/^https?:/.test(entry.name)) continue;
+    if (entry.renderBlockingStatus !== 'blocking' || entry.duration < 100) continue;
+    const previous = items.get(entry.name);
+    if (!previous || previous.blocking_ms < entry.duration)
+      items.set(entry.name, {blocking_ms: Math.round(entry.duration)});
+  }
+  for (let i = 0; i < Math.min(document.images.length, 1500); ++i) {
+    const img = document.images[i];
+    const url = img.currentSrc.split('#')[0];
+    if (!/^https?:/.test(url) || url.length > 4096) continue;
+    const item = items.get(url) || {};
+    const rect = img.getBoundingClientRect();
+    if (url === paint && img.loading === 'lazy') item.lazy_lcp = true;
+    if (img.complete && img.naturalWidth && rect.width && rect.height && !img.srcset &&
+        !img.closest('picture') && getComputedStyle(img).objectFit !== 'none') {
+      const ratio = Math.min(img.naturalWidth / rect.width, img.naturalHeight / rect.height) /
+          Math.max(1, devicePixelRatio);
+      if (!item.ratio || ratio < item.ratio) {
+        item.ratio = ratio;
+        item.intrinsic = img.naturalWidth + ' × ' + img.naturalHeight;
+        item.display = Math.ceil(rect.width * devicePixelRatio) + ' × ' + Math.ceil(rect.height * devicePixelRatio);
+      }
+    } else item.uncertain = true;
+    items.set(url, item);
+  }
+  return [...items].filter(([,v]) => v.lazy_lcp || v.blocking_ms || (v.ratio >= 2 && !v.uncertain))
+      .slice(0, 500).map(([url, data]) => ({url, ...data}));
+})())JS";
+
 constexpr auto quality_snapshot = R"JS((() => {
   const state = globalThis.__siteAuditVitals;
   if (state) for (const [observer, record] of state.observers) observer.takeRecords().forEach(record);
@@ -488,7 +521,7 @@ public:
                             const auto key = lower(name);
                             if (key == "cache-control" || key == "age" || key == "expires" || key == "date" ||
                                 key == "etag" || key == "last-modified" || key == "vary" ||
-                                key == "cf-cache-status" || key == "x-cache" || key == "cache-status")
+                                key == "content-encoding" || key == "content-type" || key == "cf-cache-status" || key == "x-cache" || key == "cache-status")
                                 asset["headers"][key] = headers[name];
                         }
                         quality_assets.insert_or_assign(address, std::move(asset));
@@ -655,7 +688,10 @@ public:
                     const auto it = quality_assets.find(transfer.address);
                     if (it == quality_assets.end() || !transfer.bytes) continue;
                     auto& asset = it->second;
-                    asset["cold_transfer_bytes"] = *transfer.bytes;
+                    if (transfer.status < 200 || transfer.status >= 300) continue;
+                    asset["cold_transfer_bytes"] = asset["cold_transfer_bytes"].asUInt64() + *transfer.bytes;
+                    if (*transfer.bytes && !transfer.browser_cache && !transfer.service_worker)
+                        asset["network_requests"] = asset["network_requests"].asUInt() + 1;
                     const auto address = parse_url(transfer.address);
                     if (!options.deep || sampled_files >= 24 || *transfer.bytes > 256 * 1024 ||
                         !final_address || !address || address->origin != final_address->origin ||
@@ -697,6 +733,15 @@ public:
                     };
                     evaluate(quality_observer);
                     vitals = evaluate(quality_snapshot);
+                    const auto hints = evaluate(performance_snapshot);
+                    if (hints.isArray()) {
+                        std::map<string, const Value*> by_url;
+                        for (const auto& hint : hints) by_url.emplace(field(hint, "url"), &hint);
+                        for (auto& asset : assets) {
+                            auto it = by_url.find(field(asset, "url"));
+                            if (it != by_url.end()) asset["timing_hint"] = *it->second;
+                        }
+                    }
                     if (std::ranges::any_of(assets, [](const Value& asset) { return asset["type"] == "Image"; })) {
                         const auto previews = evaluate(image_previews);
                         if (previews.isArray()) for (const auto& preview : previews) {
