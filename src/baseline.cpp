@@ -87,7 +87,7 @@ int severity(const string& value) {
 
 using Identity = std::tuple<string, string, string, string>;
 Identity identity(const Value& value) {
-    auto evidence = value["evidence"];
+    const auto& evidence = value["evidence"];
     string variant;
     const auto code = value["code"].asString();
     if ((code.starts_with("browser.console_") || code == "browser.exception") && value["message"].isString()) {
@@ -120,6 +120,7 @@ Groups group(const Value& findings) {
         result[identity(finding)].push_back({&finding, index, severity(finding["severity"].asString())});
     }
     for (auto& [key, list] : result) {
+        if (list.size() < 2) continue;
         std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.severity > b.severity; });
         if (list.size() > 1 && is_asset_cache_finding((*list.front().finding)["code"].asString())) list.resize(1);
     }
@@ -135,10 +136,11 @@ void Report::compare(const Value& previous) {
     if (previous["diagnostics"].isObject() && previous["diagnostics"]["deployment"].isString())
         baseline["previous_deployment"]=previous["diagnostics"]["deployment"];
     if (previous["sitemap_inventory"].isArray() && !inventory.empty()) {
-        std::map<string, Value> before, after;
+        const bool same_profile = previous["audit_profile"] == profile;
+        std::map<string, const Value*> before, after;
         std::map<string, string> previous_bodies, current_bodies;
-        for (const auto& item : previous["sitemap_inventory"]) before[item["url"].asString()] = item;
-        for (const auto& item : inventory) after[item["url"].asString()] = item;
+        for (const auto& item : previous["sitemap_inventory"]) before[item["url"].asString()] = &item;
+        for (const auto& item : inventory) after[item["url"].asString()] = &item;
         if (previous["pages"].isArray()) {
             for (const auto& item : previous["pages"]) if (item["body_fingerprint"].isString())
                 previous_bodies[item["url"].asString()] = item["body_fingerprint"].asString();
@@ -149,14 +151,15 @@ void Report::compare(const Value& previous) {
         changes["added"] = Value(Json::arrayValue);
         changes["absent"] = Value(Json::arrayValue);
         changes["date_changes"] = 0;
-        for (const auto& [url, current] : after) {
+        for (const auto& [url, entry] : after) {
+            const auto& current = *entry;
             auto former = before.find(url);
             if (former == before.end()) {
                 changes["added"].append(current);
                 continue;
             }
-            if (previous["audit_profile"] == profile && current["lastmod"].isString() &&
-                !current["lastmod"].asString().empty() && current["lastmod"] == former->second["lastmod"] &&
+            if (same_profile && current["lastmod"].isString() &&
+                !current["lastmod"].asString().empty() && current["lastmod"] == (*former->second)["lastmod"] &&
                 previous_bodies.contains(url) && current_bodies.contains(url) &&
                 previous_bodies.at(url) != current_bodies.at(url)) {
                 Value evidence;
@@ -165,19 +168,19 @@ void Report::compare(const Value& previous) {
                     current["sitemap"].asString(), current["line"].asUInt(),
                     "Check the content diff. Update lastmod only for meaningful changes, excluding build IDs and dynamic values.", evidence);
             }
-            if (!current["lastmod"].isString() || !former->second["lastmod"].isString() ||
-                current["lastmod"] == former->second["lastmod"]) continue;
+            if (!current["lastmod"].isString() || !(*former->second)["lastmod"].isString() ||
+                current["lastmod"] == (*former->second)["lastmod"]) continue;
             changes["date_changes"] = changes["date_changes"].asUInt() + 1;
             if (!previous_bodies.contains(url) || !current_bodies.contains(url) ||
                 previous_bodies.at(url) != current_bodies.at(url)) continue;
             Value evidence;
-            evidence["previous_lastmod"] = former->second["lastmod"];
+            evidence["previous_lastmod"] = (*former->second)["lastmod"];
             evidence["current_lastmod"] = current["lastmod"];
             add("info", "lastmod.changed_unchanged_response", url, "The sitemap date changed while the sampled HTTP response stayed identical.",
                 current["sitemap"].asString(), current["line"].asUInt(),
                 "Check whether a rebuild updates lastmod independently of page content.", evidence);
         }
-        for (const auto& [url, item] : before) if (!after.contains(url)) changes["absent"].append(item);
+        for (const auto& [url, item] : before) if (!after.contains(url)) changes["absent"].append(*item);
         changes["coverage_complete"] = complete && previous["coverage_complete"].isBool() &&
                                        previous["coverage_complete"].asBool();
     }

@@ -286,7 +286,7 @@ public:
                 item["sitemap"] = entry.sitemap;
                 item["line"] = entry.line;
                 if (!entry.lastmod.empty()) item["lastmod"] = entry.lastmod;
-                report.inventory.append(item);
+                report.inventory.append(std::move(item));
             }
         }
         options.step("alternates");
@@ -746,21 +746,42 @@ private:
         }
     }
 
-    void check_soft_404(const Entry& entry, const Response& response) {
-        if (entry.sitemap.empty() || response.status != 200 || !response.error.empty() ||
-            response.truncated || !html_response(response) || response.body.empty()) return;
-        auto final = parse_url(response.final_url);
-        if (!final) return;
-        auto directory = final->path.substr(0, final->path.rfind('/') + 1);
-        auto probe = final->origin + directory + "site-audit-missing-497da971";
-        if (probe == final->absolute || pages.contains(probe)) return;
-        auto found = missing_probes.find(probe);
-        if (found == missing_probes.end()) {
-            if (missing_probes.size() >= 12) return;
-            found = missing_probes.emplace(probe, fetch(*parse_url(probe), origins, std::min(options.timeout, 5u),
-                                                         96 * 1024, cache)).first;
+    // Plan in sitemap order so parallel completion never changes which
+    // twelve controls are sampled, or the order of reported findings.
+    std::vector<string> prepare_controls(const std::vector<const Entry*>& selected, size_t first,
+                                         const std::vector<Response>& results) {
+        std::vector<string> controls(results.size());
+        std::vector<Url> pending;
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& response = results[i];
+            if (selected[first + i]->sitemap.empty() || response.status != 200 || !response.error.empty() ||
+                response.truncated || !html_response(response) || response.body.empty()) continue;
+            auto final = parse_url(response.final_url);
+            if (!final) continue;
+            auto directory = final->path.substr(0, final->path.rfind('/') + 1);
+            auto probe = final->origin + directory + "site-audit-missing-497da971";
+            if (probe == final->absolute || pages.contains(probe)) continue;
+            if (!missing_probes.contains(probe)) {
+                if (missing_probes.size() >= 12) continue;
+                auto url = parse_url(probe);
+                if (!url) continue;
+                pending.push_back(std::move(*url));
+                missing_probes.try_emplace(probe);
+            }
+            controls[i] = std::move(probe);
         }
-        const auto& missing = found->second;
+        if (!pending.empty()) {
+            auto replies = fetch_batch(pending, origins, std::min(options.timeout, 5u),
+                                       96 * 1024, options.jobs, true, cache);
+            for (size_t i = 0; i < pending.size(); ++i)
+                missing_probes.at(pending[i].absolute) = std::move(replies[i]);
+        }
+        return controls;
+    }
+
+    void check_soft_404(const Entry& entry, const Response& response, const string& probe) {
+        if (probe.empty()) return;
+        const auto& missing = missing_probes.at(probe);
         if (missing.status != 200 || !missing.error.empty() || missing.truncated ||
             (missing.final_url != response.final_url && missing.body != response.body)) return;
         Value evidence;
@@ -846,12 +867,12 @@ private:
         }
         if (selected.empty()) return;
         options.step("page-policy");
-        std::map<string, std::vector<RobotsRule>> rules;
+        std::map<string, RobotsRules> rules;
         for (const auto* page : selected) {
             if (rules.contains(page->url.origin)) continue;
             const auto& robots = robots_response(page->url.origin);
             rules[page->url.origin] = robots.error.empty() && !robots.truncated && robots.status == 200
-                ? crawler_rules(robots.body) : std::vector<RobotsRule>{};
+                ? crawler_rules(robots.body) : RobotsRules{};
             if (options.expect_indexable && (!robots.error.empty() || robots.truncated ||
                 (robots.status != 200 && robots.status != 404 && robots.status != 410))) {
                 auto robots_url = page->url.origin + "/robots.txt";
@@ -874,6 +895,8 @@ private:
                 options.step("pages", {}, first + completed, selected.size());
             };
             auto results = fetch_batch(urls, origins, options.timeout, 96 * 1024, options.jobs, true, cache, progress);
+            std::vector<string> controls;
+            if (options.diagnose) controls = prepare_controls(selected, first, results);
             for (size_t i = first; i < end; ++i) {
                 const auto& entry = *selected[i];
                 const auto& response = results[i - first];
@@ -904,7 +927,7 @@ private:
                             "Fix the URL or remove it from the sitemap.");
                 }
                 check_indexing(entry.url, response, options, entry.sitemap, entry.line, entry.alternates, evidence, report);
-                if (options.diagnose) check_soft_404(entry, response);
+                if (options.diagnose) check_soft_404(entry, response, controls[i - first]);
                 if (options.delivery || options.deep) {
                     check_delivery(entry.url, response, evidence, report);
                     if (delivery_probes < 4 && probe_delivery(entry.url, response, options.timeout, evidence, report))
@@ -916,7 +939,7 @@ private:
                     report.incomplete_urls.insert(entry.url.absolute);
                 if (!options.changed_only && options.only.empty() && entry.url.absolute == setup_address)
                     setup_response = response;
-                report.pages.append(evidence);
+                report.pages.append(std::move(evidence));
             }
         }
     }

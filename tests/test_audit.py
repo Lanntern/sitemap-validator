@@ -49,6 +49,14 @@ class Fixtures(BaseHTTPRequestHandler):
         if self.path == "/robots.txt":
             content_type = "text/plain"
             body = f"User-agent: *\r\nDisallow: /good\r\nUser-agent: Googlebot\r\nDisallow: /g*\r\nAllow: /good$\r\nAllow: /good$\r\nCrawl-delay: 5\r\nSitemap: {base}/index.xml\r\nSitemap: /relative.xml\r\n"
+            if hasattr(self.server, "robots_fixture"):
+                body = self.server.robots_fixture
+        elif self.path == "/controls.xml":
+            content_type = "application/xml"
+            body = f'<urlset xmlns="{NS}">' + ''.join(
+                f'<url><loc>{base}/control-{i}/doc</loc></url>' for i in range(14)) + '</urlset>'
+        elif self.path.startswith("/control-"):
+            body = "<html><head><title>Common shell</title></head><body>Fixture</body></html>"
         elif self.path == "/llms.txt":
             content_type = "text/plain; charset=utf-8"
             body = """# Fixture
@@ -379,6 +387,26 @@ class AuditTest(unittest.TestCase):
             html = output.read_text()
             self.assertIn("&lt;script&gt;bad()&lt;/script&gt;", html)
             self.assertNotIn("<script>bad()", html)
+
+    def test_large_robots_prefixes_preserve_wildcards_and_ties(self):
+        rules = ["User-agent: *", "Disallow: /store/*", "Allow: /store/a", "Disallow: /store/a",
+                 "Disallow: /store/b$", "Disallow: /store/b*", "Allow: /store/b/open$"]
+        rules.extend(f"Disallow: /store/{i}/private*" for i in range(200))
+        paths = ["/store/a", "/store/b", "/store/b/open", "/store/123/private-x", "/other"]
+        with patch.object(self.server, "robots_fixture", "\n".join(rules), create=True):
+            result = self.audit("--only", "robots", "--bot", "Googlebot", "--fail-on", "never",
+                                *(arg for path in paths for arg in ("--robots-path", path)))
+        probes = result["crawl_files"][0]["probes"]
+        self.assertEqual([True, False, True, False, True], [p["allowed"] for p in probes])
+        self.assertEqual(5, probes[1]["line"])
+        self.assertEqual(131, probes[3]["line"])
+
+    def test_parallel_controls_keep_budget_and_order(self):
+        for jobs in ("1", "4"):
+            result = self.audit("--only", "sitemap", "--diagnose", "--jobs", jobs, "--fail-on", "never",
+                                target="/controls.xml")
+            self.assertEqual([self.base + f"/control-{i}/doc" for i in range(12)],
+                             [f["url"] for f in result["findings"] if f["code"] == "page.soft_404_candidate"])
 
     def test_only_robots_checks_policy_and_syntax(self):
         report = self.audit("--only", "robots", "--bot", "Googlebot", "--bot", "GPTBot",
