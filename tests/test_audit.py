@@ -588,6 +588,9 @@ class AuditTest(unittest.TestCase):
                 const shown = () => [...document.querySelectorAll('#findings > details:not([hidden])')]
                     .map(el => el.id).join(',');
                 const first = () => document.querySelector('#matrix tbody a').textContent;
+                document.querySelector('#matrix tbody .score-link').click();
+                if (shown() !== 'finding-3' || document.querySelector('#page-filter').value !== '2') return;
+                document.querySelector('#reset').click();
                 const topic = document.querySelector('#topic');
                 topic.value = 'Caching';
                 topic.dispatchEvent(new Event('change'));
@@ -873,6 +876,11 @@ class AuditTest(unittest.TestCase):
             codes = {item["code"] for item in report["findings"]}
             self.assertTrue({"cache.asset_not_fresh", "cache.asset_short_ttl", "cache.long_ttl_unversioned",
                              "performance.lcp_ms", "copy.possible_typo", "copy.date_format", "a11y.image-alt"}.issubset(codes), codes)
+            paint = audit["lab"]["paint"]
+            self.assertEqual([600, 100, 400, 1700], [paint[key] for key in
+                ("server_ms", "delay_ms", "load_ms", "render_ms")])
+            self.assertIn("render-blocking", paint["guidance"])
+            self.assertIn("LCP breakdown", html.read_text(encoding="utf-8"))
             self.assertLess(audit["lab"]["score"], 50)
             self.assertEqual(4, len(audit["cache"]["assets"]))
             self.assertNotIn("finding", next(x for x in audit["cache"]["assets"] if "0123abcd" in x["url"]))

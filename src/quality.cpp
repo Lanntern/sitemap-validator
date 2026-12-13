@@ -180,7 +180,29 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
     return std::min(100, static_cast<int>(missed * 16 + short_lived * 8 + mutable_long * 10));
 }
 
+// Only count resource time after the first byte. Early hints can overlap TTFB.
+Value paint_phases(const Value& sample) {
+    for (const auto* key : {"ttfb_ms", "lcp_start", "lcp_end", "lcp_ms"})
+        if (!sample[key].isNumeric()) return {};
+    const double first = sample["ttfb_ms"].asDouble(), start = sample["lcp_start"].asDouble();
+    const double end = sample["lcp_end"].asDouble(), paint = sample["lcp_ms"].asDouble();
+    if (first < 0 || first > paint || start < 0 || end < start || end <= 0 || end > paint) return {};
+    const auto address = read(sample, "lcp_url");
+    if (address.size() > 4096 || !(address.starts_with("https://") || address.starts_with("http://"))) return {};
+    const auto asset = parse_url(address);
+    if (!asset) return {};
+    Value phases;
+    phases["resource"] = asset->absolute;
+    phases["server_ms"] = first;
+    phases["delay_ms"] = std::max(first, start) - first;
+    phases["load_ms"] = std::max(first, end) - std::max(first, start);
+    phases["render_ms"] = paint - std::max(first, end);
+    return phases;
+}
+
 int timing(const Url& page, const Value& rendered, Value& result, Report& report) {
+    const auto phases = paint_phases(rendered);
+    if (!phases.isNull()) result["paint"] = phases;
     int penalty = 0, observed = 0;
     for (const auto& metric : lab::metrics) {
         const auto& value = rendered[metric.key];
@@ -194,8 +216,22 @@ int timing(const Url& page, const Value& rendered, Value& result, Report& report
         evidence["metric"] = metric.label;
         evidence["value"] = value;
         evidence["strict_budget"] = metric.warning;
+        const char* guidance = metric.guidance;
+        if (std::string_view(metric.key) == "lcp_ms" && phases.isObject()) {
+            evidence["paint"] = phases;
+            const auto peak = std::max({phases["server_ms"].asDouble(), phases["delay_ms"].asDouble(),
+                                        phases["load_ms"].asDouble(), phases["render_ms"].asDouble()});
+            if (peak == phases["render_ms"].asDouble())
+                guidance = "The resource was ready before it appeared. Check render-blocking CSS, long tasks and visibility transitions.";
+            else if (peak == phases["load_ms"].asDouble())
+                guidance = "Resource loading took the most time. Check transfer size, responsive image variants and CDN delivery.";
+            else if (peak == phases["delay_ms"].asDouble())
+                guidance = "The request started late. Check lazy loading, initial markup and fetch priority for the LCP resource.";
+            else guidance = "The first byte took the most time. Check redirects, edge cache hits and origin latency.";
+            result["paint"]["guidance"] = guidance;
+        }
         report.add(error ? "error" : "warning", string("performance.") + metric.key, page.absolute,
-                   string(metric.label) + " exceeded the strict lab budget.", {}, 0, metric.guidance, evidence);
+                   string(metric.label) + " exceeded the strict lab budget.", {}, 0, guidance, evidence);
     }
     result["observed_metrics"] = observed;
     return observed == 4 ? std::min(100, penalty) : -1;

@@ -327,7 +327,11 @@ constexpr auto quality_snapshot = R"JS((() => {
   const state = globalThis.__siteAuditVitals;
   if (state) for (const [observer, record] of state.observers) observer.takeRecords().forEach(record);
   const nav = performance.getEntriesByType('navigation')[0];
-  return {lcp_ms: state?.lcp_ms ?? null, cls: state?.cls ?? null, blocking_ms: state?.blocking_ms ?? null,
+  // Ambiguous resource matches cannot reliably identify the painted request.
+  const matches = state?.lcp_url ? performance.getEntriesByName(state.lcp_url, 'resource')
+    .filter(r => r.responseEnd > 0 && r.responseEnd <= state.lcp_ms) : [];
+  const asset = matches.length === 1 ? matches[0] : null;
+  return {lcp_start: asset?.startTime, lcp_end: asset?.responseEnd, lcp_ms: state?.lcp_ms ?? null, cls: state?.cls ?? null, blocking_ms: state?.blocking_ms ?? null,
     ttfb_ms: nav ? nav.responseStart - nav.startTime : null,
     lcp_url: state?.lcp_url || '', page_origin: location.origin, language: document.documentElement.lang,
     text: (document.body?.innerText || '').slice(0, 180000)};
