@@ -863,6 +863,31 @@ class AuditTest(unittest.TestCase):
             self.assertNotIn("<script>", rendered)
 
     @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_cache_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "preview.html"
+            self.audit("--sitemap-only", "--browser", str(PROJECT / "tests/fake-chromium"),
+                       "--quality", "--browser-url", "/image-test", "--browser-wait", "0",
+                       "--html", str(html), "--fail-on", "never")
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("data:image/webp;base64,UklGRg==", view)
+            self.assertIn("<span class=badge>immutable</span>", view)
+            self.assertIn('test=&quot;a,b&quot;', view)
+            self.assertIn("CSS values by property", view)
+            self.assertIn("<code>16px</code> <small>×12</small>", view)
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_typo_precision(self):
+        for suffix in ("english", "swedish"):
+            report = self.audit("--sitemap-only", "--browser", str(PROJECT / "tests/fake-chromium"),
+                                "--quality", "--browser-url", "/typo-fixture-" + suffix, "--browser-wait", "0",
+                                "--fail-on", "never")
+            self.assertFalse(any(f["code"] == "copy.dictionary_spelling" for f in report["findings"]))
+            matches = [f["evidence"] for f in report["findings"] if f["code"] == "copy.possible_typo"]
+            self.assertEqual([(m["suggestion"], m["count"]) for m in matches],
+                             [("Received", 2), ("receiving", 1)] if suffix == "english" else [])
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
     def test_strict_audit_finds_cache_copy_and_accessibility_issues(self):
         with tempfile.TemporaryDirectory() as tmp:
             axe = Path(tmp) / "fixture.js"
