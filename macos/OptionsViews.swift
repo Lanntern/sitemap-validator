@@ -41,10 +41,10 @@ struct AuditOptionsView: View {
                     .help("Scroll pages, check keyboard focus and layout, and compare cold and warm visits.")
                     if options.browserScenarios == true {
                         Picker("Cold runs per page", selection: Binding(
-                            get: { options.qualityRepeats ?? 3 },
+                            get: { max(3, options.qualityRepeats ?? 3) },
                             set: { options.qualityRepeats = $0 }
                         )) {
-                            ForEach(1...5, id: \.self) { Text(String($0)).tag($0) }
+                            ForEach(3...5, id: \.self) { Text(String($0)).tag($0) }
                         }
                     }
                     Picker("Date format", selection: Binding(

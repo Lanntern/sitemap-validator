@@ -80,7 +80,7 @@ namespace {
 int severity(const string& value) {
     if (value == "error") return 3;
     if (value == "warning") return 2;
-    if (value == "info") return 1;
+    if (value == "info" || value == "near_miss") return 1;
     return 0;
 }
 
@@ -282,7 +282,7 @@ bool Report::failed(const string& threshold, bool new_only) const {
     const int minimum = severity(threshold);
     for (size_t i = 0; i < findings.size(); ++i) {
         if (new_only && baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString() == "recurring") continue;
-        if (severity(findings[i].severity) >= minimum) return true;
+        if (findings[i].severity != "near_miss" && severity(findings[i].severity) >= minimum) return true;
     }
     return false;
 }
