@@ -1,4 +1,5 @@
 #include "review.hpp"
+#include "experiments.hpp"
 #include "audit.hpp"
 #include "browser_scenarios.hpp"
 #include "frontend_inspection.hpp"
@@ -308,12 +309,18 @@ constexpr auto quality_observer = R"JS((() => {
     state.observers.push([observer, record]);
     return true;
   };
+  state.frames=[];
+  observe('long-animation-frame',e=>{if(state.frames.length<30)state.frames.push(e)});
   observe('largest-contentful-paint', e => {
     state.lcp_ms = e.startTime;
     state.lcp_url = e.url;
   });
   if (observe('layout-shift', e => {
     if (e.hadRecentInput) return;
+    state.shifts??=[];
+    if(state.shifts.length<20)state.shifts.push({time:Math.round(e.startTime),score:e.value,
+      sources:(e.sources||[]).slice(0,4).map(s=>({element:s.node?.localName||'unknown',id:s.node?.id?.slice(0,64),
+      dx:Math.round(s.currentRect.x-s.previousRect.x),dy:Math.round(s.currentRect.y-s.previousRect.y)}))});
     if (!session || e.startTime - last >= 1000 || e.startTime - first >= 5000) {
       session = 0;
       first = e.startTime;
@@ -439,7 +446,7 @@ class PageAudit {
     string scenario;
     Value transport;
     struct Transfer {
-        string address;
+        string address, initiator;
         bool browser_cache = false, service_worker = false, sets_cookie = false;
         int status = 0, wire_status = 0;
         std::optional<Json::UInt64> bytes;
@@ -527,6 +534,10 @@ public:
                 auto& row = transfers[request_id];
                 row = {};
                 row.address = address;
+                const auto& initiator=params["initiator"];
+                row.initiator=field(initiator,"url");
+                if (row.initiator.empty() && initiator["stack"]["callFrames"].isArray() && !initiator["stack"]["callFrames"].empty())
+                    row.initiator=field(initiator["stack"]["callFrames"][0],"url");
             }
         } else if (name == "Network.loadingFailed" && !params["canceled"].asBool()) {
             auto url = requests.find(field(params, "requestId"));
@@ -652,14 +663,24 @@ public:
         }
     }
 
-    Value scan(DevTools& cdp, const string& session, const Options& options, const string& axe_source) {
-        inspect_quality = options.quality;
+    Value scan(DevTools& cdp, const string& session, const Options& options, const string& axe_source, const Value& trial = Value()) {
+        const bool testing=trial.isObject();
+        const auto kind=testing?field(trial,"kind"):string{};
+        bool blocked=false;
+        inspect_quality = options.quality && !testing;
         auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
         auto handle = [&](const Value& message) {
             if (field(message, "sessionId") != session) return;
             if (field(message, "method") == "Fetch.requestPaused") {
                 const auto& params = message["params"];
                 const auto address = field(params["request"], "url");
+                if (testing && field(params,"resourceType")=="Script") {
+                    Value reply; reply["requestId"]=params["requestId"];
+                    const bool deny=kind=="script" && address==field(trial,"target");
+                    if (deny) {blocked=true;reply["errorReason"]="BlockedByClient";}
+                    cdp.send(deny?"Fetch.failRequest":"Fetch.continueRequest",reply,session,deadline);
+                    return;
+                }
                 if (field(params,"resourceType")=="Fetch" || field(params,"resourceType")=="XHR") {
                     Value reply; reply["requestId"]=params["requestId"];
                     const bool block=!blocked_api.empty() && address==blocked_api && field(params["request"],"method")=="GET";
@@ -694,6 +715,7 @@ public:
         frame_id = field(call("Page.getFrameTree")["frameTree"]["frame"], "id");
         Value interception;
         interception["patterns"][0]["resourceType"] = "Document";
+        if (testing) interception["patterns"][1]["resourceType"]="Script";
         call("Fetch.enable", interception);
         auto add_script = [&](const char* source) {
             Value observer;
@@ -735,7 +757,14 @@ public:
             add_script(quality_observer);
             set_cache(false);
         }
-        if (options.deep) {
+        if (testing && kind!="control" && kind!="script") {
+            Json::StreamWriterBuilder writer;
+            writer["indentation"]="";
+            const auto code=string(experiments::install)+"("+Json::writeString(writer,Value(kind))+","+
+                Json::writeString(writer,trial["target"])+")";
+            add_script(code.c_str());
+        }
+        if (options.deep && !testing) {
             add_script(scenarios::boot);
             add_script(review::boot);
             for (const auto* command : {"DOM.enable", "CSS.enable", "Profiler.enable", "CSS.startRuleUsageTracking"})
@@ -747,6 +776,31 @@ public:
         started = true;
         auto nav = navigate(url.absolute);
         wait_events(options.browser_wait);
+        auto thumbnail=[&] {
+            Value input;
+            input["format"]="jpeg";input["quality"]=50;
+            const auto data=field(call("Page.captureScreenshot",input),"data");
+            return data.size()<=180000?data:string{};
+        };
+        if (testing) {
+            wait_events(350);
+            Value world,input;
+            world["frameId"]=frame_id;world["worldName"]="SiteAuditQuality";
+            input["contextId"]=call("Page.createIsolatedWorld",world)["executionContextId"];
+            input["returnByValue"]=true;
+            input["expression"]=quality_snapshot;
+            const auto sample=call("Runtime.evaluate",input)["result"]["value"];
+            input["expression"]=experiments::health;
+            auto health=call("Runtime.evaluate",input)["result"]["value"];
+            if (!health.isObject() || !sample.isObject()) throw std::runtime_error("Trial unavailable");
+            for (auto key:{"lcp_ms","ttfb_ms","blocking_ms","cls"}) health[key]=sample[key];
+            if (kind=="script") health["applied"]=blocked;
+            health["errors"]=static_cast<unsigned>(std::ranges::count_if(report.findings,[](const auto& issue){
+                return issue.severity=="error" && issue.code!="browser.request_failed";
+            }));
+            if (trial["capture"].asBool()) health["screen_jpeg"]=thumbnail();
+            return health;
+        }
         Value evaluation;
         evaluation["expression"] = inspection;
         evaluation["returnByValue"] = true;
@@ -849,6 +903,34 @@ public:
                     conditions["cold_repeats"]="Cache bypass after first visit";
                     conditions["warm_repeats"]="Browser cache enabled";
                     vitals = evaluate(quality_snapshot);
+                    try {
+                        metadata["performance_detail"]=evaluate(experiments::snapshot);
+                        if (!metadata["performance_detail"].isObject()) metadata["detail_unavailable"]=true;
+                        auto& detail=metadata["performance_detail"];
+                        if (detail.isObject() && !detail["obscured"].empty())
+                            report.add("info","layout.control_overlap",url.absolute,
+                                "Another control covers the center of a visible target.",{},0,
+                                "Check the stacking order and hit area in the recorded viewport.",detail["obscured"]);
+                        if (detail.isObject() && detail["requests"].isArray()) {
+                            std::map<string,string> parents;
+                            for (const auto& [id,t]:transfers) if (t.initiator.starts_with("https://") || t.initiator.starts_with("http://"))
+                                parents[t.address.substr(0,t.address.find_first_of("?#"))]=t.initiator.substr(0,t.initiator.find_first_of("?#")).substr(0,512);
+                            for (auto& row:detail["requests"]) if (auto it=parents.find(field(row,"url"));it!=parents.end())
+                                row["initiator"]=it->second;
+                        }
+                        if (!options.experiments && metadata["performance_detail"].isObject())
+                            metadata["performance_detail"].removeMember("tests");
+                        if (options.deep) {
+                            metadata["viewport_jpeg"]=thumbnail();
+                            evaluate(R"JS((()=>{
+                              siteAudit.initialBounds=new WeakMap();
+                              for (const el of [...document.querySelectorAll('button,summary,[role=tab],[data-site-audit-menu]')].slice(0,500)){
+                                const r=el.getBoundingClientRect();
+                                siteAudit.initialBounds.set(el,[r.x/innerWidth,r.y/innerHeight,r.width/innerWidth,r.height/innerHeight]);
+                              }
+                            })())JS");
+                        }
+                    } catch (const std::exception&) {metadata["detail_unavailable"]=true;}
                     const auto hints = evaluate(performance_snapshot);
                     if (hints.isArray()) {
                         std::map<string, const Value*> by_url;
@@ -882,6 +964,8 @@ public:
                             call("Emulation.setEmulatedMedia", media);
                             try {
                                 evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
+                                if (options.deep && lower(field(conditions,"scheme"))!=scheme)
+                                    metadata["views"][scheme]=thumbnail();
                                 const auto checks = evaluate(axe_audit, true);
                                 auto& count = conditions["contrast_failures"][scheme];
                                 count = 0;
@@ -1120,6 +1204,7 @@ public:
                             for (const auto& [width,height] : {std::pair{1280,900}, {640,450}, {780,375}, {375,780}}) {
                                 apply(width,height,1);
                                 evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
+                                if (width==375) metadata["views"]["mobile"]=thumbnail();
                                 auto sample=evaluate(scenarios::layout);
                                 sample["height"]=height;
                                 if (sample["document_width"].asInt()>width+4) {
@@ -1370,6 +1455,7 @@ public:
             if (slow) throttle(true);
             for (Json::ArrayIndex i = 0; i < controls.size(); ++i) {
                 auto row = controls[i];
+                if (slow) row["bounds"]=evaluate("siteAudit.initialBounds?.get(siteAudit.probes["+std::to_string(i)+"].el) || null");
                 std::vector<double> times;
                 Value memory(Json::arrayValue);
                 bool clipped = false, keyboard = false, touch = false, mouse = false;
@@ -1853,42 +1939,80 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
         size_t completed = 0;
         for (const auto& url : urls) {
             options.step("browser", url.absolute, completed, urls.size());
-            Value context;
+            bool cleanup_failed=false;
+            auto visit=[&](Report& output,const Value& trial) {
+                Value context;
+                auto close=[&] {
+                    if (!context["browserContextId"].isString()) return;
+                    try { call("Target.disposeBrowserContext",context); }
+                    catch (...) { cleanup_failed=true; }
+                };
+                try {
+                    Value target;
+                    target["url"] = "about:blank";
+                    // Set policy on a fresh context before any untrusted navigation. A
+                    // rejected policy must fail the scan, never fall back to the default profile.
+                    Value isolated;
+                    isolated["disposeOnDetach"] = true;
+                    context["browserContextId"] = call("Target.createBrowserContext", isolated)["browserContextId"];
+                    const auto& id = context["browserContextId"];
+                    if (!id.isString() || id.asString().empty())
+                        throw std::runtime_error("Chromium did not create an isolated browser context.");
+                    Value downloads = context;
+                    downloads["behavior"] = "deny";
+                    call("Browser.setDownloadBehavior", downloads);
+                    Value permissions = context;
+                    permissions["permissions"] = Value(Json::arrayValue);
+                    call("Browser.grantPermissions", permissions);
+                    target["browserContextId"] = id;
+                    target["targetId"] = call("Target.createTarget", target)["targetId"];
+                    Value attach;
+                    attach["targetId"] = target["targetId"];
+                    attach["flatten"] = true;
+                    string session = call("Target.attachToTarget", attach)["sessionId"].asString();
+                    auto result=PageAudit(url,output,origins).scan(browser,session,options,axe_source,trial);
+                    close();
+                    return result;
+                } catch (...) {close();throw;}
+            };
             try {
-                Value target;
-                target["url"] = "about:blank";
-                // Set policy on a fresh context before any untrusted navigation. A
-                // rejected policy must fail the scan, never fall back to the default profile.
-                Value isolated;
-                isolated["disposeOnDetach"] = true;
-                context["browserContextId"] = call("Target.createBrowserContext", isolated)["browserContextId"];
-                const auto& id = context["browserContextId"];
-                if (!id.isString() || id.asString().empty())
-                    throw std::runtime_error("Chromium did not create an isolated browser context.");
-                Value downloads = context;
-                downloads["behavior"] = "deny";
-                call("Browser.setDownloadBehavior", downloads);
-                Value permissions = context;
-                permissions["permissions"] = Value(Json::arrayValue);
-                call("Browser.grantPermissions", permissions);
-                target["browserContextId"] = id;
-                target["targetId"] = call("Target.createTarget", target)["targetId"];
-                Value attach;
-                attach["targetId"] = target["targetId"];
-                attach["flatten"] = true;
-                string session = call("Target.attachToTarget", attach)["sessionId"].asString();
-                auto result = PageAudit(url, report, origins).scan(browser, session, options, axe_source);
-                result["browser"] = version["product"];
+                auto result=visit(report,Value());
+                result["browser"]=version["product"];
+                if (options.experiments && !completed && !cleanup_failed && result["html"].asBool()) {
+                    if (!result["performance_detail"].isObject()) result["performance_detail"]=Value(Json::objectValue);
+                    auto& tests=result["performance_detail"]["tests"];
+                    result["experiments"]=Value(Json::arrayValue);
+                    size_t progress=0;
+                    if (tests.isArray()) for (const auto& test:tests) {
+                        if (cleanup_failed || progress>=36) break;
+                        Value pairs(Json::arrayValue);
+                        for (unsigned round=0;round<3 && !cleanup_failed;++round) {
+                            Value pair;
+                            for (unsigned side=0;side<2 && !cleanup_failed;++side) {
+                                const bool modified=(side+round)%2;
+                                Value trial=test;
+                                if (!modified) trial["kind"]="control";
+                                trial["capture"]=round==0;
+                                const auto name=modified?"variant":"control";
+                                options.step("experiment",field(test,"name")+(modified?" / modified":" / original"),progress++,tests.size()*6);
+                                Report isolated;
+                                try {pair[name]=visit(isolated,trial);}
+                                catch (const std::exception&) {pair[name]["failed"]=true;}
+                            }
+                            pairs.append(pair);
+                            if (pair["control"]["failed"].asBool()||pair["variant"]["failed"].asBool()) break;
+                        }
+                        result["experiments"].append(experiments::summarize(test,pairs));
+                    }
+                }
                 report.browsers.append(result);
             } catch (const std::exception& error) {
                 report.complete = false;
                 report.add("error", "browser.scan_failed", url.absolute, error.what());
             }
-            try {
-                if (context["browserContextId"].isString()) call("Target.disposeBrowserContext", context);
-            } catch (const std::exception& error) {
-                report.complete = false;
-                report.add("error", "browser.cleanup_failed", url.absolute, error.what());
+            if (cleanup_failed) {
+                report.complete=false;
+                report.add("error","browser.cleanup_failed",url.absolute,"Could not dispose of a browser context.");
                 break;
             }
             options.step("browser", {}, ++completed, urls.size());

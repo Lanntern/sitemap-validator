@@ -212,6 +212,11 @@ A brief introduction.
         elif self.path == "/exclude-header":
             extra["X-Robots-Tag"] = "noindex"
             body = "Hidden"
+        elif self.path == "/trial":
+            body = """<!doctype html><html lang=en><head><title>Trials</title>
+            <style>body {backdrop-filter:none} @keyframes slide { to { transform:translateX(20px) } }
+            h1 {animation:slide 2s infinite}</style></head>
+            <body><h1>Local comparison</h1><p>Stable content</p></body></html>"""
         elif self.path == "/quality":
             body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
 <style>.same { color: red } .same { color: red } :root { --brand: red }</style>
@@ -582,6 +587,36 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(two["diagnostics"]["discovery"]["crawl_complete"])
             self.assertEqual(2, two["diagnostics"]["discovery"]["reached_urls"])
 
+    def test_field_samples(self):
+        data=self.audit("--sitemap-only","--deployment","abc123",target="/discovery.xml")
+        url=self.base+"/article/"
+        data["browser_pages"]=[{"requested_url":url,"quality":{"lab":{"score":95}}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            src,field,html=[Path(tmp)/name for name in ("input.json","visits.json","out.html")]
+            src.write_text(json.dumps(data))
+            field.write_text(json.dumps([{"url":url,"inp_ms":v} for v in [80,140,110,400]]))
+            cmd=[BINARY,"report",src,"--field-samples",field,"--html",html]
+            subprocess.run(cmd,check=True)
+            self.assertIn("abc123",html.read_text())
+            self.assertIn("INP P75</span><strong>140 ms",html.read_text())
+            field.write_text(json.dumps([{"url":url,"inp_ms":-1}]))
+            self.assertEqual(2,subprocess.run(cmd).returncode)
+
+    def test_local_mcp_fixed_scope(self):
+        requests=[{"id":1,"method":"initialize"},{"method":"notifications/initialized"},
+                  {"id":2,"method":"tools/list"},
+                  {"id":3,"method":"tools/call","params":{"name":"audit_site","arguments":{"url":"other"}}},
+                  {"id":4,"method":"tools/call","params":{"name":"audit_site"}},
+                  {"id":5,"method":"tools/call","params":{"name":"last_report"}}]
+        lines="".join(json.dumps(dict(r,jsonrpc="2.0"))+"\n" for r in requests)
+        run=subprocess.run([BINARY,"mcp",self.base+"/discovery.xml","--sitemap-only"],
+                           text=True,input=lines,capture_output=True,timeout=20,check=True)
+        replies=[json.loads(line) for line in run.stdout.splitlines()]
+        self.assertEqual(len(replies),5)
+        self.assertEqual(len(replies[1]["result"]["tools"]),2)
+        self.assertEqual(replies[2]["error"]["code"],-32602)
+        self.assertEqual(replies[3]["result"]["content"],replies[4]["result"]["content"])
+
     def test_project_policy_and_sarif(self):
         data = self.audit("--sitemap-only", target="/discovery.xml")
         url = self.base + "/example"
@@ -602,6 +637,10 @@ class AuditTest(unittest.TestCase):
                              {"budget.requests":"warning","budget.asset_bytes":"note","budget.lcp_ms":"warning"})
             subprocess.run(cmd+["--new-only","--baseline",src],check=True)
             self.assertEqual([],json.loads(output.read_text())["runs"][0]["results"])
+            rules["routes"]={"/":{"requests":100,"lcp_ms":2500},"/other/":{"requests":1}}
+            policy.write_text(json.dumps(rules))
+            subprocess.run(cmd,check=True)
+            self.assertNotIn("budget.requests",output.read_text())
             rules["accept"][0]["expires"]="2000-01-01"
             policy.write_text(json.dumps(rules))
             self.assertEqual(1,subprocess.run(cmd).returncode)
@@ -1087,6 +1126,25 @@ class AuditTest(unittest.TestCase):
             self.assertIn("Enhancements to consider", view)
             self.assertLess(steps["frontend"]["visual_style"]["score"], 100)
             self.assertIn("css.design_token_scale", codes)
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for trials")
+    def test_real_experiments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp)/"trial.html"
+            data = self.audit("--sitemap-only","--browser",os.environ["SITE_AUDIT_CHROME"],
+                              "--browser-url","/trial","--experiments","--browser-wait","250",
+                              "--timeout","12","--html",str(html),"--fail-on","never")
+            rows=data["browser_pages"][0]["experiments"]
+            self.assertEqual(["motion"],[r["kind"] for r in rows])
+            self.assertEqual(3,len(rows[0]["pairs"]))
+            for pair in rows[0]["pairs"]:
+                self.assertFalse(pair["control"]["applied"])
+                self.assertTrue(pair["variant"]["applied"])
+            self.assertIn("ttfb_ms",rows[0]["metrics"])
+            view=html.read_text()
+            self.assertIn("Compare screenshots",view)
+            self.assertIn("id=experiments",view)
+            self.assertNotIn("browser.scan_failed",{row["code"] for row in data["findings"]})
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
     def test_real_deep_browser_capture(self):

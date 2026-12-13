@@ -1,10 +1,34 @@
 import AppKit
 import SwiftUI
 import WebKit
+import QuickLook
 
 @MainActor
 final class ReportNavigation: ObservableObject {
     weak var browser: WKWebView?
+    @Published var preview: URL?
+    private var temporaryImage: URL?
+
+    func clearImage() {
+        if let temporaryImage { try? FileManager.default.removeItem(at: temporaryImage) }
+        temporaryImage = nil
+    }
+
+    func showImage(_ raw: String) {
+        guard preview == nil, raw.utf8.count <= 250_000, let comma = raw.firstIndex(of: ","),
+              ["data:image/jpeg;base64", "data:image/webp;base64", "data:image/png;base64"].contains(String(raw[..<comma])),
+              let data = Data(base64Encoded: String(raw[raw.index(after: comma)...])),
+              let image = NSImage(data: data), image.size.width <= 4096, image.size.height <= 4096,
+              let tiff = image.tiffRepresentation else { return }
+        clearImage()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tiff")
+        do {
+            try tiff.write(to: url, options: .withoutOverwriting)
+            temporaryImage = url
+            preview = url
+        } catch { NSSound.beep() }
+    }
+
     @Published var ready = false
     @Published var searchable = false
 
@@ -26,6 +50,11 @@ struct ReportReader: View {
     var body: some View {
         VStack(spacing: 0) {
             LocalReportView(url: url, navigation: navigation, zoom: max(75, min(175, zoom)))
+                .quickLookPreview($navigation.preview)
+                .onChange(of: navigation.preview) { _, value in
+                    if value == nil { navigation.clearImage() }
+                }
+                .onDisappear { navigation.clearImage() }
             Divider()
             HStack(spacing: 12) {
                 Button("Overview", systemImage: "arrow.up.to.line") { navigation.jump(toSearch: false) }
@@ -33,6 +62,10 @@ struct ReportReader: View {
                 Button("Find Issues", systemImage: "magnifyingglass") { navigation.jump(toSearch: true) }
                     .keyboardShortcut("f")
                     .disabled(!navigation.searchable)
+                Button("Jump to", systemImage: "command") {
+                    navigation.browser?.evaluateJavaScript("window.auditJump?.()", completionHandler: nil)
+                }
+                .keyboardShortcut("k").disabled(!navigation.ready)
                 Spacer()
                 ControlGroup {
                     Button("Zoom Out", systemImage: "minus") { zoom -= 25 }
@@ -64,12 +97,26 @@ struct LocalReportView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
+        configuration.userContentController.add(context.coordinator, name: "previewImage")
         configuration.userContentController.addUserScript(WKUserScript(
             source: """
             document.documentElement.dataset.embedded = 'true';
             const style = document.createElement('style');
             style.textContent = 'main > header{display:none}body{margin-top:0;padding-top:0}';
             document.head.append(style);
+            for (const img of document.querySelectorAll('img[src^="data:image/"]')) {
+                img.tabIndex = 0;
+                img.title = 'Quick Look';
+                img.style.cursor = 'zoom-in';
+                const open = e => {
+                    if (!e.isTrusted) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    window.webkit.messageHandlers.previewImage.postMessage(img.src);
+                };
+                img.addEventListener('click', open, true);
+                img.addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'Enter') open(e) });
+            }
             """, injectionTime: .atDocumentEnd, forMainFrameOnly: true
         ))
         let view = WKWebView(frame: .zero, configuration: configuration)
@@ -88,11 +135,18 @@ struct LocalReportView: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "previewImage")
         view.stopLoading()
         view.navigationDelegate = nil
     }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.frameInfo.isMainFrame, message.webView === controls.browser,
+                  let data = message.body as? String else { return }
+            controls.showImage(data)
+        }
+
         var file: URL?
         let controls: ReportNavigation
 

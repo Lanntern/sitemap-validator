@@ -1,5 +1,6 @@
 #include "audit.hpp"
 #include "project_report.hpp"
+#include "mcp.hpp"
 #include "win_process.hpp"
 
 #include <curl/curl.h>
@@ -12,11 +13,12 @@
 #include <stdexcept>
 
 namespace {
-constexpr auto help = R"HELP(site-audit 0.1.0
+constexpr auto help = R"HELP(site-audit 0.4.0
 
 Usage: site-audit SITE [options]
+       site-audit mcp SITE [options]
        site-audit report INPUT [--baseline JSON] [--html PATH] [--csv PATH]
-                         [--policy FILE] [--sarif PATH] [--new-only] [--fail-on error|warning|never]
+                         [--field-samples FILE] [--policy FILE] [--sarif PATH] [--new-only] [--fail-on error|warning|never]
 
 Options
   --sitemap URL         Override discovery. Repeat for multiple sitemaps.
@@ -35,6 +37,8 @@ Options
   --browser-url URL     Browser start URL, repeatable. Defaults to SITE and first XML sitemap.
   --quality             Strict browser audit for speed, asset caching, accessibility and copy.
   --deep                Add scroll, keyboard, layout, interaction and revisit scenarios.
+  --deployment ID       Label this run with a deployed Git SHA or release name.
+  --experiments         Pair local optimization trials on the first browser page (up to 36 extra visits).
   --repeat N            Cold measurements in a deep scan (3–5, lower values use 3).
   --webdriver ADDRESS   Local W3C endpoint, safari=URL or firefox=URL. Repeatable.
   --pagespeed MODE      Opt in to Google PageSpeed (mobile, desktop or both).
@@ -108,6 +112,12 @@ Options parse_args(int argc, char** argv) {
         if (flag == "--sitemap") options.sitemaps.push_back(take());
         else if (flag == "--allow-origin") options.allow_origins.push_back(take());
         else if (flag == "--quality") options.quality = true;
+        else if (flag == "--deployment") {
+            options.deployment=take();
+            if (options.deployment.size()>100 || options.deployment.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/")!=string::npos)
+                throw std::runtime_error("Use a short deployment identifier");
+        }
+        else if (flag == "--experiments") options.experiments = options.quality = true;
         else if (flag == "--deep") options.deep = options.quality = true;
         else if (flag == "--repeat") options.repeat = std::max(3u, integer(take(), 5, flag, 1));
         else if (flag == "--webdriver") options.webdriver.push_back(take());
@@ -266,7 +276,7 @@ Options parse_args(int argc, char** argv) {
 int render_saved_report(int argc, char** argv) {
     if (argc < 3) throw std::runtime_error("report requires an input JSON path");
     const auto input = utf8_path(argv[2]);
-    std::filesystem::path html, csv, baseline, agent, sarif, policy;
+    std::filesystem::path html, csv, baseline, agent, sarif, policy, samples;
     bool changes=false;
     string fail="never";
     for (int i = 3; i < argc; ++i) {
@@ -274,6 +284,7 @@ int render_saved_report(int argc, char** argv) {
         if (option=="--new-only") { changes=true; continue; }
         if (++i >= argc || !*argv[i]) throw std::runtime_error("Missing value for " + option);
         if (option == "--html") html = utf8_path(argv[i]);
+        else if (option == "--field-samples") samples=utf8_path(argv[i]);
         else if (option == "--policy") policy = utf8_path(argv[i]);
         else if (option == "--sarif") sarif = utf8_path(argv[i]);
         else if (option == "--fail-on") fail = argv[i];
@@ -290,13 +301,17 @@ int render_saved_report(int argc, char** argv) {
         return !a.empty() && !b.empty() && (std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b) ||
             (std::filesystem::exists(a) && std::filesystem::exists(b) && std::filesystem::equivalent(a, b)));
     };
-    std::vector<std::filesystem::path> used{input,baseline,policy};
+    std::vector<std::filesystem::path> used{input,baseline,policy,samples};
     for (const auto& file:{html,csv,agent,sarif}) {
         for (const auto& path:used) if (same(path,file))
             throw std::runtime_error("Report inputs and outputs must identify different files");
         used.push_back(file);
     }
     auto report = report_from_json(read_json(input));
+    if (!samples.empty()) {
+        if (html.empty()) throw std::runtime_error("--field-samples requires --html");
+        project::import_field(report,read_json(samples));
+    }
     const auto rules=policy.empty()?Value():read_json(policy);
     if (!policy.empty()) project::apply(report,rules);
     if (!baseline.empty()) {
@@ -340,7 +355,7 @@ int run_cli(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && string(argv[1]) == "--version") {
-        std::cout << "site-audit 0.1.0\n";
+        std::cout << "site-audit 0.4.0\n";
         return 0;
     }
 #ifndef _WIN32
@@ -348,13 +363,20 @@ int run_cli(int argc, char** argv) {
 #endif
     try {
         if (argc > 1 && string(argv[1]) == "report") return render_saved_report(argc, argv);
-        auto options = parse_args(argc, argv);
+        const bool mcp=argc>1 && string(argv[1])=="mcp";
+        auto options = parse_args(argc-int(mcp), argv+int(mcp));
         options.step("preparing");
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
+        if (mcp) {
+            if (options.json_path=="-" || !options.html_path.empty() || !options.csv_path.empty() || !options.agent_path.empty())
+                throw std::runtime_error("MCP supports only --json FILE for output");
+            return serve_audit(options);
+        }
         auto previous = options.baseline_path.empty() ? Value() : read_json(utf8_path(options.baseline_path));
         if (!options.cache_dir.empty()) std::filesystem::create_directories(utf8_path(options.cache_dir));
         auto report = run_audit(options);
+        if (!options.deployment.empty()) report.diagnostics["deployment"]=options.deployment;
         options.step("writing");
         if (!options.baseline_path.empty()) report.compare(previous);
         if (!options.html_path.empty()) write_html(utf8_path(options.html_path), report);

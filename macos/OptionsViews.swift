@@ -34,6 +34,12 @@ struct AuditOptionsView: View {
                         set: { options.qualityPages = $0 == 3 ? nil : $0 }
                     )
                     Stepper("Browser pages: \(pages.wrappedValue)", value: pages, in: 1...20)
+                    Toggle("Test optimizations on the first page", isOn: Binding(
+                        get: { options.experiments == true },
+                        set: { options.experiments = $0 ? true : nil }
+                    ))
+                    Text("Up to 36 extra visits in isolated browser sessions. Changes stay local.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle("Test interactions and repeat visits", isOn: Binding(
                         get: { options.browserScenarios == true },
                         set: { options.browserScenarios = $0 ? true : nil }

@@ -19,6 +19,7 @@ struct ScanProgress: Equatable, Decodable {
         case "page-policy": "Reading page crawl rules"
         case "pages": "Checking pages"
         case "browser-start": "Starting browser"
+        case "experiment": "Testing optimizations"
         case "quality": "Measuring page quality"
         case "accessibility": "Running axe accessibility rules"
         case "scroll": "Checking layout while scrolling"
@@ -49,6 +50,7 @@ struct ScanProgress: Equatable, Decodable {
 
     var detail: String? {
         guard let item else { return nil }
+        if stage == "experiment" { return "\(item) (\(completed + 1) of \(total ?? 0))" }
         if stage == "pagespeed" { return item }
         guard let url = URL(string: item), let host = url.host else { return nil }
         return host + url.path

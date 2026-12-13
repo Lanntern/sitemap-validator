@@ -93,8 +93,20 @@ string agent_findings(const Report& report) {
     for (const auto& [key, occurrences] : grouped) {
         const auto& [severity, code, message, fix] = key;
         result << "\n" << (severity == 0 ? "ERROR" : severity == 1 ? "WARN" : severity==3 ? "NEAR" : "INFO") << ' ' << code << " — " << message << '\n';
+        result<<"Group ID: "<<body_fingerprint(code+"\n"+message)<<'\n';
         if (!fix.empty()) result << "Fix: " << fix << '\n';
         for (const auto& item : occurrences) result << "- " << item << '\n';
+    }
+    for (const auto& page:report.browsers) for (const auto& test:page["experiments"]) {
+        result<<"\nTrial on "<<location(page["requested_url"].asString(),origin)<<" | "<<clean(test["name"].asString())
+              <<" | "<<clean(test["status"].asString());
+        if (test["target"].isString() && !test["target"].asString().empty())
+            result<<" | "<<location(test["target"].asString(),origin);
+        const auto& timing=test["metrics"]["lcp_ms"];
+        if (timing["paired_saving"].isNumeric())
+            result<<" | paired LCP saving "<<timing["paired_saving"].asDouble()<<" ms ("
+                  <<timing["min"].asDouble()<<" to "<<timing["max"].asDouble()<<")";
+        result<<'\n';
     }
     std::map<std::pair<string, string>, std::set<string>> remote;
     const auto& psi = report.diagnostics["pagespeed"];
