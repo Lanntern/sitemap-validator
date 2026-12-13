@@ -337,6 +337,33 @@ constexpr auto quality_snapshot = R"JS((() => {
     text: (document.body?.innerText || '').slice(0, 180000)};
 })())JS";
 
+// Read decoded pixels only. Never fetch extra URLs or retain the original file.
+constexpr auto image_previews = R"JS((() => {
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  if (!context) return [];
+  const seen = new Set(), previews = [];
+  let budget = 384 * 1024;
+  for (const img of document.images) {
+    if (seen.size >= 160 || budget < 512) break;
+    const url = img.currentSrc.split('#')[0];
+    if (!img.complete || !img.naturalWidth || !img.naturalHeight || !/^https?:/.test(url) ||
+        url.length > 4096 || seen.has(url) || img.naturalWidth * img.naturalHeight > 16000000) continue;
+    seen.add(url);
+    try {
+      const scale = Math.min(1, 144 / Math.max(img.naturalWidth, img.naturalHeight));
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      context.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const data = canvas.toDataURL('image/webp', 0.72);
+      if (!data.startsWith('data:image/webp;base64,') || data.length > Math.min(32768, budget)) continue;
+      previews.push({url, data: data.slice(data.indexOf(',') + 1)});
+      budget -= data.length;
+    } catch { /* Cross-origin pixels may be unavailable. */ }
+  }
+  return previews;
+})())JS";
+
 constexpr auto axe_audit = R"JS((async () => {
   const result = await axe.run();
   const summarize = items => items.map(rule => ({
@@ -670,6 +697,14 @@ public:
                     };
                     evaluate(quality_observer);
                     vitals = evaluate(quality_snapshot);
+                    if (std::ranges::any_of(assets, [](const Value& asset) { return asset["type"] == "Image"; })) {
+                        const auto previews = evaluate(image_previews);
+                        if (previews.isArray()) for (const auto& preview : previews) {
+                            const auto address = field(preview, "url");
+                            if (quality_assets.contains(address) && preview["data"].isString())
+                                metadata["image_previews"][address] = preview["data"];
+                        }
+                    }
                     if (options.deep) {
                         auto& deep = metadata["deep"];
                         deep["browser_wait_ms"] = options.browser_wait;

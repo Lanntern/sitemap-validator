@@ -237,14 +237,61 @@ int timing(const Url& page, const Value& rendered, Value& result, Report& report
     return observed == 4 ? std::min(100, penalty) : -1;
 }
 
-std::map<string, string> dictionary(const Options& options) {
-    std::map<string, string> result{
-        {"acommodate","accommodate"}, {"adress","address"}, {"becuase","because"}, {"definately","definitely"},
-        {"enviroment","environment"}, {"existance","existence"}, {"foriegn","foreign"}, {"freind","friend"},
-        {"goverment","government"}, {"lenght","length"}, {"maintainance","maintenance"}, {"neccessary","necessary"},
-        {"occured","occurred"}, {"recieve","receive"}, {"refrence","reference"}, {"seperate","separate"},
-        {"succesful","successful"}, {"teh","the"}, {"thier","their"}, {"untill","until"}, {"wierd","weird"}
+// Anchored, finite English misspelling families. Never infer spelling from
+// dictionary absence or compile patterns supplied by a site or a user.
+string english_typo(const string& key) {
+    struct Rule { std::regex pattern; const char* replacement; };
+    static const Rule rules[] = {
+        {std::regex("acc?omodate(s|d)?|acommodate(s|d)?"), "accommodate$1$2"},
+        {std::regex("becuase|beacuse|becasue"), "because"},
+        {std::regex("definately|definitly|definetely|definatly"), "definitely"},
+        {std::regex("(?:enviroment|enviornment)(s|al|ally)?"), "environment$1"},
+        {std::regex("existance|existense"), "existence"},
+        {std::regex("foriegn(er|ers)?"), "foreign$1"},
+        {std::regex("freind(s|ly|ship|ships)?"), "friend$1"},
+        {std::regex("goverment(s|al)?"), "government$1"},
+        {std::regex("lenght(s)?"), "length$1"},
+        {std::regex("maintainance|maintenence"), "maintenance"},
+        {std::regex("(?:neccess|necesss|neces)ary"), "necessary"},
+        {std::regex("occured|ocurred"), "occurred"},
+        {std::regex("occuring|ocurring"), "occurring"},
+        {std::regex("(?:occurence|ocurrence)(s)?"), "occurrence$1"},
+        {std::regex("reciev(e|ed|es|ing|er|ers)"), "receiv$1"},
+        {std::regex("refrence(s|d)?"), "reference$1"},
+        {std::regex("seperat(e|ed|es|ely|ing|ion|ions)"), "separat$1"},
+        {std::regex("(?:succesful|sucessful|successfull)(ly)?"), "successful$1"},
+        {std::regex("wierd(er|est|ly)?"), "weird$1"},
+        {std::regex("availabel|avaliable|availible"), "available"},
+        {std::regex("compatability|compatibilty"), "compatibility"},
+        {std::regex("dependencys|dependancies"), "dependencies"},
+        {std::regex("descripton(s)?"), "description$1"},
+        {std::regex("documantation|documentaion"), "documentation"},
+        {std::regex("immediatly|imediately"), "immediately"},
+        {std::regex("independant(ly)?"), "independent$1"},
+        {std::regex("infromation|informaiton"), "information"},
+        {std::regex("instalation(s)?"), "installation$1"},
+        {std::regex("managment"), "management"},
+        {std::regex("perfomance(s)?"), "performance$1"},
+        {std::regex("prefered"), "preferred"},
+        {std::regex("priviledge(s|d)?"), "privilege$1"},
+        {std::regex("recomend(s|ed|ing|ation|ations)?"), "recommend$1"},
+        {std::regex("responsability|responsibilty"), "responsibility"},
+        {std::regex("securty|secuirty"), "security"},
+        {std::regex("signficant(ly)?"), "significant$1"},
+        {std::regex("simmilar(ly)?"), "similar$1"},
+        {std::regex("tommorrow|tommorow|tomorow"), "tomorrow"},
+        {std::regex("updatd|udpated"), "updated"},
+        {std::regex("visiblity"), "visibility"}
     };
+    if (key.size() < 5 || key.size() > 20) return {};
+    std::smatch match;
+    for (const auto& rule : rules)
+        if (std::regex_match(key, match, rule.pattern)) return match.format(rule.replacement);
+    return {};
+}
+
+std::map<string, string> dictionary(const Options& options) {
+    std::map<string, string> result;
     if (options.typo_dictionary.empty()) return result;
     std::ifstream input(utf8_path(options.typo_dictionary), std::ios::binary | std::ios::ate);
     const auto size = input.tellg();
@@ -265,42 +312,68 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
     const auto text = read(rendered, "text");
     const auto language = lower(read(rendered, "language"));
     std::set<string> ignored;
+#ifdef __APPLE__
+    bool system_spelling = false;
+#endif
     if (!options.copy_style.empty()) try {
         const auto style = read_json(utf8_path(options.copy_style));
+#ifdef __APPLE__
+        system_spelling = style.isObject() && style["system_spelling"].isBool() && style["system_spelling"].asBool();
+#endif
         if (style.isObject())
             for (const auto& entry : style["ignore"]) if (entry.isString()) ignored.insert(lower(entry.asString()));
     } catch (const std::exception&) {
         // The editorial checks below report the malformed file.
     }
     std::set<string> known;
-    if ((language == "en" || language.starts_with("en-") || language.empty() ||
-         !options.typo_dictionary.empty()) && !text.empty()) {
-        static const std::regex word(R"([A-Za-z]+(?:['-][A-Za-z]+)*)");
+    const bool english = language == "en" || language.starts_with("en-");
+    if ((english || !options.typo_dictionary.empty()) && !text.empty()) {
         try {
-            const auto replacements = dictionary(options);
-            struct Match { string example, excerpt; unsigned count = 0; };
+            auto replacements = dictionary(options);
+            struct Match { string example, excerpt, suggestion; unsigned count = 0; };
             std::map<string, Match> reported;
-            for (auto it = std::sregex_iterator(text.begin(), text.end(), word); it != std::sregex_iterator(); ++it) {
-                const auto key = lower(it->str());
-                const auto suggested = replacements.find(key);
-                if (suggested == replacements.end() || ignored.contains(key) ||
-                    (!reported.contains(key) && reported.size() >= 60)) continue;
+            // Keep each whitespace-delimited token intact so URL paths, email,
+            // filenames, Unicode names and identifiers never become isolated words.
+            constexpr std::string_view space = " \t\r\n\f\v", punctuation = ".,;:!?\"'()[]{}";
+            const std::string_view input(text);
+            for (size_t pos = 0; pos < input.size();) {
+                const auto start = input.find_first_not_of(space, pos);
+                if (start == input.npos) break;
+                pos = input.find_first_of(space, start);
+                auto token = input.substr(start, pos - start);
+                const auto left = token.find_first_not_of(punctuation);
+                if (left == token.npos) continue;
+                token = token.substr(left, token.find_last_not_of(punctuation) - left + 1);
+                if (token.size() < 2 || token.size() >= 80 ||
+                    token.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'-") != token.npos ||
+                    token.substr(1).find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != token.npos) continue;
+                const auto key = lower(string(token));
+                if (ignored.contains(key) || (!reported.contains(key) && reported.size() >= 60)) continue;
+                auto [it, fresh] = replacements.try_emplace(key);
+                if (fresh && english) it->second = english_typo(key);
+                if (it->second.empty() || it->second == key) continue;
                 auto& row = reported[key];
                 if (row.count++ > 0) continue;
-                row.example = it->str();
-                const auto offset = static_cast<size_t>(it->position());
-                const auto begin = offset > 24 ? offset - 24 : 0;
-                row.excerpt = text.substr(begin, offset - begin + it->length() + 24);
+                row.example = token;
+                row.suggestion = it->second;
+                if (token.front() >= 'A' && token.front() <= 'Z' && row.suggestion.front() >= 'a' && row.suggestion.front() <= 'z')
+                    row.suggestion.front() -= 'a' - 'A';
+                const auto offset = start + left;
+                auto begin = offset > 24 ? offset - 24 : 0;
+                auto end = std::min(text.size(), offset + token.size() + 24);
+                while (begin && (text[begin] & 0xc0) == 0x80) --begin;
+                while (end < text.size() && (text[end] & 0xc0) == 0x80) ++end;
+                row.excerpt = text.substr(begin, end - begin);
             }
             for (const auto& [key, row] : reported) {
                 known.insert(key);
                 Value evidence;
                 evidence["matched"] = row.example;
-                evidence["suggestion"] = replacements.at(key);
+                evidence["suggestion"] = row.suggestion;
                 evidence["count"] = row.count;
                 evidence["excerpt"] = row.excerpt;
-                report.add("warning", "copy.possible_typo", url.absolute, "Possible typo: " + row.example,
-                           {}, 0, "Review the excerpt and suggested spelling in the page source.", evidence);
+                report.add("warning", "copy.possible_typo", url.absolute, row.example + " → " + row.suggestion,
+                           {}, 0, "Check the spelling in context before replacing it.", evidence);
             }
             copy["possible_typos"] = static_cast<unsigned>(reported.size());
         } catch (const std::exception& error) {
@@ -309,7 +382,7 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
     }
 
 #ifdef __APPLE__
-    if (!text.empty()) {
+    if (system_spelling && !text.empty()) {
         known.insert(ignored.begin(), ignored.end());
         const auto spelling = macos_spelling(text, language, known);
         if (spelling["locale"].isString()) {

@@ -234,7 +234,7 @@ Add `--crux` and provide `SITE_AUDIT_CRUX_KEY` for optional CrUX p75 field metri
 
 Use **Copy Findings for Agent** in the macOS report toolbar or the HTML report. The compact text groups identical issues and advice, keeps affected paths and specific evidence, and removes query values from dedicated URL fields. Use `site-audit report current.json --agent findings.txt` to generate the same output in CI.
 
-Strict page audit automatically checks visible text. On macOS, Site Audit uses the installed spelling dictionary matching the page language, alongside its small dictionary of common typos. An extra codespell-format dictionary and project-specific spelling exceptions remain optional. Dictionary findings are suggestions and can include names and specialist vocabulary.
+Strict page audit checks known misspellings on English pages using whole-word regex rules. It skips identifiers, URLs and acronyms. Add exact replacements with `--typo-dictionary` or suppress intentional spellings with `ignore` in the copy style file. On macOS, set `"system_spelling": true` in that file to also review unfamiliar words using the system dictionary.
 
 **Strict page audit** includes CSS and DOM checks and a Visual Style score. The score starts at 100 and awards up to 40 points for the typography scale, 35 for visual tokens, and 25 for stylesheet maintenance. Each scored page shows the category points and the values behind them. Site Audit uses CSS parsed by the browser and sampled rendered content, with explicit counts for skipped external stylesheets and coverage limits. This score measures documented consistency and maintenance budgets. Adjust deliberate typography, responsive values and semantic exceptions in context.
 

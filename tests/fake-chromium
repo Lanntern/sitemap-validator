@@ -94,6 +94,10 @@ while packet := incoming.read(1):
             event("Network.responseReceived", {
                 "type": "Script", "response": {"url": address + "missing.js", "status": 404},
             })
+        if address.endswith("/image-test"):
+            event("Network.responseReceived", {"type": "Image", "requestId": "image", "response": {
+                "url": address + "/hero.avif", "status": 200,
+                "headers": {"Cache-Control": 'public, max-age=31536000, immutable, test="a,b"'}}})
         if address.endswith("/quality"):
             for resource, policy in [("/uncached.js", "no-store"), ("/brief.js", "public,max-age=600"),
                                      ("/mutable.js", "max-age=31536000,immutable"),
@@ -122,9 +126,15 @@ while packet := incoming.read(1):
             result = {"result": {"value": {"language": "en", "text": "Definately 2025-01-19, 21/01/2025 and January 22, 2025.",
                       "lcp_url": address + "/hero.webp", "lcp_start": 700, "lcp_end": 1100,
                       "ttfb_ms": 600, "lcp_ms": 2800, "cls": 0.2, "blocking_ms": 10}}}
+            if "/typo-fixture" in address:
+                result["result"]["value"].update(language="sv" if "swedish" in address else "en",
+                    text="Recieved, recieved! recieving definitely successful successfully necessary Lanntern Gryphline TEH adress teh DEFInately https://test/definately user@definately.com definately_key ødefinately")
+        elif "canvas.toDataURL('image/webp'" in expression:
+            result = {"result": {"value": [{"url": address + "/hero.avif", "data": "UklGRg=="}]}}
         elif "counts.skipped_external" in expression:
             result = {"result": {"value": {"counts": {"sheets": 1, "declarations": 20, "variables": 4},
-                "scales": {"font-size": {"distinct": 14}}, "typography": {"sampled": 7, "distinct_sizes": 10},
+                "scales": {"font-size": {"distinct": 14, "values": [{"value": "16px", "declarations": 12,
+                "examples": [{"url": address, "selector": "body"}]}]}}, "typography": {"sampled": 7, "distinct_sizes": 10},
                 "duplicate": [{"selector": ".repeated", "url": address}], "dom": {"observed_elements": 30}}}}
         elif deep and "invalid_json_ld" in expression:
             result = {"result": {"value": {"links": [address + "#missing", urljoin(address, "/missing-deep")],
