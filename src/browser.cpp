@@ -1,3 +1,5 @@
+#include "journeys.hpp"
+#include "experience.hpp"
 #include "review.hpp"
 #include "experiments.hpp"
 #include "audit.hpp"
@@ -617,6 +619,16 @@ public:
                 Value evidence;
                 evidence["resource_url"] = field(response, "url");
                 evidence["status"] = status;
+                if (status>=500 && response["headers"].isObject()) {
+                    Value headers(Json::objectValue);
+                    for (const auto& name:response["headers"].getMemberNames())
+                        if (response["headers"][name].isString()) headers[lower(name)]=response["headers"][name];
+                    if (const auto ttl=error_cache_lifetime(headers);ttl && *ttl>300) {
+                        evidence["freshness_seconds"]=*ttl;
+                        report.add("warning","cache.error_lifetime",url.absolute,"A server error declares more than five minutes of freshness.",{},0,
+                            "Separate transient error caching from successful responses. Review browser and CDN error TTLs.",evidence);
+                    }
+                }
                 finding("warning", "browser.http_error", "HTTP " + std::to_string(status) + " " + field(response, "url"), evidence);
             }
             if (field(params, "type") == "Document" && (frame_id.empty() || field(params, "frameId") == frame_id)) {
@@ -667,6 +679,9 @@ public:
         const bool testing=trial.isObject();
         const auto kind=testing?field(trial,"kind"):string{};
         bool blocked=false;
+        Value deferred,held_search;
+        bool search_active=false;
+        Clock::time_point resume=Clock::time_point::max();
         inspect_quality = options.quality && !testing;
         auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
         auto handle = [&](const Value& message) {
@@ -676,13 +691,28 @@ public:
                 const auto address = field(params["request"], "url");
                 if (testing && field(params,"resourceType")=="Script") {
                     Value reply; reply["requestId"]=params["requestId"];
-                    const bool deny=kind=="script" && address==field(trial,"target");
+                    if (kind=="delay" && !blocked && address==field(trial,"target")) {
+                        deferred=reply;
+                        blocked=true;
+                        resume=Clock::now()+std::chrono::seconds(5);
+                        return;
+                    }
+                    const bool deny=(kind=="script" && address==field(trial,"target")) ||
+                        (kind=="analytics" && std::ranges::any_of(trial["targets"],[&](const Value& t){return t==address;}));
                     if (deny) {blocked=true;reply["errorReason"]="BlockedByClient";}
                     cdp.send(deny?"Fetch.failRequest":"Fetch.continueRequest",reply,session,deadline);
                     return;
                 }
                 if (field(params,"resourceType")=="Fetch" || field(params,"resourceType")=="XHR") {
                     Value reply; reply["requestId"]=params["requestId"];
+                    if (search_active && held_search.isNull() && field(params["request"],"method")=="GET" &&
+                        address.starts_with(url.origin+"/") && address.contains('?')) {
+                        const auto query=address.substr(address.find('?'))+"&";
+                        if (query.contains("=audit&")) {
+                            held_search=reply;
+                            return;
+                        }
+                    }
                     const bool block=!blocked_api.empty() && address==blocked_api && field(params["request"],"method")=="GET";
                     if (block) { intercepted=true; reply["errorReason"]="Failed"; }
                     cdp.send(block?"Fetch.failRequest":"Fetch.continueRequest",reply,session,deadline);
@@ -747,7 +777,12 @@ public:
             if (nav.isMember("errorText")) throw std::runtime_error(nav["errorText"].asString());
             if (!nav.isMember("loaderId") && address != url.absolute) return nav; // Same-document history changes.
             while (!loaded) {
-                auto message = cdp.receive(deadline);
+                if (resume<=Clock::now()) {
+                    cdp.send("Fetch.continueRequest",deferred,session,deadline);
+                    resume=Clock::time_point::max();
+                }
+                auto message = cdp.receive(std::min(deadline,resume));
+                if (!message && resume<deadline) continue;
                 if (!message) throw std::runtime_error("The browser did not receive the page load event within the " + std::to_string(options.timeout) + " second timeout.");
                 handle(*message);
             }
@@ -757,7 +792,15 @@ public:
             add_script(quality_observer);
             set_cache(false);
         }
-        if (testing && kind!="control" && kind!="script") {
+        const bool journey=kind=="journey" || kind=="reject" || kind=="accept";
+        if (journey) {
+            Json::StreamWriterBuilder writer;
+            writer["indentation"]="";
+            const auto code=string(journeys::boot)+"("+Json::writeString(writer,Value(url.absolute))+","+
+                Json::writeString(writer,Value(kind))+")";
+            add_script(code.c_str());
+        }
+        if (testing && !journey && kind!="analytics" && kind!="control" && kind!="script" && kind!="delay") {
             Json::StreamWriterBuilder writer;
             writer["indentation"]="";
             const auto code=string(experiments::install)+"("+Json::writeString(writer,Value(kind))+","+
@@ -788,13 +831,50 @@ public:
             world["frameId"]=frame_id;world["worldName"]="SiteAuditQuality";
             input["contextId"]=call("Page.createIsolatedWorld",world)["executionContextId"];
             input["returnByValue"]=true;
+            if (journey) {
+                deadline=Clock::now()+std::chrono::seconds(std::max(options.timeout,30u));
+                input["awaitPromise"]=true;
+                if (kind=="journey") {
+                    Value rules=interception;
+                    rules["patterns"][2]["resourceType"]="Fetch";
+                    rules["patterns"][3]["resourceType"]="XHR";
+                    call("Fetch.enable",rules);
+                    search_active=true;
+                }
+                input["expression"]="globalThis.runJourney?.()";
+                auto result=call("Runtime.evaluate",input)["result"]["value"];
+                if (!result.isObject()) throw std::runtime_error("Journey unavailable");
+                if (result.isMember("search_pending") && result["search_pending"].asBool()) {
+                    result.removeMember("search_pending");
+                    wait_events(650);
+                    search_active=false;
+                    if (held_search.isObject()) cdp.send("Fetch.continueRequest",held_search,session,deadline);
+                    input["expression"]="globalThis.finishSearch()";
+                    result["search"]=call("Runtime.evaluate",input)["result"]["value"];
+                    if (!result["search"].isObject()) throw std::runtime_error("Search probe interrupted");
+                    result["search"]["earlier_request_held"]=held_search.isObject();
+                }
+                if (kind!="journey" && result["dismissed"].asBool()) {
+                    navigate("about:blank");navigate(url.absolute);wait_events(options.browser_wait);
+                    world["frameId"]=call("Page.getFrameTree")["frameTree"]["frame"]["id"];
+                    input["contextId"]=call("Page.createIsolatedWorld",world)["executionContextId"];
+                    input["expression"]="!!document.querySelector('button[data-site-audit-"+kind+"]')?.getClientRects().length";
+                    result["banner_returned"]=call("Runtime.evaluate",input)["result"]["value"];
+                }
+                return result;
+            }
             input["expression"]=quality_snapshot;
             const auto sample=call("Runtime.evaluate",input)["result"]["value"];
             input["expression"]=experiments::health;
             auto health=call("Runtime.evaluate",input)["result"]["value"];
             if (!health.isObject() || !sample.isObject()) throw std::runtime_error("Trial unavailable");
             for (auto key:{"lcp_ms","ttfb_ms","blocking_ms","cls"}) health[key]=sample[key];
-            if (kind=="script") health["applied"]=blocked;
+            if (kind=="font_hint") {
+                Json::StreamWriterBuilder writer;
+                input["expression"]="performance.getEntriesByName("+Json::writeString(writer,trial["target"])+").some(e=>e.initiatorType==='link')";
+                if (call("Runtime.evaluate",input)["result"]["value"].asBool()) health["applied"]=false;
+            }
+            if (kind=="script" || kind=="analytics" || kind=="delay") health["applied"]=blocked && resume==Clock::time_point::max();
             health["errors"]=static_cast<unsigned>(std::ranges::count_if(report.findings,[](const auto& issue){
                 return issue.severity=="error" && issue.code!="browser.request_failed";
             }));
@@ -1000,6 +1080,7 @@ public:
                             scenario = name;
                             deadline = Clock::now() + std::chrono::seconds(options.timeout);
                             options.step(name, url.absolute);
+                            const auto start=Clock::now();
                             try {
                                 auto result = action();
                                 if (!result.isObject()) throw std::runtime_error("The browser did not return scenario evidence.");
@@ -1015,6 +1096,7 @@ public:
                                 report.add("warning", "scenario.incomplete", url.absolute, "A browser scenario did not finish.", {}, 0,
                                            "Inspect the named scenario and retry with a longer timeout.", steps[name]);
                             }
+                            deep["duration_ms"][name]=Json::Int64(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count());
                         };
                         auto capture = [&] {
                             Value input;
@@ -1032,16 +1114,68 @@ public:
                             return status;
                         });
                         run("review", [&] {return inspect_page(call,evaluate,wait_events);});
+                        run("experience", [&] {
+                            auto result=evaluate(experience::snapshot,true);
+                            if (result.isMember("shingles")) {
+                                Value sketch;
+                                result.removeMember("shingles",&sketch);
+                                std::set<unsigned> current;
+                                for (const auto& v:sketch) current.insert(v.asUInt());
+                                for (const auto& other:report.browsers) {
+                                    const auto& prior=other["content_sketch"];
+                                    if (prior.empty() || other["url"]==metadata["url"]) continue;
+                                    unsigned shared=0;
+                                    for (const auto& v:prior) shared+=current.contains(v.asUInt());
+                                    const auto overlap=100*shared/std::max(sketch.size(),prior.size());
+                                    if (overlap<85) continue;
+                                    Value detail;
+                                    detail["similar_page"]=other["url"];
+                                    detail["sample_overlap_percent"]=overlap;
+                                    report.add("info","seo.similar_content",url.absolute,"Main content closely resembles another page.",{},0,
+                                        "Compare the pages and confirm each has a distinct purpose before consolidating.",detail);
+                                    break;
+                                }
+                                metadata["content_sketch"]=sketch;
+                            }
+                            const auto check=[&](const char* key,const char* code,const char* message,const char* fix) {
+                                if (result[key].empty()) {result.removeMember(key);return;}
+                                Value evidence;
+                                evidence[key]=result[key];
+                                report.add("info",code,url.absolute,message,{},0,fix,evidence);
+                            };
+                            check("font_ranges","performance.font_subset","A loaded font range matches very few sampled characters.","Verify actual font bytes and language coverage. Consider splitting rarely used ranges without removing language support.");
+                            check("covered_media","performance.covered_media","Large media was obscured at every sampled point.","Check whether the layer is needed before display. Defer hidden media when practical.");
+                            check("anchors","layout.anchor_offset","An anchor may land beneath the header.","Open the fragment directly. Set scroll-padding-top on the scroller or scroll-margin-top on the destination.");
+                            check("synthetic_links","a11y.synthetic_link","A link role lacks a native destination.","Use an anchor with href so users can copy the URL or open a new tab.");
+                            check("duplicate_regions","a11y.duplicate_live_regions","Live regions contain identical messages.","Check with a screen reader and announce each update through one region.");
+                            check("double_views","analytics.duplicate_view","Two page views targeted the same property and location within half a second.","Check for overlapping automatic and manual page views.");
+                            check("wide_title","seo.title_preview","The title exceeds a 600 px search preview.","Place important words first. Check the preview before shortening the title.");
+                            result["image_candidates"]=evaluate(experience::images);
+                            check("image_candidates","performance.responsive_image","A smaller candidate covers the displayed image at this pixel density.","Compare sizes with the actual slot width on a fresh load. Account for intentional zoom or cropping.");
+                            result["clipped_text"]=evaluate(experience::spacing,true);
+                            check("clipped_text","a11y.text_spacing","Increased text spacing caused clipping.","Allow wrapping and replace fixed heights with minimum heights.");
+                            return result;
+                        });
                         run("scroll", [&] {
                             Value result;
                             const auto before = capture();
-                            evaluate("siteAudit.phase='scroll'; siteAudit.shifts=[]; siteAudit.scrollEnd=false");
+                            evaluate("siteAudit.frames=[];siteAudit.phase='scroll'; siteAudit.shifts=[];requestAnimationFrame(function tick(t){if(siteAudit.phase==='scroll'){siteAudit.frames.push(t);requestAnimationFrame(tick)}}); siteAudit.scrollEnd=false");
                             for (unsigned step = 1; step <= 6; ++step) {
                                 if (!evaluate("(async()=>{siteAudit.scrollStep=" + std::to_string(step) +
                                     "; const y=scrollY; scrollBy({top:Math.max(240,innerHeight*.8),behavior:'instant'});"
                                     " await siteAudit.wait(190); siteAudit.scrollEnd=scrollY===y; return !siteAudit.scrollEnd})()", true).asBool()) break;
                             }
                             evaluate("siteAudit.phase=''");
+                            result["frames"]=evaluate(R"JS((()=>{
+                              const times=siteAudit.frames, gaps=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b);
+                              if(gaps.length<12)return null;
+                              const median=gaps[Math.floor(gaps.length/2)];
+                              return {samples:gaps.length,median_ms:Math.round(median*10)/10,worst_ms:Math.round(gaps.at(-1)),
+                                stalls:gaps.filter(n=>n>Math.max(32,median*2.5)).length};
+                            })())JS");
+                            if (result["frames"]["stalls"].asUInt()>=3)
+                                report.add("info","performance.scroll_stalls",url.absolute,"Scrolling repeatedly missed the observed frame cadence.",{},0,
+                                    "Profile scroll listeners, forced layouts and repaint regions on a physical device.",result["frames"]);
                             result["shifts"] = evaluate("siteAudit.shifts");
                             double maximum = 0, window = 0, first = 0, last = 0;
                             for (const auto& shift : result["shifts"]) {
@@ -1204,7 +1338,18 @@ public:
                             for (const auto& [width,height] : {std::pair{1280,900}, {640,450}, {780,375}, {375,780}}) {
                                 apply(width,height,1);
                                 evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
-                                if (width==375) metadata["views"]["mobile"]=thumbnail();
+                                if (width==375) {
+                                    metadata["views"]["mobile"]=thumbnail();
+                                    apply(width,height,2);
+                                    wait_events(200);
+                                    const auto images=evaluate(experience::images);
+                                    if (images.isArray() && !images.empty())
+                                        report.add("info","performance.mobile_candidate",url.absolute,
+                                            "A smaller source covers the mobile image slot at 2× density.",{},0,
+                                            "Verify sizes on a fresh mobile navigation. Resizing can reuse a previously downloaded larger source.",images);
+                                    apply(width,height,1);
+                                    evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
+                                }
                                 auto sample=evaluate(scenarios::layout);
                                 sample["height"]=height;
                                 if (sample["document_width"].asInt()>width+4) {
@@ -1508,6 +1653,19 @@ public:
                         }
                     }
                 }
+                if (slow) for (const auto* mode:{"mouse","keyboard","touch"}) {
+                    const auto& samples=std::as_const(row)[mode];
+                    if (samples.size()!=3 || !samples[0]["open_ms"].isNumeric() || !samples[1]["open_ms"].isNumeric() ||
+                        !samples[2]["open_ms"].isNumeric()) continue;
+                    const auto first=samples[0]["open_ms"].asDouble(), mid=samples[1]["open_ms"].asDouble(), last=samples[2]["open_ms"].asDouble();
+                    if (last>first+150 && mid>first+50 && last>mid+50) {
+                        Value evidence;
+                        evidence["selector"]=row["selector"]; evidence["input"]=mode;
+                        for (auto v:{first,mid,last}) evidence["open_ms"].append(v);
+                        report.add("info","performance.control_degradation",url.absolute,"A control slowed down in three consecutive cycles.",{},0,
+                            "Repeat the action and check for accumulating event listeners or retained DOM nodes.",evidence);
+                    }
+                }
                 if (memory.size()==3) {
                     row["after_reset"]=memory;
                     auto growth=[&](const char* key,double minimum) {
@@ -1713,6 +1871,14 @@ public:
             row["reason"] = error.what();
         }
         offline(false);
+        if (row["status"]=="launch page rendered offline") {
+            wait_events(900);
+            script["expression"]="({online:navigator.onLine,busy:!!document.querySelector('[aria-busy=true],progress:not([value])'),content:!!document.body?.innerText.trim()})";
+            row["reconnected"]=call("Runtime.evaluate",script)["result"]["value"];
+            if (row["reconnected"]["online"].asBool() && !row["reconnected"]["content"].asBool())
+                report.add("info","browser.reconnect_blank",launch.absolute,"Content disappeared after reconnecting.",{},0,
+                    "Repeat offline launch and restore connectivity. Keep the offline view until fresh content is ready.",row);
+        }
         return row;
     }
 
@@ -1814,6 +1980,11 @@ public:
             row["samples"] = static_cast<unsigned>(values.size());
             row["minimum"] = values.front();
             row["maximum"] = values.back();
+            if (values.size()>=6) {
+                row["median_interval_low"]=values.front();
+                row["median_interval_high"]=values.back();
+                row["nominal_confidence_percent"]=100*(1-std::ldexp(1.,1-static_cast<int>(values.size())));
+            }
             row["median"] = (values[(values.size() - 1) / 2] + values[values.size() / 2]) / 2;
         }
         return result;
@@ -1971,6 +2142,41 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                     attach["flatten"] = true;
                     string session = call("Target.attachToTarget", attach)["sessionId"].asString();
                     auto result=PageAudit(url,output,origins).scan(browser,session,options,axe_source,trial);
+                    if (options.test_journeys && trial.isObject() && trial["kind"]=="journey" && result.isObject()) {
+                        // Closing the disposable context also closes the foreground blank tab.
+                        try {
+                            Value front;
+                            front["browserContextId"]=id;
+                            front["url"]="about:blank";
+                            front["background"]=false;
+                            call("Target.createTarget",front);
+                            auto run=[&](const string& method,Value params=Value(Json::objectValue)){
+                                return browser.command(method,std::move(params),session,Clock::now()+std::chrono::seconds(3),ignore);
+                            };
+                            auto sample=[&]{
+                                Value query,observation;
+                                query["expression"]="({hidden:document.hidden,requests:performance.getEntriesByType('resource').length})";
+                                query["returnByValue"]=true;
+                                observation=run("Runtime.evaluate",query)["result"]["value"];
+                                const auto metrics=run("Performance.getMetrics");
+                                for (const auto& metric:metrics["metrics"])
+                                    if (metric["name"]=="TaskDuration") observation["task"]=metric["value"];
+                                return observation;
+                            };
+                            run("Performance.enable");
+                            const auto a=sample();
+                            if (a["hidden"].asBool() && a["task"].isNumeric()) {
+                                std::this_thread::sleep_for(std::chrono::seconds(2));
+                                const auto b=sample();
+                                if (b["hidden"].asBool() && b["task"].asDouble()>=a["task"].asDouble()) {
+                                    auto& bg=result["background"];
+                                    bg["task_ms"]=(b["task"].asDouble()-a["task"].asDouble())*1000;
+                                    bg["requests"]=std::max(0,b["requests"].asInt()-a["requests"].asInt());
+                                    result.removeMember("missing_hook");
+                                }
+                            }
+                        } catch (const std::exception&) { /* Some engines do not support foreground targets. */ }
+                    }
                     close();
                     return result;
                 } catch (...) {close();throw;}
@@ -1978,15 +2184,60 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
             try {
                 auto result=visit(report,Value());
                 result["browser"]=version["product"];
+                if (options.test_journeys && !completed && result["html"].asBool()) {
+                    for (const string mode:{"journey","reject","accept"}) {
+                        if (cleanup_failed) break;
+                        options.step("journeys",url.absolute);
+                        Value trial;
+                        trial["kind"]=mode;
+                        Report isolated;
+                        try {
+                            const auto data=visit(isolated,trial);
+                            if (data["missing_hook"].asBool()) continue;
+                            result["journeys"][mode]=data;
+                            const auto& toggle=data["toggle"];
+                            auto note=[&](const char* code,const char* message,const char* fix){
+                                report.add("info",code,url.absolute,message,{},0,fix,data);
+                            };
+                            if (data["background"]["task_ms"].asDouble()>250)
+                                note("performance.background_work","A hidden tab spent over 250 ms on tasks in a two-second sample.","Repeat with a longer trace. Pause decorative work and unnecessary polling on visibilitychange.");
+                            if (toggle["ignored"].asBool()) note("browser.first_click","An early click had no effect but a later click worked.","Attach the handler earlier or disable the control until it is ready.");
+                            if (toggle["double_click_left_open"].asBool()) note("browser.toggle_state","Two rapid activations left the toggle open.","Check animation cancellation and synchronize aria-expanded with the displayed state.");
+                            if (toggle["scroll_locked"].asBool() && !toggle["double_click_left_open"].asBool()) note("layout.scroll_lock","Scrolling was locked after closing a test control.","Inspect overflow styles and restore the original scroll state.");
+                            if (toggle["last_five_ms"].asDouble()>toggle["first_five_ms"].asDouble()+100) note("performance.long_session","The final five interactions were slower than the first five.","Check retained elements and repeated subscriptions over twenty cycles.");
+                            if (data["search"]["stale"].asBool() && !data["search"]["busy"].asBool()) note("browser.search_stale","The displayed query disagreed with the last input.","Abort stale requests and check the response against the active query.");
+                            if (data["search"].isObject() && !data["search"]["empty_message"].asBool() && !data["search"]["busy"].asBool()) note("browser.search_empty","No text appeared in the empty results region.","Provide a visible no-results message and a reset action.");
+                            if (data["search"].isObject() && !data["search"]["live_region"].asBool()) note("a11y.search_update","No live status region found for dynamic search.","Check announcements with a screen reader and announce the result count.");
+                            for (const auto& issue:isolated.findings)
+                                if (issue.severity=="error" && issue.code!="browser.request_failed")
+                                    report.add(issue.severity,issue.code,issue.url,issue.message,{},0,issue.fix,issue.evidence);
+                            if (data["banner_returned"].asBool()) note("privacy.preference_reset","The consent choice appeared again on reload.","Check persistence of the selected preference and its scope.");
+                            if (mode=="reject" && data["dismissed"].asBool() && !data["after"].empty())
+                                note("privacy.review_requests","Known analytics hosts appeared during the rejection visit.","Inspect the request payload and consent state. A hostname alone cannot establish tracking.");
+                        } catch (const std::exception&) {
+                            report.complete=false;
+                            report.incomplete_urls.insert(url.absolute);
+                            result["journeys"][mode]["status"]="incomplete";
+                            report.add("warning","scenario.incomplete",url.absolute,"A marked test journey did not finish.",{},0,"Check the staging hooks and navigation behavior.",trial);
+                        }
+                    }
+                }
+                const auto& staged=std::as_const(result)["journeys"];
+                if (options.test_journeys && !completed && !staged["journey"]["toggle"].isObject() &&
+                    !staged["journey"]["search"].isObject() && !staged.isMember("accept") && !staged.isMember("reject"))
+                    report.add("info","scenario.no_hooks",url.absolute,"No marked staging controls were available.",{},0,
+                        "Mark a visible toggle, search field or consent buttons on the first browser page, or turn off staging interactions.");
                 if (options.experiments && !completed && !cleanup_failed && result["html"].asBool()) {
                     if (!result["performance_detail"].isObject()) result["performance_detail"]=Value(Json::objectValue);
                     auto& tests=result["performance_detail"]["tests"];
                     result["experiments"]=Value(Json::arrayValue);
                     size_t progress=0;
+                    unsigned planned=std::min(90u,tests.size()*6);
                     if (tests.isArray()) for (const auto& test:tests) {
-                        if (cleanup_failed || progress>=36) break;
+                        if (cleanup_failed || progress+6>90) break;
                         Value pairs(Json::arrayValue);
-                        for (unsigned round=0;round<3 && !cleanup_failed;++round) {
+                        unsigned rounds=3;
+                        for (unsigned round=0;round<rounds && !cleanup_failed && progress<90;++round) {
                             Value pair;
                             for (unsigned side=0;side<2 && !cleanup_failed;++side) {
                                 const bool modified=(side+round)%2;
@@ -1994,12 +2245,13 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                                 if (!modified) trial["kind"]="control";
                                 trial["capture"]=round==0;
                                 const auto name=modified?"variant":"control";
-                                options.step("experiment",field(test,"name")+(modified?" / modified":" / original"),progress++,tests.size()*6);
+                                options.step("experiment",field(test,"name")+(modified?" / modified":" / original"),progress++,planned);
                                 Report isolated;
                                 try {pair[name]=visit(isolated,trial);}
                                 catch (const std::exception&) {pair[name]["failed"]=true;}
                             }
                             pairs.append(pair);
+                            if (round==2 && planned+4<=90 && experiments::noisy(test,pairs)) {rounds=5;planned+=4;}
                             if (pair["control"]["failed"].asBool()||pair["variant"]["failed"].asBool()) break;
                         }
                         result["experiments"].append(experiments::summarize(test,pairs));
@@ -2017,6 +2269,7 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
             }
             options.step("browser", {}, ++completed, urls.size());
         }
+        for (auto& page:report.browsers) page.removeMember("content_sketch");
         for (const string key:{"title","description_text"}) {
             std::map<string,std::set<string>> by_text;
             for (const auto& page:report.browsers) {

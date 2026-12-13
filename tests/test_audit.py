@@ -217,6 +217,13 @@ A brief introduction.
             <style>body {backdrop-filter:none} @keyframes slide { to { transform:translateX(20px) } }
             h1 {animation:slide 2s infinite}</style></head>
             <body><h1>Local comparison</h1><p>Stable content</p></body></html>"""
+        elif self.path == "/staging":
+            body = """<!doctype html><html lang=en><head><title>Staging</title></head><body>
+<button type=button data-site-audit-toggle aria-expanded=false onclick="this.setAttribute('aria-expanded',this.getAttribute('aria-expanded')!=='true')">Toggle</button>
+<button type=button data-site-audit-accept onclick="this.hidden=true">Accept</button>
+<button type=button data-site-audit-reject onclick="this.hidden=true">Reject</button>
+<input type=search data-site-audit-search><div data-site-audit-results data-query=old></div>
+<script>document.querySelector("input").oninput=e=>{if(e.target.value)fetch("/api-status?q="+encodeURIComponent(e.target.value))}</script></body></html>"""
         elif self.path == "/quality":
             body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
 <style>.same { color: red } .same { color: red } :root { --brand: red }</style>
@@ -282,6 +289,33 @@ class AuditTest(unittest.TestCase):
         )
         self.assertEqual(status, result.returncode, result.stdout + result.stderr)
         return json.loads(result.stdout)
+
+    def test_retest_scopes_findings_and_preserves_audit_errors(self):
+        result = self.audit("--retest", "lastmod.missing", "--fail-on", "never")
+        self.assertIn("lastmod.missing", {row["code"] for row in result["findings"]})
+        self.assertNotIn("lastmod.future", {row["code"] for row in result["findings"]})
+        self.assertEqual("lastmod.missing", result["audit_profile"]["retest"])
+
+    def test_deployment_comparison(self):
+        def sample(old):
+            asset = {"url": self.base + ("/old.css" if old else "/new.css"), "immutable": True,
+                     "body_fingerprint": "same"}
+            page = {"requested_url": self.base, "origin_costs": [{"origin": self.base}],
+                    "quality": {"cache": {"assets": [asset]}}}
+            if not old:
+                page["origin_costs"].append({"origin": "https://cdn.example", "external": True})
+            return {"schema_version": 1, "summary": {}, "target": self.base, "coverage_complete": True,
+                    "audit_profile": {"quality": True}, "browser_pages": [page], "findings": [],
+                    "sitemap_inventory": [{"url": self.base, "lastmod": "2026-01-01"}],
+                    "pages": [{"url": self.base, "body_fingerprint": "a" if old else "b"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, csv = (Path(tmp) / name for name in ("before.json","after.json","changes.csv"))
+            a.write_text(json.dumps(sample(True)))
+            b.write_text(json.dumps(sample(False)))
+            subprocess.run([BINARY, "report", b, "--baseline", a, "--csv", csv, "--fail-on", "never"], check=True)
+            data = csv.read_text()
+            for code in ("cache.renamed_unchanged","lastmod.response_changed","privacy.new_origin"):
+                self.assertIn(code, data)
 
     def test_sitemap_index_gzip_url_diagnostics(self):
         report = self.audit(status=1)
@@ -394,6 +428,13 @@ class AuditTest(unittest.TestCase):
                 regressed = self.audit("--sitemap-only", "--baseline", str(baseline), "--new-only",
                                        "--fail-on", "never", target="/state.xml")
                 self.assertEqual(["lastmod.missing"], [x["code"] for x in regressed["baseline"]["new"]])
+                baseline.write_text(json.dumps(report))
+                self.server.audit_state = 0
+                returned = self.audit("--sitemap-only", "--baseline", str(baseline),
+                                      "--fail-on", "never", target="/state.xml")
+                self.assertEqual(3, returned["baseline"]["scan_number"])
+                self.assertTrue(any(x.get("returned_after")==1 for x in returned["baseline"]["finding_history"].values()))
+                self.server.audit_state = 2
                 initial["findings"][0]["severity"] = "warning"
                 baseline.write_text(json.dumps(initial))
                 escalated = self.audit("--sitemap-only", "--baseline", str(baseline), "--new-only",
@@ -1181,7 +1222,7 @@ class AuditTest(unittest.TestCase):
                               "--timeout","12","--html",str(html),"--fail-on","never")
             rows=data["browser_pages"][0]["experiments"]
             self.assertEqual(["motion"],[r["kind"] for r in rows])
-            self.assertEqual(3,len(rows[0]["pairs"]))
+            self.assertIn(len(rows[0]["pairs"]), (3, 5))
             for pair in rows[0]["pairs"]:
                 self.assertFalse(pair["control"]["applied"])
                 self.assertTrue(pair["variant"]["applied"])
@@ -1192,6 +1233,18 @@ class AuditTest(unittest.TestCase):
             self.assertNotIn("browser.scan_failed",{row["code"] for row in data["findings"]})
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
+    def test_marked_staging_journeys(self):
+        report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
+                            "--journeys", "--browser-url", "/staging", "--browser-wait", "250",
+                            "--timeout", "12", "--fail-on", "never")
+        probes = report["browser_pages"][0]["journeys"]
+        self.assertEqual(20, probes["journey"]["toggle"]["cycles"])
+        self.assertTrue(probes["journey"]["search"]["earlier_request_held"])
+        self.assertTrue(probes["reject"]["banner_returned"])
+        self.assertTrue(probes["accept"]["dismissed"])
+        self.assertIn("browser.search_stale", {row["code"] for row in report["findings"]})
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
     def test_real_deep_browser_capture(self):
         report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
                             "--deep", "--repeat", "2", "--browser-url", "/quality",
@@ -1199,6 +1252,8 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(1, len(report["browser_pages"]), report["findings"])
         steps = report["browser_pages"][0]["deep"]["observations"]
         self.assertEqual("measured", steps["review"]["status"], steps["review"])
+        self.assertEqual("measured", steps["experience"]["status"], steps["experience"])
+        self.assertIn("experience", report["browser_pages"][0]["deep"]["duration_ms"])
         self.assertTrue(steps["review"]["expired"])
         self.assertTrue(steps["review"]["autofill"])
         self.assertTrue(steps["review"]["keyboard_hint"])

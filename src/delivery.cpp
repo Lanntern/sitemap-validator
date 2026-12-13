@@ -263,6 +263,18 @@ bool probe_delivery(const Url& url, const Response& response, unsigned timeout, 
     }
     if (reply.status == 304 && reply.redirects.empty()) {
         evidence["outcome"] = "revalidated";
+        if (response.total_ms>0 && reply.total_ms>0 && !response.revalidated) {
+            page["delivery"]["initial_ms"]=static_cast<unsigned>(response.total_ms);
+            page["delivery"]["conditional_ms"]=static_cast<unsigned>(reply.total_ms);
+            if (reply.total_ms>300 && reply.total_ms>=response.total_ms*.9) {
+                Value timing;
+                timing["initial_ms"]=page["delivery"]["initial_ms"];
+                timing["conditional_ms"]=page["delivery"]["conditional_ms"];
+                report.add("info","http.slow_revalidation",url.absolute,
+                    "The sampled 304 took nearly as long as the initial request or longer.",{},0,
+                    "Repeat under comparable network conditions. Check whether validators can be evaluated before rendering.",timing);
+            }
+        }
         for (const auto* key : {"etag", "vary", "cache-control", "expires", "content-location"})
             if (!response.header(key).empty() && reply.header(key).empty()) evidence["headers_missing_on_304"].append(key);
         if (!evidence["headers_missing_on_304"].empty())

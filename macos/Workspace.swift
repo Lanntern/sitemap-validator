@@ -470,6 +470,30 @@ final class Workspace: ObservableObject {
             ReportDisk.newestFirst(record, $0) }
     }
 
+    func prepareRetest(_ record: ReportRecord, values: [String]) {
+        guard !phase.isBusy, selectedReport?.id == record.id,
+              let target = try? ScanTarget.parse(record.snapshot.target),
+              (2...21).contains(values.count), let rule = values.first,
+              rule.range(of: "^[a-z][a-z0-9_.-]{1,120}$", options: .regularExpression) != nil else { return }
+        let urls = values.dropFirst().compactMap { try? ScanTarget.parse($0) }
+        guard urls.count == values.count - 1, urls.allSatisfy({
+            $0.scheme == target.scheme && $0.host == target.host && $0.port == target.port
+        }) else { return }
+        // Never import a report's local file paths, credentials or staging permissions.
+        let prior = record.metadata.options
+        var draft = ScanOptions()
+        draft.browser = prior?.browser ?? false
+        draft.strictQuality = prior?.strictQuality
+        draft.browserScenarios = prior?.browserScenarios
+        draft.deliveryHeaders = prior?.deliveryHeaders
+        draft.requireIndexable = prior?.requireIndexable ?? false
+        draft.focusedRule = rule
+        draft.changedRoutes = urls.map(\.absoluteString).joined(separator: "\n")
+        address = target.absoluteString
+        options = draft
+        selection = .compose
+    }
+
     func startSelectedSite() {
         guard let site = selectedSite else { return }
         start(site.target.absoluteString, options: site.options, title: site.name)
@@ -505,7 +529,7 @@ final class Workspace: ObservableObject {
             if !scheduled {
                 completedInBackground = nil
                 self.options = options
-                if let data = try? JSONEncoder().encode(options) {
+                if options.focusedRule == nil, let data = try? JSONEncoder().encode(options) {
                     defaults.set(data, forKey: "LastScanOptions")
                 }
             }

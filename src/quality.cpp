@@ -647,3 +647,9 @@ void audit_date_consistency(const Options& options, Report& report) {
         }
     }
 }
+
+std::optional<unsigned> error_cache_lifetime(const Value& headers) {
+    const auto p=policy(headers);
+    if (!p.store || p.revalidate) return {};
+    return std::max(p.age.value_or(0u),p.private_cache?0u:p.shared_age.value_or(0u));
+}

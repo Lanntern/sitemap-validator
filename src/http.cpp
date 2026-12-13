@@ -159,6 +159,9 @@ Response fetch_with_handle(const CurlHandle& handle, const Url& url, const std::
         curl_easy_setopt(handle.get(), CURLOPT_HEADERFUNCTION, header_callback);
         curl_easy_setopt(handle.get(), CURLOPT_HEADERDATA, &response);
         auto result = curl_easy_perform(handle.get());
+        double seconds=0;
+        if (curl_easy_getinfo(handle.get(),CURLINFO_TOTAL_TIME,&seconds)==CURLE_OK)
+            response.total_ms+=seconds*1000;
         response.transport_code = result;
         char* peer = nullptr;
         if (curl_easy_getinfo(handle.get(), CURLINFO_PRIMARY_IP, &peer) == CURLE_OK && peer)
