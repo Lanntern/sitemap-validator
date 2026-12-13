@@ -519,7 +519,7 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
         unsigned shown = 0;
         for (const auto& group : groups) {
             const auto& issue = report.findings[group.first];
-            if (issue.severity == "info" || issue.severity == "near_miss" || shown == 3) break;
+            if (issue.severity == "info" || issue.severity == "near_miss" || shown == 5) break;
             if (!report.baseline.isNull() && !group.regression) continue;
             if (!shown++) out << "<h2>Review first</h2>";
             out << "<a class=priority href='#finding-" << group.first << "'><span class="
@@ -1105,8 +1105,22 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         const auto& frontend = page["frontend"].isObject() ? page["frontend"] : page["deep"]["observations"]["frontend"];
         if (frontend.isObject()) score_card("Visual style", frontend["visual_style"]["score"]);
         out << "</div>";
+        if (page["origin_costs"].isArray() && !page["origin_costs"].empty()) {
+            out<<"<details><summary>Initial requests by origin"<<badge(std::to_string(page["origin_costs"].size()))
+               <<"</summary><p class=muted>Before interaction. Bytes include completed requests. Set-Cookie counts responses, including cookies the browser may reject.</p>"
+                 "<div class=table-scroll><table><thead><tr><th>Origin</th><th>Requests</th><th>Bytes</th><th>Set-Cookie</th></tr></thead><tbody>";
+            for (const auto& row:page["origin_costs"]) {
+                out<<"<tr><td>"<<escape(row["origin"].asString())<<(row["external"].asBool()?badge("Cross-origin"):"")
+                   <<"</td><td>"<<row["requests"].asUInt();
+                if (row["pending"].asUInt()) out<<badge(std::to_string(row["pending"].asUInt())+" incomplete");
+                out<<"</td><td>"<<(row["bytes"].isUInt64()?std::to_string(row["bytes"].asUInt64()):"—")
+                   <<"</td><td>"<<row["cookie_responses"].asUInt()<<"</td></tr>";
+            }
+            out<<"</tbody></table></div></details>";
+        }
         if (page["conditions"].isObject()) {
             out<<"<details><summary>Run conditions</summary>";
+            if (page["transport"].isObject()) readable_evidence(out,page["transport"],origin);
             readable_evidence(out,page["conditions"],origin);
             out<<"</details>";
         }

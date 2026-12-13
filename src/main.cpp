@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "project_report.hpp"
 #include "win_process.hpp"
 
 #include <curl/curl.h>
@@ -15,6 +16,7 @@ constexpr auto help = R"HELP(site-audit 0.1.0
 
 Usage: site-audit SITE [options]
        site-audit report INPUT [--baseline JSON] [--html PATH] [--csv PATH]
+                         [--policy FILE] [--sarif PATH] [--new-only] [--fail-on error|warning|never]
 
 Options
   --sitemap URL         Override discovery. Repeat for multiple sitemaps.
@@ -264,30 +266,54 @@ Options parse_args(int argc, char** argv) {
 int render_saved_report(int argc, char** argv) {
     if (argc < 3) throw std::runtime_error("report requires an input JSON path");
     const auto input = utf8_path(argv[2]);
-    std::filesystem::path html, csv, baseline, agent;
+    std::filesystem::path html, csv, baseline, agent, sarif, policy;
+    bool changes=false;
+    string fail="never";
     for (int i = 3; i < argc; ++i) {
         const string option = argv[i];
+        if (option=="--new-only") { changes=true; continue; }
         if (++i >= argc || !*argv[i]) throw std::runtime_error("Missing value for " + option);
         if (option == "--html") html = utf8_path(argv[i]);
+        else if (option == "--policy") policy = utf8_path(argv[i]);
+        else if (option == "--sarif") sarif = utf8_path(argv[i]);
+        else if (option == "--fail-on") fail = argv[i];
         else if (option == "--agent") agent = utf8_path(argv[i]);
         else if (option == "--csv") csv = utf8_path(argv[i]);
         else if (option == "--baseline") baseline = utf8_path(argv[i]);
         else throw std::runtime_error("Unknown report option: " + option);
     }
-    if (html.empty() && csv.empty() && agent.empty()) throw std::runtime_error("report requires --html, --csv or --agent");
+    if (changes && baseline.empty()) throw std::runtime_error("--new-only requires --baseline");
+    if (fail!="never" && fail!="warning" && fail!="error") throw std::runtime_error("Invalid failure threshold");
+    if (html.empty() && csv.empty() && agent.empty() && sarif.empty())
+        throw std::runtime_error("report requires --html, --csv, --sarif or --agent");
     auto same = [](const auto& a, const auto& b) {
         return !a.empty() && !b.empty() && (std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b) ||
             (std::filesystem::exists(a) && std::filesystem::exists(b) && std::filesystem::equivalent(a, b)));
     };
-    if (same(input, html) || same(input, csv) || same(html, csv) || same(baseline, html) || same(baseline, csv) || same(agent, input) ||
-        same(agent, baseline) || same(agent, html) || same(agent, csv))
-        throw std::runtime_error("Report inputs and outputs must identify different files");
+    std::vector<std::filesystem::path> used{input,baseline,policy};
+    for (const auto& file:{html,csv,agent,sarif}) {
+        for (const auto& path:used) if (same(path,file))
+            throw std::runtime_error("Report inputs and outputs must identify different files");
+        used.push_back(file);
+    }
     auto report = report_from_json(read_json(input));
-    if (!baseline.empty()) report.compare(read_json(baseline));
+    const auto rules=policy.empty()?Value():read_json(policy);
+    if (!policy.empty()) project::apply(report,rules);
+    if (!baseline.empty()) {
+        auto previous=read_json(baseline);
+        if (!policy.empty()) {
+            auto prior=report_from_json(previous);
+            project::apply(prior,rules);
+            previous["findings"]=Value(Json::arrayValue);
+            for (const auto& f:prior.findings) previous["findings"].append(f.json());
+        }
+        report.compare(previous);
+    }
+    if (!sarif.empty()) write_json_atomic(sarif,project::sarif(report,changes));
     if (!html.empty()) write_html(html, report);
     if (!csv.empty()) write_csv(csv, report, {});
     if (!agent.empty()) write_agent_findings(agent, report);
-    return 0;
+    return report.failed(fail,changes) ? 1 : 0;
 }
 
 void print_text(const Report& report) {

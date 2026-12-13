@@ -36,6 +36,65 @@ inline constexpr auto inspect = R"JS((()=>{
   const visible = el => el.getClientRects().length && !el.closest('[hidden],[inert],[aria-hidden=true]') &&
     getComputedStyle(el).visibility === 'visible';
   const selector = siteAudit.selector;
+  const record=(key,data)=>{
+    const rows = result[key] ??= [];
+    if(rows.length<12) rows.push(data);
+  };
+  const root=document.documentElement;
+  const lang=root.lang.trim();
+  if(lang) {
+    try { Intl.getCanonicalLocales(lang); }
+    catch { result.language_tag=lang.slice(0,40); }
+  }
+  if(root.hasAttribute('dir') && !root.dir) result.direction='Invalid dir attribute';
+  else if(/^(ar|he|fa|ur|ps|yi)(-|$)/i.test(lang) && getComputedStyle(root).direction!=='rtl')
+    result.direction='Right-to-left language with left-to-right document direction';
+  for(const el of [...document.querySelectorAll('input,textarea,select')].slice(0,300)) {
+    if(!visible(el)||el.disabled||el.readOnly||['button','submit','hidden','reset','image'].includes(el.type)) continue;
+    const field=selector(el);
+    if(!el.labels?.length && !el.getAttribute('aria-label')?.trim() &&
+       !el.getAttribute('aria-labelledby')?.split(/\s+/).some(id=>document.getElementById(id)?.textContent.trim()) &&
+       !el.title.trim()) record('unlabelled',field);
+    const purpose=el.autocomplete?.split(' ').at(-1);
+    if(['email','tel','password'].includes(el.type) && !purpose && el.form)
+      record('autofill',{selector:field,type:el.type});
+    if(el.type==='text' && !el.inputMode && ['email','tel'].includes(purpose)) record('keyboard_hint',{selector:field,purpose});
+    if(el.getAttribute('aria-invalid')==='true' && !['aria-describedby','aria-errormessage'].some(attr=>
+       el.getAttribute(attr)?.split(/\s+/).some(id=>document.getElementById(id)?.textContent.trim())))
+      record('error_link',field);
+    if(/\b(?:return\s+false|preventDefault\s*\()/.test(el.getAttribute('onpaste')||'')) record('paste',field);
+  }
+  for(const el of [...document.querySelectorAll('[tabindex]')].slice(0,500))
+    if(el.tabIndex>0 && visible(el)) record('focus_order',{selector:selector(el),tabindex:el.tabIndex});
+  for(const script of [...document.querySelectorAll('script[type="application/ld+json"]')].slice(0,20)) {
+    if(script.textContent.length>262144) continue;
+    let data;
+    try { data=JSON.parse(script.textContent); } catch { continue; } // Syntax is checked separately.
+    for(const node of (Array.isArray(data)?data:Array.isArray(data?.['@graph'])?data['@graph']:[data]).slice(0,100)) {
+      if(!node || typeof node!=='object' || Object.keys(node).length<2) continue;
+      const type=node['@type'];
+      const missing=[];
+      if(type==='Product'){
+        if(!node.name) missing.push('name');
+        if(!node.offers&&!node.review&&!node.aggregateRating) missing.push('offers, review or aggregateRating');
+      }
+      if(type==='BreadcrumbList' && Array.isArray(node.itemListElement) && node.itemListElement.length<2)
+        missing.push('at least two breadcrumb items');
+      if(missing.length) record('rich_fields',{type,missing});
+    }
+  }
+  const connected=new Set();
+  for(const link of document.querySelectorAll('link[rel~=preconnect][href]')) {
+    try { connected.add(new URL(link.href,location.href).origin); } catch {}
+  }
+  for(const el of [...document.images].slice(0,500)) {
+    if(!el.currentSrc || el.currentSrc!==globalThis.__siteAuditVitals?.lcp_url) continue;
+    if(el.fetchPriority==='low') result.low_priority_lcp=selector(el);
+    const origin=new URL(el.currentSrc).origin;
+    const entry=performance.getEntriesByName(el.currentSrc,'resource')[0];
+    if(origin!==location.origin && origin!=='null' && !connected.has(origin) && entry?.connectEnd-entry?.connectStart>100)
+      result.lcp_connection={origin,connection_ms:Math.round(entry.connectEnd-entry.connectStart)};
+  }
   const ids = new Set();
   for (const el of [...document.querySelectorAll('[id]')].slice(0,10000)) {
     if (ids.has(el.id) && result.duplicate_ids.length<20) result.duplicate_ids.push(el.id.slice(0,120));
