@@ -2155,7 +2155,7 @@ if(topics.size>1){
         line.append(title,only);chooser.querySelector('section').append(line);
     }
 }
-const byFinding=new Map(rows.map(row=>[row.element.id,row]));
+)HTML" << R"HTML(const byFinding=new Map(rows.map(row=>[row.element.id,row]));
 const related=[...document.querySelectorAll('a[href^="#finding-"]')].map(a=>[a,byFinding.get(a.hash.slice(1))]);
 let categoryState;
 function syncCategories(){
