@@ -120,7 +120,7 @@ void transfer_checks(const Url& page, const string& origin, const Value& assets,
             evidence["observed_on"].append(page.absolute);
             const auto owner = provider(address, origin);
             if (!owner.empty()) evidence["provider"] = owner;
-            report.add(owner.empty() ? "warning" : "info", string("performance.asset_") + rule, address, message, {}, 0,
+            report.add(owner.empty() && string(rule)!="blocking" ? "warning" : "info", string("performance.asset_") + rule, address, message, {}, 0,
                        owner.empty() ? fix : "Provider managed by default. If you control this asset, review its delivery configuration.", evidence);
         };
         if (hint["lazy_lcp"].asBool())
@@ -582,7 +582,9 @@ Value audit_quality(const Options& options, const Url& url, const Value& rendere
     if (!assets.empty()) transfer_checks(url, read(rendered, "page_origin").empty() ? url.origin : read(rendered, "page_origin"), assets, result["transfer"], report);
     const auto network_penalty = cache_checks(url, read(rendered, "page_origin"), assets, result["cache"], report);
     const auto timing_penalty = timing(url, rendered, result["lab"], report);
-    if (!assets.empty() && assets.size() < 1500) result["cache"]["score"] = 100 - network_penalty;
+    if (assets.size() < 1500 && std::ranges::any_of(result["cache"]["assets"],
+            [](const Value& asset){return !asset["third_party"].asBool();}))
+        result["cache"]["score"] = 100 - network_penalty;
     if (assets.size() >= 1500)
         report.add("warning", "cache.observation_limit", url.absolute, "The browser asset observation limit was reached.");
     if (timing_penalty >= 0) result["lab"]["score"] = 100 - timing_penalty;

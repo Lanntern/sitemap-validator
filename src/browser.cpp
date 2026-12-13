@@ -452,6 +452,8 @@ class PageAudit {
     std::set<string> endpoints;
     string blocked_api;
     bool intercepted = false;
+    unsigned paint_count=0;
+    double painted_area=0;
     bool warm = false;
     std::set<std::pair<string, string>> seen;
     std::map<string, string> requests;
@@ -490,6 +492,10 @@ public:
             const auto& header = params["header"];
             stylesheet_urls[field(header, "styleSheetId")] = field(header, "sourceURL");
             if (header["length"].isUInt()) sheet_lengths[field(header,"sourceURL")]=header["length"].asUInt();
+        }
+        if (name=="LayerTree.layerPainted") {
+            ++paint_count;
+            painted_area+=params["clip"]["width"].asDouble()*params["clip"]["height"].asDouble();
         }
         if (!started) return;
         if (!blocked_api.empty() && name!="Page.loadEventFired") return;
@@ -535,7 +541,7 @@ public:
                 row.service_worker = response["fromServiceWorker"].asBool();
             }
             if (inspect_quality && params["type"]=="Document" && field(params,"frameId")==frame_id) document_request=request_id;
-            if (started && blocked_api.empty() && status==200 && !response["fromDiskCache"].asBool() &&
+            if (started && blocked_api.empty() && status==200 && (field(response,"url").starts_with("https://") || field(response,"url").starts_with("http://")) && !response["fromDiskCache"].asBool() &&
                 !response["fromServiceWorker"].asBool() && cdn.size()<2000) {
                 const auto address=field(response,"url");
                 string cache,age,vary;
@@ -626,7 +632,7 @@ public:
             Value evidence;
             evidence["source"] = source;
             evidence["source_url"] = field(entry, "url");
-            finding(csp ? "error" : "warning", csp ? "browser.csp" : "browser.log", message, evidence);
+            finding(csp && !normalized.contains("report-only") ? "error" : "warning", csp ? "browser.csp" : "browser.log", message, evidence);
         }
     }
 
@@ -797,6 +803,9 @@ public:
                     if (!conditions.isObject()) conditions = Value(Json::objectValue);
                     conditions["cache"] = "Fresh browser context, cache enabled";
                     conditions["throttling"] = "None during navigation";
+                    conditions["post_load_wait_ms"]=options.browser_wait;
+                    conditions["cold_repeats"]="Cache bypass after first visit";
+                    conditions["warm_repeats"]="Browser cache enabled";
                     vitals = evaluate(quality_snapshot);
                     const auto hints = evaluate(performance_snapshot);
                     if (hints.isArray()) {
@@ -940,7 +949,7 @@ public:
                             call("Input.dispatchKeyEvent", input);
                         };
                         for (bool slow : {false,true}) run(slow ? "slow-controls" : "controls", [&] {
-                            deadline=Clock::now()+std::chrono::seconds(std::max(options.timeout,35u));
+                            deadline=Clock::now()+std::chrono::seconds(std::max(options.timeout,75u));
                             return profile_controls(call,evaluate,key,wait_events,slow);
                         });
                         run("keyboard", [&] {
@@ -1201,11 +1210,16 @@ public:
                                     Value query;
                                     query["returnByValue"]=true;
                                     query["expression"]=R"JS((()=>({
-                                      busy:!!document.querySelector('[aria-busy=true],progress:not([value]),[role=progressbar]'),
-                                      error_message:!!document.querySelector('[role=alert],[data-error]'),
+                                      busy:[...document.querySelectorAll('[aria-busy=true],progress:not([value]),[role=progressbar]')].some(el=>el.getClientRects().length),
+                                      error_message:[...document.querySelectorAll('[role=alert],[data-error]')].some(el=>el.getClientRects().length&&el.innerText.trim()),
                                       has_text:(document.querySelector('main')||document.body)?.innerText.trim().length>40
                                     }))())JS";
                                     auto observed=call("Runtime.evaluate",query)["result"]["value"];
+                                    if (intercepted && observed["busy"].asBool()) {
+                                        wait_events(2000);
+                                        observed=call("Runtime.evaluate",query)["result"]["value"];
+                                        observed["followup_ms"]=3800;
+                                    }
                                     observed["path"]=endpoint.substr(0,endpoint.find('?'));
                                     observed["blocked"]=intercepted;
                                     result["requests"].append(observed);
@@ -1301,7 +1315,7 @@ public:
                 auto row = controls[i];
                 std::vector<double> times;
                 bool clipped = false, keyboard = false, touch = false, mouse = false;
-                for (const string mode : {"mouse","keyboard","touch"}) {
+                for (unsigned trial=0; trial<(slow?3u:1u); ++trial) for (const string mode : {"mouse","keyboard","touch"}) {
                     evaluate("siteAudit.mode='" + mode + "'");
                     const auto point = evaluate(string(review::start) + "(" + std::to_string(i) + ")");
                     if (!point.isObject() || !point["x"].isNumeric()) continue;
@@ -1332,18 +1346,22 @@ public:
                             sample[string(name)+"_ms"] = (after[name].asDouble()-before[name].asDouble())*1000;
                     if (sample["open_ms"].isNumeric()) times.push_back(sample["open_ms"].asDouble());
                     clipped |= sample["clipped"].asBool();
-                    if (mode=="mouse") mouse=sample["visible"].asBool();
-                    if (mode=="keyboard") keyboard=sample["visible"].asBool();
-                    if (mode=="touch") touch=sample["visible"].asBool();
-                    row[mode]=sample;
+                    if (mode=="mouse") mouse|=sample["visible"].asBool();
+                    if (mode=="keyboard") keyboard|=sample["visible"].asBool();
+                    if (mode=="touch") touch|=sample["visible"].asBool();
+                    row[mode].append(sample);
                     pos["type"]="mouseMoved"; pos["x"]=0; pos["y"]=0;
                     call("Input.dispatchMouseEvent",pos);
                     evaluate(review::reset);
                     wait_events(80);
                 }
                 std::ranges::sort(times);
-                if (times.size()==3) row["median_open_ms"]=times[1];
-                if (times.size()==3 && times[1]>210)
+                if (times.size()>=3) {
+                    row["median_open_ms"]=(times[(times.size()-1)/2]+times[times.size()/2])/2;
+                    if (times.back()>300 && times.back()-times.front()>200)
+                        finding("info","performance.variable_switch","Control timing varied by more than 200 ms across input methods.",row);
+                }
+                if (times.size()>=3 && row["median_open_ms"].asDouble()>=210)
                     finding("warning","performance.view_switch","A control took over 210 ms to display its target.",row);
                 if (clipped) finding("warning","a11y.popup_clipped","A popup extended outside the viewport.",row);
                 if (mouse && !touch && !keyboard && row.isMember("touch") && row.isMember("keyboard"))
@@ -1384,6 +1402,12 @@ public:
             if (!response["base64Encoded"].asBool() && !body.empty() && body.size()<=512*1024) {
                 Json::StreamWriterBuilder writer;
                 result["render"]=evaluate(string(review::compare)+"("+Json::writeString(writer,Value(body))+")");
+                if (result["render"]["font_signal"].isString())
+                    report.add("info","performance.font_render",url.absolute,field(result["render"],"font_signal"),{},0,
+                        "Replay the load with a filmstrip. Check font-display and align fallback metrics.",result["render"]["font_samples"]);
+                if (result["render"]["after_download_ms"].asDouble()>200 && !result["effects"].empty())
+                    report.add("info","performance.image_render_gap",url.absolute,"LCP followed image transfer by over 200 ms on a page with large visual effects.",{},0,
+                        "Inspect decode, main-thread work and raster tasks in a trace. Compare with blur disabled before attributing the delay.",result["render"]);
                 if (!result["render"]["changes"].empty())
                     report.add("info","copy.rendered_change",url.absolute,"Server text changed after scripts ran.",{},0,
                         "Check initial data freshness and hydration. Recorded shifts are observations, not proof of causation.",result["render"]);
@@ -1396,15 +1420,23 @@ public:
             for (const auto& entry:data["metrics"]) out[field(entry,"name")]=entry["value"];
             return out;
         };
+        bool tracking=false;
+        try { call("LayerTree.enable"); tracking=true; } catch (const std::exception&) {}
         const auto before=metrics();
+        paint_count=0; painted_area=0;
         result["animations"]=evaluate(review::animation);
         wait_events(800);
         const auto after=metrics();
+        if (tracking) {
+            result["idle_800ms"]["paint_events"]=paint_count;
+            result["idle_800ms"]["total_painted_css_px"]=painted_area;
+            call("LayerTree.disable");
+        }
         for (const auto* name:{"LayoutCount","RecalcStyleCount","TaskDuration"})
             if (after[name].isNumeric() && before[name].isNumeric())
                 result["idle_800ms"][name]=after[name].asDouble()-before[name].asDouble();
         const auto& idle=result["idle_800ms"];
-        if (idle["LayoutCount"].asDouble()>15 || idle["TaskDuration"].asDouble()>.24)
+        if (paint_count>20 || idle["LayoutCount"].asDouble()>15 || idle["TaskDuration"].asDouble()>.24)
             finding("info","performance.idle_work","Substantial main-thread work continued during an idle sample.",idle);
         for (const auto& animation:result["animations"]) if (animation.isObject() && !animation["properties"].empty()) {
             report.add("info","performance.animation_cost",url.absolute,"An animation changes layout or blur properties.",{},0,

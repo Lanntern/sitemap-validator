@@ -221,7 +221,12 @@ A brief introduction.
         elif self.path == "/quality.js":
             content_type = "text/javascript"
             extra["Cache-Control"] = "no-store"
-            body = "window.fixture = true;" + " " * 20000
+            body = """window.fixture = true;
+document.querySelector('h1').textContent='Definately test this page';
+fetch('/api-status').catch(()=>{document.querySelector('main').insertAdjacentHTML('beforeend','<div role=alert>Retry</div>')});""" + " " * 20000
+        elif self.path == "/api-status":
+            content_type = "application/json"
+            body = "{}"
         elif self.path == "/console":
             body = """<!doctype html><meta name="robots" content="noindex"><title>Fixture</title>
 <h1>Fixture</h1><script src="/gone"></script><script>console.error("fixture console error");
@@ -1060,7 +1065,10 @@ class AuditTest(unittest.TestCase):
         self.assertTrue(steps["review"]["expired"])
         self.assertTrue(steps["review"]["reader_gaps"])
         self.assertEqual("measured", steps["slow-controls"]["status"], steps["slow-controls"])
-        self.assertIn("keyboard", steps["slow-controls"]["controls"][0])
+        self.assertEqual(3,len(steps["slow-controls"]["controls"][0]["keyboard"]))
+        self.assertTrue(steps["review"]["render"]["changes"])
+        self.assertTrue(steps["fallbacks"]["requests"][0]["blocked"], steps["fallbacks"])
+        self.assertTrue(steps["fallbacks"]["requests"][0]["error_message"])
         self.assertFalse(any(f["code"]=="a11y.modal_escape" for f in report["findings"]))
         self.assertEqual("measured", steps["scroll"]["status"], steps["scroll"])
         self.assertGreaterEqual(steps["frontend"]["counts"]["variables"], 1)

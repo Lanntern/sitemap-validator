@@ -466,7 +466,7 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
         const auto& cls = quality["lab"]["cls"];
         if (!cls.isNumeric() || cls.asDouble() < 0) continue;
         ++layouts;
-        if (cls.asDouble() < .0315) ++stable;
+        if (cls.asDouble() <= .03) ++stable;
         if (cls.asDouble() > peak) { peak = cls.asDouble(); worst = index; }
     }
     unsigned documents = 0, secure = 0, csp = 0, framing = 0, mime = 0;
@@ -1216,7 +1216,25 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                     detail.removeMember("after_jpeg");
                     detail.removeMember("screenshot_jpeg");
                     const auto& cache = std::as_const(detail)["assets"];
-                    if (string(key)=="coverage" && (detail["scripts"].isArray() || detail["stylesheets"].isArray())) {
+                    if (detail["controls"].isArray() && (string(key)=="controls" || string(key)=="slow-controls")) {
+                        out<<"<p>"<<escape(detail["profile"].asString())<<"</p>"
+                               "<div class=table-scroll><table><thead><tr><th>Control</th><th>Median open</th><th>Mouse</th><th>Keyboard</th><th>Touch</th></tr></thead><tbody>";
+                        for (const auto& row:detail["controls"]) {
+                            out<<"<tr><td>"<<escape(row["kind"].asString())<<" <code>"<<escape(row["selector"].asString())<<"</code></td><td>";
+                            if (row["median_open_ms"].isNumeric()) out<<row["median_open_ms"].asDouble()<<" ms";
+                            else out<<"—";
+                            for (const auto* mode:{"mouse","keyboard","touch"}) {
+                                unsigned visible=0;
+                                for(const auto& trial:row[mode]) if(trial["visible"].asBool()) ++visible;
+                                out<<"</td><td>";
+                                if (row[mode].empty()) out<<"—"; else out<<visible<<"/"<<row[mode].size()<<" opened";
+                            }
+                            out<<"</td></tr>";
+                        }
+                        out<<"</tbody></table></div><details><summary>Event timing and rendering work</summary>";
+                        readable_evidence(out,detail["controls"],origin);
+                        out<<"</details>";
+                    } else if (string(key)=="coverage" && (detail["scripts"].isArray() || detail["stylesheets"].isArray())) {
                         out<<"<p>Estimated unused transfer uses the share of source offsets not covered in tested states. Compression and later interactions can change the result.</p>"
                                "<div class=table-scroll><table><thead><tr><th>File</th><th>Transferred</th><th>Estimated unused</th></tr></thead><tbody>";
                         for (const auto* kind:{"scripts","stylesheets"}) for (const auto& file:detail[kind]) {
@@ -1475,6 +1493,8 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             << escape(severity_label(issue.severity)) << "</span>";
         const bool multiple = group.urls.size() > 1;
         out << escape(issue.message);
+        if (issue.severity=="near_miss" && issue.evidence.isObject() && issue.evidence["margin"].isNumeric())
+            out<<" +"<<issue.evidence["margin"].asDouble()<<(issue.code.ends_with("_ms")?" ms":"");
         if (issue.evidence.isObject() && issue.evidence["provider"].isString()) out<<badge(issue.evidence["provider"].asString());
         if (multiple) out << badge(std::to_string(group.urls.size()) + " URLs");
         if (group.regression) out << "<span data-regression>" << (multiple ? badge("Includes changes") : "") << "</span>";

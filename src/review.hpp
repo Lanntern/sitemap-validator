@@ -75,7 +75,11 @@ inline constexpr auto inspect = R"JS((()=>{
     const family=font.family.replace(/["']/g,'');
     if (font.status==='loaded' && ['auto','block'].includes(font.display))
       result.fonts.push({family,weight:font.weight,display:font.display});
-    if (font.status==='unloaded') result.unrequested_weights=(result.unrequested_weights||0)+1;
+    if (font.status==='unloaded') {
+      result.unrequested_weights ||= [];
+      if (result.unrequested_weights.length<16 && !result.unrequested_weights.some(x=>x.family===family && x.weight===font.weight))
+        result.unrequested_weights.push({family,weight:font.weight});
+    }
     if (family===firstFont && font.status==='loaded' && !preloads.length && head.getBoundingClientRect().top<innerHeight)
       result.heading_font_without_preload=family;
   }
@@ -106,7 +110,12 @@ inline constexpr auto boot = R"JS((()=>{
    const head=document.querySelector('h1,main h2');
    if(!head)return;
    const r=head.getBoundingClientRect();
-   audit.font.push({at_ms:Math.round(performance.now()),status:document.fonts.status,width:r.width,height:r.height,top:r.top});
+   const style=getComputedStyle(head), spec=style.fontSize+' '+style.fontFamily;
+   const ctx=document.createElement('canvas').getContext('2d');
+   if (!ctx) return;
+   ctx.font=spec;
+   audit.font.push({at_ms:Math.round(performance.now()),status:document.fonts.status,width:r.width,height:r.height,top:r.top,
+     ready:document.fonts.check(spec), text_width:Math.round(ctx.measureText(head.textContent.slice(0,200)).width)});
  };
  addEventListener('DOMContentLoaded',()=>{snap();document.fonts.ready.then(snap)},{once:true});
 })())JS";
@@ -158,7 +167,8 @@ inline constexpr auto start = R"JS((i=>{
  const r=el.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
  if(!el.contains(document.elementFromPoint(x,y)))return null;
  siteAudit.phase='interaction:'+i;
- const probe=siteAudit.probe={...control,start:performance.now(),events:siteAudit.events.length};
+ const probe=siteAudit.probe={...control,start:performance.now(),events:siteAudit.events.length,
+    before:control.target.textContent.trim().length,wasOpen:control.target.matches('details')?control.target.open:!!control.target.getClientRects().length};
  if(siteAudit.mode==='keyboard')el.focus({preventScroll:true});
  return {x,y,tip:control.tip};
 }))JS";
@@ -175,7 +185,10 @@ inline constexpr auto finish = R"JS((async()=>{
  }
  await siteAudit.wait(100);
  const r=t.getBoundingClientRect(), events=siteAudit.events.slice(p.events);
- const result={open_ms:opened, visible:!!visible(),clipped:!!visible() && !p.tab && !t.matches('details') &&
+ const resources=performance.getEntriesByType('resource').filter(e=>e.startTime>=p.start);
+ const hints=new Set([...document.querySelectorAll('link[rel~=prefetch]')].map(e=>e.href));
+ const result={new_requests:resources.length, matching_prefetch:resources.some(e=>hints.has(e.name)),
+   content_prebuilt:p.before>0, already_visible:p.wasOpen, open_ms:p.wasOpen?null:opened, visible:!!visible(),clipped:!!visible() && !p.tab && !t.matches('details') &&
    (r.left<0||r.right>innerWidth+1||r.top<0||r.bottom>innerHeight+1),
    longest_event_ms:events.length?Math.max(...events.map(x=>x.duration_ms)):null,
    long_task_ms:reviewState.long.filter(x=>x.start>=p.start).reduce((n,x)=>n+x.duration,0)};
@@ -196,14 +209,28 @@ inline constexpr auto compare = R"JS((source=>{
  const template=document.createElement('template');
  template.innerHTML=source;
  const changes=[];
+ const ordinals=new Map();
  for(const el of template.content.querySelectorAll('h1,h2,p,time,[data-countdown]')){
    if(changes.length>=12)break;
-   const current=el.id?document.getElementById(el.id):el.matches('h1')?document.querySelector('h1'):null;
+   const n=ordinals.get(el.tagName)||0;
+   ordinals.set(el.tagName,n+1);
+   if(n>=100)continue;
+   const current=el.id?document.getElementById(el.id):document.getElementsByTagName(el.tagName)[n];
    if(!current||current.tagName!==el.tagName||!current.getClientRects().length)continue;
    const text=n=>n.textContent.trim().replace(/\s+/g,' ').slice(0,200);
    if(text(el)&&text(current)&&text(el)!==text(current))
      changes.push({selector:siteAudit.selector(current),server:text(el),rendered:text(current)});
  }
- return {changes,layout_shifts:reviewState.shifts,font_samples:reviewState.font};
+ const [before,after]=reviewState.font;
+ const fcp=performance.getEntriesByName('first-contentful-paint')[0]?.startTime;
+ const render={changes,layout_shifts:reviewState.shifts,font_samples:reviewState.font};
+ if(before && after && !before.ready && after.ready && fcp) {
+   if(fcp<after.at_ms && before.text_width!==after.text_width) render.font_signal='Possible fallback font swap after first paint';
+   if(fcp>=after.at_ms && after.at_ms-before.at_ms>100) render.font_signal='Possible text blocking until font load';
+ }
+ const vitals=globalThis.__siteAuditVitals;
+ const asset=performance.getEntriesByName(vitals?.lcp_url||'','resource').at(-1);
+ if(asset && vitals.lcp_ms>asset.responseEnd) render.after_download_ms=Math.round(vitals.lcp_ms-asset.responseEnd);
+ return render;
 }))JS";
 }

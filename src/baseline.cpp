@@ -170,7 +170,7 @@ void Report::compare(const Value& previous) {
     }
     const bool comparable = previous.isMember("audit_profile") && previous["audit_profile"] == profile;
     const bool deep_profile = profile.isMember("deep") && profile["deep"].asBool();
-    if (comparable && deep_profile && previous["browser_pages"].isArray()) {
+    if (comparable && profile.isMember("quality") && profile["quality"].asBool() && previous["browser_pages"].isArray()) {
         std::map<string, const Value*> old_pages;
         std::map<string, std::set<std::pair<string, bool>>> old_assets, new_assets;
         auto assets = [](const Value& page, auto& collected) {
@@ -193,8 +193,16 @@ void Report::compare(const Value& previous) {
             const auto match = old_pages.find(address);
             if (match == old_pages.end() || (*match->second)["browser"] != page["browser"] ||
                 (*match->second)["deep"]["viewport"] != page["deep"]["viewport"]) continue;
-            const auto& before = (*match->second)["deep"]["observations"]["repeats"]["metrics"];
-            const auto& after = page["deep"]["observations"]["repeats"]["metrics"];
+            if ((*match->second)["conditions"]["viewport"]!=page["conditions"]["viewport"] ||
+                (*match->second)["conditions"]["scheme"]!=page["conditions"]["scheme"]) continue;
+            for (const auto* phase:{"cold","warm"}) {
+            auto metrics=[&](const Value& sample)->const Value& {
+                if (!sample["measurements"].isObject() && string(phase)=="cold")
+                    return sample["deep"]["observations"]["repeats"]["metrics"];
+                return sample["measurements"][phase]["metrics"];
+            };
+            const auto& before = metrics(*match->second);
+            const auto& after = metrics(page);
             for (const auto* metric : {"lcp_ms", "ttfb_ms", "cls", "blocking_ms"}) {
                 const auto& a = before[metric];
                 const auto& b = after[metric];
@@ -205,10 +213,12 @@ void Report::compare(const Value& previous) {
                 if (gap <= floor || b["median"].asDouble() <= a["median"].asDouble() * 1.15) continue;
                 Value evidence;
                 evidence["metric"] = metric;
+                evidence["cache"] = phase;
                 evidence["before"] = a;
                 evidence["after"] = b;
                 add("warning", "performance.repeat_regression", address, "Repeated measurements show a slower result than the baseline.",
                     {}, 0, "Inspect the metric and compare the affected page under the same test conditions.", evidence);
+            }
             }
         }
         for (const auto& [address, observed] : new_assets) {
