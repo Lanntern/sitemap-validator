@@ -398,16 +398,21 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
         progress = [&](size_t completed) { options.step("llms-links", {}, completed, live_targets.size()); };
     }
     auto responses = fetch_batch(live_targets, origins, options.timeout, 8 * 1024, options.jobs, true, cache, progress);
-    std::map<string, std::vector<RobotsRule>> link_rules;
+    std::map<string, RobotsRules> link_rules;
     if (root_robots.status == 200 && !root_robots.truncated && root_robots.error.empty() && !html_payload(root_robots)) {
         for (const auto& bot : options.bots) link_rules.try_emplace(bot, crawler_rules(root_robots.body, bot));
     }
-    std::map<string, Response> fallback_probes;
-    auto fallback = [&](const Response& candidate) -> const Response* {
+    std::map<string, size_t> controls;
+    std::vector<Url> pending;
+    std::vector<std::optional<size_t>> control_for(responses.size());
+    // live_targets preserves first appearance, including across duplicate links.
+    for (size_t i = 0; i < responses.size(); ++i) {
+        const auto& candidate = responses[i];
+        if (!candidate.error.empty()) continue;
         if (candidate.status != 200 || candidate.truncated || candidate.body.empty() ||
-            (!lower(candidate.header("content-type")).starts_with("text/html") && !html_payload(candidate))) return nullptr;
+            (!lower(candidate.header("content-type")).starts_with("text/html") && !html_payload(candidate))) continue;
         auto final = parse_url(candidate.final_url);
-        if (!final) return nullptr;
+        if (!final) continue;
         auto folder = final->path.substr(0, final->path.rfind('/') + 1);
         auto file = std::string_view(final->path).substr(folder.size());
         auto dot = file.rfind('.');
@@ -415,14 +420,22 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
         if (suffix.size() > 12) suffix.clear();
         // One control request per route shape, with a fixed budget per file.
         auto control = final->origin + folder + "site-audit-missing-497da971" + suffix;
-        if (control == final->absolute || live_index.contains(control)) return nullptr;
-        auto existing = fallback_probes.find(control);
-        if (existing == fallback_probes.end()) {
-            if (fallback_probes.size() >= 8) return nullptr;
-            existing = fallback_probes.emplace(control, fetch(*parse_url(control), origins, options.timeout,
-                                                               8 * 1024, cache)).first;
+        if (control == final->absolute || live_index.contains(control)) continue;
+        auto existing = controls.find(control);
+        if (existing == controls.end()) {
+            if (pending.size() >= 8) continue;
+            auto target = parse_url(control);
+            if (!target) continue;
+            existing = controls.emplace(control, pending.size()).first;
+            pending.push_back(std::move(*target));
         }
-        const auto& missing = existing->second;
+        control_for[i] = existing->second;
+    }
+    const auto probes = fetch_batch(pending, origins, options.timeout, 8 * 1024, options.jobs, true, cache);
+    auto fallback = [&](size_t i) -> const Response* {
+        if (!control_for[i]) return nullptr;
+        const auto& candidate = responses[i];
+        const auto& missing = probes[*control_for[i]];
         return missing.error.empty() && missing.status == 200 && !missing.truncated &&
                (missing.final_url == candidate.final_url || missing.body == candidate.body) ? &missing : nullptr;
     };
@@ -459,7 +472,8 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
             ++skipped_budget;
             entry["checked"] = false;
         } else {
-            const auto& linked = responses[live_index.at(link.url.absolute)];
+            const auto index = live_index.at(link.url.absolute);
+            const auto& linked = responses[index];
             entry["checked"] = true;
             entry["response"] = response_evidence(linked);
             if (!linked.error.empty() || linked.status < 200 || linked.status >= 300) {
@@ -473,7 +487,7 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
                      (lower(linked.header("content-type")).starts_with("text/html") || html_payload(linked)))
                     report.add("warning", "llms.link_html_fallback", link.url.absolute, "A text resource returned HTML.",
                                url.absolute, link.line, "Check that the raw Markdown or text route is deployed.", entry["response"]);
-                if (auto match = fallback(linked)) {
+                if (auto match = fallback(index)) {
                     Value evidence = entry["response"];
                     evidence["control_response"] = response_evidence(*match);
                     report.add("warning", "llms.link_soft_404", link.url.absolute,
@@ -492,7 +506,7 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
         issue("info", "link_budget", "The audit skipped " + std::to_string(skipped_budget) + " in-scope links at the configured budget.", 0);
     }
     item["checked_links"] = static_cast<unsigned>(responses.size());
-    item["fallback_probes"] = static_cast<unsigned>(fallback_probes.size());
+    item["fallback_probes"] = static_cast<unsigned>(probes.size());
     item["out_of_scope_links"] = skipped_scope;
     item["unchecked_at_budget"] = skipped_budget;
     report.crawl_files.append(item);

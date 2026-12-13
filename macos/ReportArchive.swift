@@ -74,7 +74,7 @@ struct ReportArchive: Codable {
         var chunks: [String] = []
         try ranges(bytes) { range in
             try Task.checkCancellation()
-            let part = bytes.subdata(in: range)
+            let part = bytes[range]
             let key = digest(part)
             chunks.append(key)
             guard added.insert(key).inserted else { return }
@@ -98,6 +98,8 @@ struct ReportArchive: Codable {
         let handle = try FileHandle(forWritingTo: output)
         defer { try? handle.close() }
         var written = 0
+        var buffer = Data()
+        buffer.reserveCapacity(256 * 1024)
         for key in chunks {
             guard key.utf8.count == 64,
                   key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
@@ -109,10 +111,15 @@ struct ReportArchive: Codable {
             else { throw AppError.invalidReport }
             let bytes = try Data(contentsOf: url)
             guard bytes.count == length, Self.digest(bytes) == key else { throw AppError.invalidReport }
-            try handle.write(contentsOf: bytes)
+            buffer.append(bytes)
+            if buffer.count >= 256 * 1024 {
+                try handle.write(contentsOf: buffer)
+                buffer.removeAll(keepingCapacity: true)
+            }
             written += bytes.count
         }
         guard written == size else { throw AppError.invalidReport }
+        if !buffer.isEmpty { try handle.write(contentsOf: buffer) }
         try handle.close()
     }
 

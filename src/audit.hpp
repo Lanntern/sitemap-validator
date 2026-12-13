@@ -133,7 +133,7 @@ struct Xml {
 Xml parse_xml(const string& body);
 
 Value read_json(const std::filesystem::path& path);
-Report report_from_json(const Value& value);
+Report report_from_json(Value value);
 void write_json_atomic(const std::filesystem::path& path, const Value& value);
 std::optional<unsigned> error_cache_lifetime(const Value& headers);
 string body_fingerprint(std::string_view input);

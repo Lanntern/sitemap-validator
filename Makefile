@@ -27,9 +27,14 @@ $(BUILD_DIR)/%.o: src/%.cpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 -include $(OBJECTS:.o=.d)
 
-test: all $(BUILD_DIR)/desktop-invariants
+test: all $(BUILD_DIR)/desktop-invariants $(BUILD_DIR)/text-ops-test
+	$(BUILD_DIR)/text-ops-test
 	$(BUILD_DIR)/desktop-invariants
 	SITE_AUDIT_BINARY="$(abspath $(BUILD_DIR)/site-audit)" python3 tests/test_audit.py
+
+$(BUILD_DIR)/text-ops-test: tests/text_ops.cpp src/text_ops.hpp
+	@mkdir -p "$(BUILD_DIR)"
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD_DIR)/desktop-invariants: desktop/invariants_test.cpp desktop/model.hpp
 	@mkdir -p "$(BUILD_DIR)"

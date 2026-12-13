@@ -135,7 +135,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         scheduled.insert(seed.absolute);
     }
     auto robots = options.crawl_limit ? fetch(*parse_url(root.origin + "/robots.txt"), origins, options.timeout, 500 * 1024) : Response{};
-    auto rules = robots.error.empty() && robots.status == 200 ? crawler_rules(robots.body) : std::vector<RobotsRule>{};
+    auto rules = robots.error.empty() && robots.status == 200 ? crawler_rules(robots.body) : RobotsRules{};
     bool uncertain = robots.status != 0 && robots.status != 200 && robots.status != 404 && robots.status != 410;
     unsigned attempted = 0;
     auto checkpoint = utf8_path(options.crawl_state);

@@ -1,3 +1,4 @@
+#include "text_ops.hpp"
 #include <algorithm>
 #include "lab_metrics.hpp"
 #include "audit.hpp"
@@ -70,6 +71,9 @@ bool is_asset_cache_finding(std::string_view code) {
 }
 
 void Report::coalesce_cache_findings() {
+    if (std::ranges::none_of(findings, [](const auto& issue) {
+        return is_asset_cache_finding(issue.code) || issue.code.starts_with("performance.asset_");
+    })) return;
     using Key = std::pair<string, string>;
     struct AssetFinding {
         size_t index;
@@ -162,25 +166,14 @@ Value Report::json() const {
         count = count.asUInt() + 1;
         auto item = issue.json();
         if (!baseline.isNull()) item["baseline_status"] = baseline["current_status"][static_cast<Json::ArrayIndex>(i)];
-        result["findings"].append(item);
+        result["findings"].append(std::move(item));
     }
     return result;
 }
 
 namespace {
 string escape(std::string_view input) {
-    string output;
-    for (char c : input) {
-        switch (c) {
-            case '&': output += "&amp;"; break;
-            case '<': output += "&lt;"; break;
-            case '>': output += "&gt;"; break;
-            case '"': output += "&quot;"; break;
-            case '\'': output += "&#39;"; break;
-            default: output += c;
-        }
-    }
-    return output;
+    return text_ops::escape_html(input);
 }
 std::string_view severity_label(std::string_view severity) {
     if (severity == "near_miss") return "Near miss";
@@ -1170,6 +1163,9 @@ document.addEventListener('DOMContentLoaded',()=>{
 </script>)HTML";
     out << "</header>";
     const auto groups = group_findings(report);
+    // Only older cache records need to recover guidance from the finding.
+    using AssetKey = std::pair<std::string_view, std::string_view>;
+    std::map<AssetKey, const Finding*> legacy_guidance;
     if (report.diagnostics["deployment"].isString()) {
         out<<"<p>Deployment ";
         if (report.baseline["previous_deployment"].isString()) out<<badge(report.baseline["previous_deployment"].asString())<<" → ";
@@ -1761,11 +1757,13 @@ document.addEventListener('DOMContentLoaded',()=>{
                             << escape(issue["fix"].asString()) << "</p>";
                 } else if (show_issues) {
                     const auto rule = asset["finding"].asString();
-                    auto item = std::ranges::find_if(report.findings, [&](const auto& finding) {
-                        return finding.code == rule && finding.url == asset["url"].asString();
-                    });
-                    if (item != report.findings.end())
-                        out << "<strong>" << escape(item->message) << "</strong><br>" << escape(next_step(*item));
+                    if (legacy_guidance.empty())
+                        for (const auto& finding : report.findings)
+                            legacy_guidance.try_emplace(AssetKey{finding.code, finding.url}, &finding);
+                    const auto address = asset["url"].asString();
+                    auto item = legacy_guidance.find({rule, address});
+                    if (item != legacy_guidance.end())
+                        out << "<strong>" << escape(item->second->message) << "</strong><br>" << escape(next_step(*item->second));
                     else out << "Review " << escape(rule) << " in the findings.";
                 }
                 out << "</td></tr>";
@@ -2300,14 +2298,15 @@ function filter(save = true) {
   }
   let visible = 0;
   for (const row of rows) {
-    row.element.hidden = (!included(row.topic)) || (changesOnly && !row.regression) ||
+    const hidden = (!included(row.topic)) || (changesOnly && !row.regression) ||
       (!!allowed && !allowed.has(row.element.id.slice(8))) || !row.text.includes(query) || (!!severity.value && row.severity !== severity.value) ||
       (!!rule.value && row.rule !== rule.value);
-    if (!row.element.hidden) visible++;
+    if (row.element.hidden !== hidden) row.element.hidden = hidden;
+    if (!hidden) visible++;
   }
   copyVisible.disabled=!visible;copyVisible.textContent='Copy visible';
   document.querySelector('#count').textContent = visible ? visible + ' of ' + rows.length +
-    (rows.length === 1 ? ' finding' : ' findings') : changesOnly && !query && !allowed && !topic.value && !severity.value && !rule.value ? 'No new or worsened findings.' : 'No matches. Clear filters to see all findings.';
+    (rows.length === 1 ? ' finding' : ' findings') : changesOnly && !excluded.size && !query && !allowed && !topic.value && !severity.value && !rule.value ? 'No new or worsened findings.' : 'No matches. Clear filters to see all findings.';
   document.querySelector('#reset').disabled = !(excluded.size || search.value || topic.value || severity.value || rule.value || allowed || changesOnly);
   if (save) {
     const values = new URLSearchParams();
@@ -2466,25 +2465,27 @@ void write_json_atomic(const std::filesystem::path& path, const Value& value) {
 #endif
 }
 
-Report report_from_json(const Value& value) {
+Report report_from_json(Value value) {
     if (!value.isObject() || !value["schema_version"].isInt() || value["schema_version"].asInt() != 1 ||
         !value["target"].isString() || !value["summary"].isObject() ||
         !value["findings"].isArray() || !value["coverage_complete"].isBool())
         throw std::runtime_error("Expected a complete schema v1 Site Audit report");
     Report report;
     report.target = value["target"].asString();
-    report.profile = value["audit_profile"];
+    report.profile = std::move(value["audit_profile"]);
     report.complete = value["coverage_complete"].asBool();
     report.discovered = value["summary"]["unique_page_urls"].asUInt();
     report.page_limit = value["summary"]["page_check_limit"].asUInt();
-    report.pages = value["pages"];
-    report.sitemaps = value["sitemaps"];
-    report.browsers = value["browser_pages"];
-    report.crawl_files = value["crawl_files"];
-    report.source_history = value["source_history"];
-    report.inventory = value["sitemap_inventory"];
-    report.diagnostics = value["diagnostics"];
-    for (const auto& finding : value["findings"]) {
+    report.pages = std::move(value["pages"]);
+    report.sitemaps = std::move(value["sitemaps"]);
+    report.browsers = std::move(value["browser_pages"]);
+    report.crawl_files = std::move(value["crawl_files"]);
+    report.source_history = std::move(value["source_history"]);
+    report.inventory = std::move(value["sitemap_inventory"]);
+    report.diagnostics = std::move(value["diagnostics"]);
+    report.findings.reserve(value["findings"].size());
+    for (auto& source : value["findings"]) {
+        const auto& finding = source;
         if (!finding.isObject() || !finding["severity"].isString() || !finding["code"].isString() ||
             !finding["url"].isString() || !finding["message"].isString())
             throw std::runtime_error("Invalid finding in the report");
@@ -2493,7 +2494,7 @@ Report report_from_json(const Value& value) {
             throw std::runtime_error("Invalid finding severity in the report");
         report.add(finding["severity"].asString(), finding["code"].asString(), finding["url"].asString(),
                    finding["message"].asString(), finding["sitemap"].asString(), finding["line"].asUInt(),
-                   finding["fix"].asString(), finding["evidence"]);
+                   finding["fix"].asString(), source.isMember("evidence") ? std::move(source["evidence"]) : Value{});
     }
     for (const auto& url : value["unverified_urls"]) report.incomplete_urls.insert(url.asString());
     report.coalesce_cache_findings();
