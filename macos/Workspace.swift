@@ -247,6 +247,7 @@ final class Workspace: ObservableObject {
     @Published private(set) var progress = ScanProgress(stage: "preparing")
     @Published private(set) var lastProgress = Date()
     @Published private(set) var scanTarget: URL?
+    private(set) var estimateSeconds: Int?
     @Published private(set) var completedInBackground: UUID?
     let favicons: FaviconStore
     @Published private(set) var records: [ReportRecord] = []
@@ -508,6 +509,10 @@ final class Workspace: ObservableObject {
                     defaults.set(data, forKey: "LastScanOptions")
                 }
             }
+            let durations = records.lazy.filter {
+                $0.snapshot.target == target.absoluteString && $0.metadata.options == options && $0.snapshot.coverageComplete
+            }.compactMap { $0.metadata.durationSeconds }.filter { $0 > 0 && $0 < 86400 }.prefix(7).sorted()
+            estimateSeconds = durations.isEmpty ? nil : Int(durations[durations.count / 2])
             scanTarget = target
             updateProgress(ScanProgress(stage: "preparing"))
             let failure: ((Error) -> Void)? = scheduled ? { [weak self] error in
@@ -524,7 +529,9 @@ final class Workspace: ObservableObject {
                     self.updateProgress(event)
                 }
                 updateProgress(ScanProgress(stage: "saving"))
-                let record = try await archive(stage, json: json, metadata: metadata)
+                var completed = metadata
+                completed.durationSeconds = Date().timeIntervalSince(metadata.created)
+                let record = try await archive(stage, json: json, metadata: completed)
                 favicons.refresh(target)
                 records.insert(record, at: 0)
                 records.sort(by: ReportDisk.newestFirst)

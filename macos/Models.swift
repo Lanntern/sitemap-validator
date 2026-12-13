@@ -31,6 +31,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var mode: ScanMode = .standard
     var browser = false
     var strictQuality: Bool? = nil
+    var experiments: Bool? = nil
     var browserScenarios: Bool? = nil
     var qualityRepeats: Int? = nil
     var qualityPages: Int? = nil
@@ -96,6 +97,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
                 result += ["--browser", browserPath.path]
             }
             if strictQuality == true {
+                if experiments == true { result += ["--experiments"] }
                 if let qualityPages { result += ["--quality-pages", String(max(1, min(qualityPages, 20)))] }
                 if browserScenarios == true {
                     result += ["--deep", "--repeat", String(max(3, min(qualityRepeats ?? 3, 5)))]
@@ -188,6 +190,7 @@ struct ReportMetadata: Codable, Equatable, Sendable {
     let title: String?
     let options: ScanOptions?
     var note: String?
+    var durationSeconds: Double? = nil
 }
 
 struct ReportSummary: Codable, Equatable, Sendable {
@@ -196,12 +199,14 @@ struct ReportSummary: Codable, Equatable, Sendable {
     let browserChecks: Int
     let crawlFileChecks: Int
     let severityCounts: [String: Int]
+    var worstLCP: Double? = nil
 
     enum CodingKeys: String, CodingKey {
         case uniquePageURLs = "unique_page_urls"
         case pageHTTPChecks = "page_http_checks"
         case browserChecks = "browser_checks"
         case crawlFileChecks = "crawl_file_checks"
+        case worstLCP = "worst_lcp_ms"
         case severityCounts = "severity_counts"
     }
 
