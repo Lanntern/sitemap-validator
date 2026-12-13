@@ -178,6 +178,8 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
             if (auto parsed = parse_url(address); parsed && parsed->origin == root.origin) document["excluded"].append(address);
         write_json_atomic(checkpoint, document);
     };
+    std::map<string,std::set<string>> edges;
+    size_t edge_count=0;
     while (!queue.empty() && attempted < options.crawl_limit) {
         std::vector<Url> batch;
         while (!queue.empty() && batch.size() < options.jobs && batch.size() + attempted < options.crawl_limit) {
@@ -205,7 +207,10 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
             for (const auto& raw : document_links(response)) {
                 if (scheduled.size() >= 250'000) { uncertain = true; break; }
                 auto url = parse_url(raw);
-                if (url && url->origin == root.origin && scheduled.insert(raw).second) queue.push_back(*url);
+                if (!url || url->origin!=root.origin) continue;
+                if (edge_count<250000 && url->absolute!=batch[i].absolute &&
+                    edges[batch[i].absolute].insert(url->absolute).second) ++edge_count;
+                if (scheduled.insert(raw).second) queue.push_back(*url);
             }
         }
         if (attempted > 0 && attempted % 256 < options.jobs) save();
@@ -229,6 +234,25 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         } else throw std::runtime_error("Crawl manifest expects a URL array or a routes object");
     }
     auto& result = report.diagnostics["discovery"];
+    // A resumed crawl lacks earlier edges. Never compare a partial graph as a complete one.
+    if (!seed.empty() && checkpoint.empty() && !edges.empty() && edge_count<250000) {
+        std::map<string,unsigned> depth{{seed,0}},incoming;
+        std::deque<string> frontier{seed};
+        while (!frontier.empty()) {
+            auto source=frontier.front();
+            frontier.pop_front();
+            for (const auto& dest:edges[source]) {
+                ++incoming[dest];
+                if (depth.emplace(dest,depth.at(source)+1).second) frontier.push_back(dest);
+            }
+        }
+        for (auto& page:report.pages) {
+            const auto address=page["url"].asString();
+            if (!depth.contains(address)) continue;
+            page["link_depth"]=depth.at(address);
+            page["linking_pages"]=incoming[address];
+        }
+    }
     result["attempted"] = attempted;
     result["remaining"] = static_cast<Json::UInt64>(queue.size());
     result["crawl_complete"] = options.crawl_limit && queue.empty() && !uncertain;
@@ -340,4 +364,46 @@ void advanced_audit(const Options& options, const Url& root, const std::set<stri
     if (!options.gsc_property.empty() || !options.gsc_file.empty() || !options.verified_log_file.empty())
         options.step("evidence");
     reconcile_search_evidence(options, root, report);
+}
+
+void check_retired_assets(const Options& options,const Value& previous,Report& report) {
+    const auto root=parse_url(report.target);
+    if (!root || previous["target"]!=report.target || !previous["browser_pages"].isArray())
+        throw std::runtime_error("Retired asset checks require a matching browser baseline");
+    std::set<string> seen;
+    for (const auto& page:report.browsers)
+        for (const auto& asset:page["quality"]["cache"]["assets"]) seen.insert(asset["url"].asString());
+    std::vector<Url> batch;
+    for (const auto& page:previous["browser_pages"]) {
+        for (const auto& asset:page["quality"]["cache"]["assets"]) {
+            if (batch.size()==24) break;
+            if (!asset["immutable"].asBool() || !asset["body_fingerprint"].isString()) continue;
+            const auto url=parse_url(asset["url"].asString());
+            if (!url || url->origin!=root->origin || url->fragment || !url->query.empty() ||
+                !(url->path.ends_with(".js") || url->path.ends_with(".mjs") || url->path.ends_with(".css")) ||
+                !seen.insert(url->absolute).second) continue;
+            batch.push_back(*url);
+        }
+        if (batch.size()==24) break;
+    }
+    if (batch.empty()) return;
+    options.step("retired");
+    const auto responses=fetch_batch(batch,{root->origin},options.timeout,8192,options.jobs,false);
+    for (size_t i=0;i<responses.size();++i) {
+        const auto& r=responses[i];
+        const bool html=r.status==200 && lower(r.header("content-type")).starts_with("text/html");
+        if (r.status==404 || r.status==410 || html) {
+            Value evidence;
+            evidence["status"]=static_cast<int>(r.status);
+            evidence["content_type"]=r.header("content-type");
+            report.add("warning","cache.previous_asset_missing",batch[i].absolute,
+                "A script or stylesheet referenced by the previous build is no longer available.",{},0,
+                "Keep previous fingerprinted files available for open tabs. Test lazy navigation across deployments.",evidence);
+        } else if (!r.error.empty() || r.status>=400) {
+            report.complete=false;
+            report.incomplete_urls.insert(batch[i].absolute);
+            report.add("info","cache.previous_asset_unverified",batch[i].absolute,
+                "The previous asset could not be verified.",{},0,"Check the deployment archive and retry.",response_evidence(r));
+        }
+    }
 }

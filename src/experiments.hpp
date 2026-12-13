@@ -13,8 +13,9 @@ inline constexpr auto snapshot=R"JS((()=>{
  const tests=[];
  const add=(name,kind,target='')=>tests.push({name,kind,target});
  const safe=u=>/^https?:/.test(u)&&u.length<2048&&!/[?#]/.test(u)&&!new URL(u).username&&!new URL(u).password;
- const script=[...document.scripts].find(s=>safe(s.src)&&new URL(s.src).origin!==location.origin&&entries.some(e=>e.name===s.src));
- if(script) add('Block one external script','script',script.src);
+ const scripts=[...document.scripts].filter(s=>safe(s.src)&&new URL(s.src).origin!==location.origin&&entries.some(e=>e.name===s.src));
+ const external=[...new Set(scripts.map(s=>s.src))].slice(0,3);
+ if(external.length)add('Block external script','script',external[0]);
  if(safe(v?.lcp_url||'') && new URL(v.lcp_url).origin===location.origin &&
     ![...document.querySelectorAll('link[rel~=preload]')].some(l=>l.href===v.lcp_url) &&
     [...document.images].some(i=>i.currentSrc===v.lcp_url&&!i.crossOrigin))
@@ -70,6 +71,21 @@ inline constexpr auto snapshot=R"JS((()=>{
  const tasks=(v?.frames||[]).flatMap(f=>(f.scripts||[]).slice(0,12).map(s=>({
    file:(s.sourceURL||'').split(/[?#]/)[0].slice(0,300),function:(s.sourceFunctionName||'anonymous').slice(0,80),
    duration:Math.round(s.duration),layout:Math.round(s.forcedStyleAndLayoutDuration||0)})));
+ for(const src of external.slice(1))add('Block external script','script',src);
+ const tracking=external.filter(src=>/(^|\.)(googletagmanager\.com|google-analytics\.com|doubleclick\.net|cloudflareinsights\.com|connect\.facebook\.net)$/.test(new URL(src).hostname));
+ if(tracking.length>1)tests.push({name:'Block observed analytics scripts',kind:'analytics',targets:tracking});
+ if(external.length)add('Delay external script by 5 seconds','delay',external[0]);
+ const fontHint=[...document.querySelectorAll('link[rel~=preload][as=font]')].find(l=>safe(l.href)&&
+   entries.some(e=>e.name===l.href&&e.initiatorType==='link')&&!entries.some(e=>e.name===l.href&&e.initiatorType==='css'));
+ if(fontHint)add('Test without a font preload','font_hint',fontHint.href);
+ if(document.querySelector('[data-site-audit-prune][hidden]'))add('Remove marked hidden DOM','prune');
+ if(fonts.some(f=>f.status==='loaded'))add('Use system fonts','system');
+ if([...document.images].some(i=>i.loading!=='lazy'&&i.getBoundingClientRect().top>innerHeight))add('Defer offscreen images','lazy');
+ if(v?.lcp_url&&safe(v.lcp_url)&&[...document.images].some(i=>i.currentSrc===v.lcp_url&&i.fetchPriority!=='high'))
+   add('Prioritize the LCP image','priority',v.lcp_url);
+ if(document.querySelector('link[rel~=prefetch]'))add('Remove prefetch hints','prefetch');
+ if(document.querySelectorAll('main > section, main > article').length>3)add('Skip offscreen rendering','visibility');
+
  return {requests:list,tests,effects,images,tasks,fonts,dynamic,near_colors,near_spacing,obscured,shifts:v?.shifts||[]};
 })())JS";
 
@@ -80,7 +96,30 @@ inline constexpr auto install=R"JS(((kind,target)=>{
  const done=()=>{globalThis.__trialApplied=true;observer.disconnect()};
  const observer=new MutationObserver(()=>{
    if(!document.head)return;
-   if(kind==='preload'){
+   if(kind==='prune'){
+     for(const el of document.querySelectorAll('[data-site-audit-prune][hidden]')){
+       if(el===document.documentElement||el===document.body||el===document.head)continue;
+       el.remove();globalThis.__trialApplied=true;
+     }
+   }else if(kind==='font_hint'){
+     const hint=[...document.querySelectorAll('link[rel~=preload][as=font]')].find(el=>el.href===target);
+     if(!hint)return;
+     hint.remove();done();
+   }else if(kind==='priority'){
+     const img=[...document.images].find(i=>i.src===target||i.currentSrc===target);
+     if(!img||img.complete)return;
+     img.fetchPriority='high';done();
+   }else if(kind==='lazy'||kind==='prefetch'){
+     const nodes=document.querySelectorAll(kind==='lazy'?'img:not([loading=lazy])':'link[rel~=prefetch]');
+     for(const el of nodes){
+       if(kind==='lazy'){
+         if(el.complete||el.getBoundingClientRect().top<=innerHeight)continue;
+         el.loading='lazy';
+       }else el.remove();
+       globalThis.__trialApplied=true;
+     }
+     if(document.readyState!=='loading')observer.disconnect();
+   }else if(kind==='preload'){
      const link=document.createElement('link');
      link.rel='preload';link.as='image';link.href=target;
      document.head.prepend(link);done();
@@ -96,7 +135,9 @@ inline constexpr auto install=R"JS(((kind,target)=>{
      el.style.setProperty('background-image','none','important');done();
    }else{
      const style=document.createElement('style');
-     style.textContent='*,*::before,*::after{'+(kind==='motion'?'animation:none!important;transition:none!important':'backdrop-filter:none!important')+'}';
+     style.textContent=kind==='system'?'*{font-family:system-ui!important}':
+       kind==='visibility'?'main > section,main > article{content-visibility:auto!important;contain-intrinsic-size:auto 480px}':
+       '*,*::before,*::after{'+(kind==='motion'?'animation:none!important;transition:none!important':'backdrop-filter:none!important')+'}';
      document.head.append(style);
      observer.disconnect();
      globalThis.__trialApplied=!!style.sheet;
@@ -107,7 +148,9 @@ inline constexpr auto install=R"JS(((kind,target)=>{
 
 inline constexpr auto health=R"JS((()=>{
  const body=document.body;
- return {path:location.origin+location.pathname,applied:!!globalThis.__trialApplied,
+ const checks=[...document.querySelectorAll('[data-site-audit-required]')].slice(0,40);
+ const ready=checks.filter(el=>el.getClientRects().length&&getComputedStyle(el).visibility==='visible'&&!el.closest('[inert],[disabled]')).length;
+ return {ready,transfer_bytes:performance.getEntriesByType('resource').reduce((n,e)=>n+e.transferSize,0),path:location.origin+location.pathname,applied:!!globalThis.__trialApplied,
    content:body?.innerText.trim().length||0,controls:document.querySelectorAll('button,input,select,a[href]').length,
    broken:[...document.images].filter(el=>el.complete&&el.currentSrc&&!el.naturalWidth).length,
    overflow:document.documentElement.scrollWidth>innerWidth+4};
@@ -116,20 +159,20 @@ inline constexpr auto health=R"JS((()=>{
 inline Value summarize(const Value& test,const Value& pairs) {
     auto result=test;
     result["pairs"]=pairs;
-    bool valid=pairs.size()==3, risk=false;
+    bool valid=pairs.size()==3 || pairs.size()==5, risk=false;
     for (const auto& pair:pairs) {
         const auto& a=pair["control"];
         const auto& b=pair["variant"];
         valid &= b["applied"].asBool() && a["path"]==b["path"] && a["path"].isString() &&
                  !a["failed"].asBool() && !b["failed"].asBool();
-        risk |= b["content"].asDouble()<a["content"].asDouble()*.95 ||
+        risk |= b["ready"].asUInt()<a["ready"].asUInt() || b["content"].asDouble()<a["content"].asDouble()*.95 ||
             b["controls"].asUInt()<a["controls"].asUInt() || b["broken"].asUInt()>a["broken"].asUInt() ||
             b["errors"].asUInt()>a["errors"].asUInt() || (b["overflow"].asBool()&&!a["overflow"].asBool()) ||
             (a["cls"].isNumeric()&&b["cls"].isNumeric()&&b["cls"].asDouble()>a["cls"].asDouble()+.02);
     }
     result["risk"]=risk;
     if (!valid) {result["status"]="Inconclusive"; return result;}
-    for (auto key:{"lcp_ms","blocking_ms","cls","ttfb_ms"}) {
+    for (auto key:{"lcp_ms","blocking_ms","cls","ttfb_ms","transfer_bytes"}) {
         std::vector<double> controls,variants,deltas;
         for (const auto& pair:pairs) {
             const auto& a=pair["control"][key];
@@ -138,10 +181,10 @@ inline Value summarize(const Value& test,const Value& pairs) {
             controls.push_back(a.asDouble());variants.push_back(b.asDouble());
             deltas.push_back(a.asDouble()-b.asDouble());
         }
-        if (deltas.size()!=3) continue;
+        if (deltas.size()!=pairs.size()) continue;
         for (auto* values:{&controls,&variants,&deltas}) std::ranges::sort(*values);
         auto& m=result["metrics"][key];
-        m["control"]=controls[1];m["variant"]=variants[1];m["paired_saving"]=deltas[1];
+        m["control"]=controls[pairs.size()/2];m["variant"]=variants[pairs.size()/2];m["paired_saving"]=deltas[pairs.size()/2];
         m["min"]=deltas.front();m["max"]=deltas.back();
     }
     const auto& lcp=std::as_const(result)["metrics"]["lcp_ms"];
@@ -149,5 +192,13 @@ inline Value summarize(const Value& test,const Value& pairs) {
     result["status"]=risk?"Check for breakage":!lcp["control"].isNumeric()?"LCP unavailable":
         lcp["min"].asDouble()>margin?"Faster in all pairs":lcp["max"].asDouble() < -margin?"Slower in all pairs":"No clear LCP change";
     return result;
+}
+
+inline bool noisy(const Value& test,const Value& pairs) {
+    const auto summary=summarize(test,pairs);
+    const auto& timing=summary["metrics"]["lcp_ms"];
+    if (summary["risk"].asBool() || !timing["min"].isNumeric()) return false;
+    const auto margin=std::max(80.,timing["control"].asDouble()*.1);
+    return timing["min"].asDouble() < -margin && timing["max"].asDouble() > margin;
 }
 }

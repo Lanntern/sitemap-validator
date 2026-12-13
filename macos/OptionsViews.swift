@@ -20,6 +20,17 @@ struct AuditOptionsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if options.mode.supportsBrowser {
+                if let rule = options.focusedRule {
+                    LabeledContent("Retest") {
+                        Text(rule).font(.body.monospaced())
+                        Button("Clear") {
+                            options.focusedRule = nil
+                            options.changedRoutes = nil
+                        }
+                    }
+                    TextField("Affected pages", text: value($options.changedRoutes), axis: .vertical)
+                        .lineLimit(1...5)
+                }
                 Toggle("Browser checks", isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
                             "Pick an installed Chromium browser in Settings.")
@@ -38,7 +49,7 @@ struct AuditOptionsView: View {
                         get: { options.experiments == true },
                         set: { options.experiments = $0 ? true : nil }
                     ))
-                    Text("Up to 36 extra visits in isolated browser sessions. Changes stay local.")
+                    Text("Up to 90 extra visits in isolated browser sessions. Changes stay local.")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("Test interactions and repeat visits", isOn: Binding(
                         get: { options.browserScenarios == true },
@@ -46,11 +57,16 @@ struct AuditOptionsView: View {
                     ))
                     .help("Scroll pages, check keyboard focus and layout, and compare cold and warm visits.")
                     if options.browserScenarios == true {
+                        Toggle("Test marked staging controls", isOn: Binding(
+                            get: { options.stagingJourneys == true },
+                            set: { options.stagingJourneys = $0 ? true : nil }
+                        ))
+                        .help("Clicks marked controls repeatedly and tests both consent choices in separate sessions. Use a disposable test site.")
                         Picker("Cold runs per page", selection: Binding(
                             get: { max(3, options.qualityRepeats ?? 3) },
                             set: { options.qualityRepeats = $0 }
                         )) {
-                            ForEach(3...5, id: \.self) { Text(String($0)).tag($0) }
+                            ForEach(3...9, id: \.self) { Text(String($0)).tag($0) }
                         }
                     }
                     Picker("Date format", selection: Binding(
@@ -138,8 +154,10 @@ struct AuditOptionsView: View {
                             LabeledContent("Page limit", value: options.pageBudget.formatted())
                         }
                     }
-                    TextField("Changed routes", text: value($options.changedRoutes), axis: .vertical)
-                        .lineLimit(1...4)
+                    if options.focusedRule == nil {
+                        TextField("Changed routes", text: value($options.changedRoutes), axis: .vertical)
+                            .lineLimit(1...4)
+                    }
                     TextField("Preview origins", text: $options.previewOrigins, axis: .vertical).lineLimit(1...4)
                     fileRow("Source map", $options.sourceMap, types: [.json])
                     fileRow("Source repository", $options.sourceRepository, folders: true)

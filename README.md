@@ -56,7 +56,7 @@ Missing `lastmod` is informational. A valid date can still be inaccurate. Unifor
 
 The XML viewer check records console evidence when an inline-style CSP violation occurs on XML. It keeps this finding separate from XML protocol validity. Chrome behavior can vary by version and response headers.
 
-The first version uses targeted protocol and extension checks. It has no full XSD validator, RSS/Atom reader, search engine index-status check, or Lighthouse scoring. Browser checks observe page load and a configurable wait. They do not drive user interactions.
+The first version uses targeted protocol and extension checks. It has no full XSD validator, RSS/Atom reader, search engine index-status check, or Lighthouse scoring. Basic browser checks observe page load and a configurable wait. Deep checks can activate controls.
 
 Protocol references are the [Sitemaps protocol](https://www.sitemaps.org/protocol.html), [Google sitemap guidance](https://developers.google.com/search/docs/crawling-indexing/sitemaps/build-sitemap), [Google robots.txt rules](https://developers.google.com/crawling/docs/robots-txt/robots-txt-spec), the [llms.txt proposal](https://llmstxt.org/), and the [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/).
 
@@ -297,7 +297,7 @@ In the macOS scan options enable strict browser quality and **Test optimizations
 site-audit https://example.org --browser chromium --browser-url / --experiments --html lab.html --json run.json
 ```
 
-The first selected browser page gets up to six experiments. Discovery looks for an external script, a same-origin LCP image, a blocking stylesheet, CSS motion, backdrop blur and a large background with an element ID. URLs with query strings are excluded from network changes. Each change runs alone with three pairs in fresh disposable contexts. The order alternates. The original scan remains the source of scores. Each extra visit waits the configured browser wait plus 350 ms after load. The script trial blocks one URL through Chromium. Other variants use isolated document-start scripts. Parser prefetch, CSP, caching upstream and delayed content can affect these results.
+The first selected browser page has a budget of 90 additional visits. Trials include blocking up to three external scripts separately, delaying one by five seconds, prioritizing the LCP image, deferring offscreen images, removing prefetch hints, switching to system fonts, skipping offscreen rendering, and testing stylesheet, animation, blur and background costs. URLs with query strings are excluded from network changes. Each change runs alone with three pairs (five for divergent LCP results when budget permits) in fresh disposable contexts. The order alternates. The original scan remains the source of scores. Each extra visit waits the configured browser wait plus 350 ms after load. The script trial blocks one URL through Chromium. Other variants use isolated document-start scripts. Parser prefetch, CSP, caching upstream and delayed content can affect these results.
 
 LCP gets a direction only if every paired difference exceeds both 50 ms and 5% of the original median in the same direction. Ranges show observed differences, not statistical confidence intervals. Check screenshots and functionality even if all pairs agree. Trials can hide content or remove features. The risk flag uses text length, controls, broken images, overflow, CLS and runtime errors. Pixel differences are calculated locally when you open the comparison. Baseline comparisons exclude small time, timer and data-audit-ignore regions at current coordinates. Reports can include visible page content. Review before sharing.
 
@@ -326,3 +326,23 @@ site-audit report current.json --baseline previous.json --field-samples visits.j
 The input is a JSON array, for example [{"url":"https://example.org/","lcp_ms":1560,"inp_ms":92,"cls":0.012}]. Use one observation per visit. Exact browser page URLs are matched. The report shows the nearest-rank 75th percentile and count for each metric, including optional ttfb_ms. These samples do not affect lab scores. No tracking script is installed.
 
 Deep comparisons can include a 375 px viewport and the alternate color scheme when axe runs. The control heatmap overlays slow-profile medians at their initial positions. Only initial viewport controls have markers. Similar colors and spacing are design review hints.
+
+### Targeted diagnostics
+
+`site-audit https://example.org --changed-only --changed /docs/ --browser chromium --browser-url /docs/ --deep --retest performance.scroll_stalls --json -`
+
+`--retest` limits reported findings and failure evaluation. The scanner still runs the configured checks and preserves errors on incomplete scans. Use a valid rule from an earlier report. An empty selection does not prove a check was applicable. Use `--changed-only` for the HTTP sample and `--browser-url` for browser routes. Avoid using focused reports as full baselines.
+
+Deep scans collect scroll frame intervals, storage counts and usage estimates, text-spacing overflow, responsive image choices, anchor offsets and live region overlap. Near-duplicate comparisons sample five-word sequences from main content. These are review signals. A cached image can exceed its slot, and a screen reader may suppress duplicate announcements. Cold runs accept 3 to 9 samples. With at least six samples the report shows an order-statistic interval for the median assuming independent, identically distributed measurements. Runs on the same host can be correlated.
+
+The comparison report checks changes to initial origins, fingerprints of sampled immutable assets and sitemap dates. A complete crawl without checkpoint reuse also records shortest observed link depths and inbound source counts. Reports remember severity and category filters per origin where local storage is available. Use J and K to review visible issues and Copy task for a single finding.
+
+Use `--check-retired --baseline previous.json --deep` with a browser to check up to 24 previously fingerprinted, immutable scripts and stylesheets from the audited origin. This makes additional GET requests. It excludes query strings. Missing files and HTML fallback responses can break older tabs. This is a compatibility check, not a replay of an actual deployment.
+
+### Disposable staging sites only
+
+`--journeys` or **Test marked staging controls** activates marked controls on the first browser URL in separate fresh browser contexts. This can send real requests. Never enable on a live site. Use visible `button type="button"` elements outside forms. Add `data-site-audit-toggle` to a reversible button with `aria-expanded="false"` for an early click, twenty cycles and two rapid activations. Use `data-site-audit-accept` and `data-site-audit-reject` for consent controls. Tests compare observed request hosts and whether the control reappears after a reload. No legal inference is made. For search, mark a standalone search field with `data-site-audit-search` and its result container with `data-site-audit-results`. Set `data-query` to the query actually displayed to check stale results. The probe types two queries and clears the input.
+
+The marked search test holds the first same-origin GET with a query parameter equal to `audit` while the second request runs. Check `earlier_request_held` before attributing a mismatch to request ordering. Add `data-site-audit-transition` to a marked toggle for three normal versus suppressed view-transition animation pairs when Chromium exposes the animations. Use `data-site-audit-required` for visible controls that should survive optimization trials. Mark a disposable hidden subtree with `data-site-audit-prune` to test removing it during load. Never use these hooks to submit forms. The optional hidden-tab sample runs only when the browser confirms the tab became hidden.
+
+On macOS, **Prepare retest** opens a draft for eligible page findings affecting up to 20 same-origin URLs. Review the selected pages and options before scanning. The draft omits file paths, staging journeys, cloud services and credentials. Chaining comparable JSON baselines tracks first appearance and returns for up to 20,000 distinct finding identities. A gap does not prove a fix.

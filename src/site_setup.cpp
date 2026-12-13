@@ -142,6 +142,11 @@ void audit_site_setup(const Options& options, const Url& url, const std::set<str
     const auto social = member(meta, "og:image").empty() ? member(meta, "twitter:image") : member(meta, "og:image");
     setup["social_preview"]["title_declared"] = !member(meta, "og:title").empty() || !member(meta, "twitter:title").empty();
     setup["social_preview"]["description_declared"] = !member(meta, "og:description").empty() || !member(meta, "twitter:description").empty();
+    for (const string property:{"title","description"}) {
+        const auto text=member(meta,("og:"+property).c_str());
+        const auto chosen=text.empty()?member(meta,("twitter:"+property).c_str()):text;
+        if (!chosen.empty() && chosen.size()<=1024) setup["social_preview"][property]=chosen;
+    }
     setup["social_preview"]["image_declared"] = !social.empty();
     setup["viewport_declared"] = !member(meta, "viewport").empty();
     setup["description_declared"] = !member(meta, "description").empty();

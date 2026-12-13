@@ -246,7 +246,8 @@ inline constexpr auto finish = R"JS((async()=>{
  const r=t.getBoundingClientRect(), events=siteAudit.events.slice(p.events);
  const resources=performance.getEntriesByType('resource').filter(e=>e.startTime>=p.start);
  const hints=new Set([...document.querySelectorAll('link[rel~=prefetch]')].map(e=>e.href));
- const result={new_requests:resources.length, matching_prefetch:resources.some(e=>hints.has(e.name)),
+ const longest=events.reduce((a,b)=>a&&a.duration_ms>=b.duration_ms?a:b,null);
+ const result={event_breakdown:longest||undefined,new_requests:resources.length, matching_prefetch:resources.some(e=>hints.has(e.name)),
    content_prebuilt:p.before>0, already_visible:p.wasOpen, open_ms:p.wasOpen?null:opened, visible:!!visible(),clipped:!!visible() && !p.tab && !t.matches('details') &&
    (r.left<0||r.right>innerWidth+1||r.top<0||r.bottom>innerHeight+1),
    longest_event_ms:events.length?Math.max(...events.map(x=>x.duration_ms)):null,
@@ -282,7 +283,17 @@ inline constexpr auto compare = R"JS((source=>{
  }
  const [before,after]=reviewState.font;
  const fcp=performance.getEntriesByName('first-contentful-paint')[0]?.startTime;
+ const normalize=el=>{
+   try{
+     const u=new URL(el.getAttribute('href'),document.baseURI);
+     return u.origin===location.origin&&!u.search&&!u.hash?u.pathname:null;
+   }catch{return null}
+ };
+ const raw=new Set([...template.content.querySelectorAll('a[href]')].slice(0,2000).map(normalize));
+ const only=[...new Set([...document.querySelectorAll('a[href]')].slice(0,1500).map(normalize)
+   .filter(path=>path&&path.length<300&&!raw.has(path)))].slice(0,12);
  const render={changes,layout_shifts:reviewState.shifts,font_samples:reviewState.font};
+ if(only.length&&raw.size<2000)render.rendered_only_paths=only;
  if(before && after && !before.ready && after.ready && fcp) {
    if(fcp<after.at_ms && before.text_width!==after.text_width) render.font_signal='Possible fallback font swap after first paint';
    if(fcp>=after.at_ms && after.at_ms-before.at_ms>100) render.font_signal='Possible text blocking until font load';

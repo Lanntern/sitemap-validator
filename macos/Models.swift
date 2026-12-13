@@ -33,6 +33,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var strictQuality: Bool? = nil
     var experiments: Bool? = nil
     var browserScenarios: Bool? = nil
+    var stagingJourneys: Bool? = nil
     var qualityRepeats: Int? = nil
     var qualityPages: Int? = nil
     var cruxFieldData: Bool? = nil
@@ -56,6 +57,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var crawlerAgents = ""
     var llmsURLs = ""
     var previewOrigins = ""
+    var focusedRule: String?
     var changedRoutes: String?
     var sourceMap: String?
     var sourceRepository: String?
@@ -100,7 +102,8 @@ struct ScanOptions: Codable, Equatable, Sendable {
                 if experiments == true { result += ["--experiments"] }
                 if let qualityPages { result += ["--quality-pages", String(max(1, min(qualityPages, 20)))] }
                 if browserScenarios == true {
-                    result += ["--deep", "--repeat", String(max(3, min(qualityRepeats ?? 3, 5)))]
+                    result += ["--deep", "--repeat", String(max(3, min(qualityRepeats ?? 3, 9)))]
+                    if stagingJourneys == true { result += ["--journeys"] }
                     if cruxFieldData == true { result += ["--crux"] }
                     appendLines(webDrivers ?? "", as: "--webdriver", to: &result)
                 } else {
@@ -120,6 +123,13 @@ struct ScanOptions: Codable, Equatable, Sendable {
             if followLinks { result += ["--crawl", String(max(1, min(crawlBudget, 250_000)))] }
             if limitPages { result += ["--max-pages", String(max(1, min(pageBudget, 250_000)))] }
             appendLines(changedRoutes ?? "", as: "--changed", to: &result)
+            if let focusedRule, !focusedRule.isEmpty {
+                guard let changedRoutes, !changedRoutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw AppError.invalidAddress
+                }
+                result += ["--changed-only", "--retest", focusedRule]
+                if browser || strictQuality == true { appendLines(changedRoutes, as: "--browser-url", to: &result) }
+            }
             if let sourceMap, !sourceMap.isEmpty {
                 result += ["--source-map", sourceMap, "--source-repo",
                            sourceRepository ?? URL(fileURLWithPath: sourceMap).deletingLastPathComponent().path]
