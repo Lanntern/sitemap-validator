@@ -187,8 +187,28 @@ void report_url(std::ostream& out, std::string_view url, const string& origin = 
     else out << "<code>" << escape(text) << "</code>";
 }
 
+void cache_tags(std::ostream& out, const string& header) {
+    bool quoted = false;
+    size_t start = 0;
+    out << "<div class=directives>";
+    for (size_t i = 0; i <= header.size(); ++i) {
+        if (i < header.size()) {
+            if (quoted && header[i] == '\\') { if (i + 1 < header.size()) ++i; continue; }
+            if (header[i] == '"') quoted = !quoted;
+            if (header[i] != ',' || quoted) continue;
+        }
+        const auto token = trim(std::string_view(header).substr(start, i - start));
+        if (!token.empty()) out << "<span class=badge>" << escape(token) << "</span>";
+        start = i + 1;
+    }
+    if (header.empty()) out << "—";
+    out << "</div>";
+}
+
 string evidence_label(const string& key) {
     static const std::map<string, string> labels{
+        {"paint", "Largest contentful paint"}, {"server_ms", "First byte (ms)"},
+        {"delay_ms", "Request delay (ms)"}, {"load_ms", "Resource load (ms)"}, {"render_ms", "Render delay (ms)"},
         {"attempted", "URLs checked"}, {"crawl_complete", "Crawl status"}, {"expected_urls", "URLs expected"},
         {"reached_urls", "URLs reached"}, {"remaining", "URLs remaining"}, {"url", "URL"},
         {"help_url", "Rule guidance"}, {"id", "Rule"}, {"html", "Element HTML"}, {"nodes", "Affected elements"},
@@ -221,6 +241,46 @@ string evidence_label(const string& key) {
     return label;
 }
 
+void css_scales(std::ostream& out, const Value& scales, const string& origin) {
+    out << "<div class=table-scroll><table class=scales><caption>CSS values by property</caption>"
+           "<thead><tr><th>Property</th><th>Distinct</th><th>Values by usage</th></tr></thead><tbody>";
+    auto names = scales.getMemberNames();
+    auto count = [&](const string& name) {
+        const auto& scale = scales[name];
+        return scale.isObject() && scale["distinct"].isUInt() ? scale["distinct"].asUInt() : 0u;
+    };
+    std::stable_sort(names.begin(), names.end(), [&](const auto& a, const auto& b) { return count(a) > count(b); });
+    for (const auto& name : names) {
+        if (!scales[name].isObject()) continue;
+        out << "<tr><th scope=row><code>" << escape(name) << "</code></th><td>" << count(name) << "</td><td>";
+        const auto& values = scales[name]["values"];
+        if (values.isArray()) for (const auto& row : values) {
+            if (!row.isObject() || !row["value"].isString()) continue;
+            const auto token = row["value"].asString();
+            const auto& examples = row["examples"];
+            const bool expand = examples.isArray() && !examples.empty();
+            if (expand) out << "<details><summary>";
+            if (name.ends_with("color")) out << "<i class=swatch hidden aria-hidden=true></i>";
+            out << "<code>" << escape(token) << "</code>";
+            if (row["declarations"].isUInt()) out << " <small>×" << row["declarations"].asUInt() << "</small>";
+            if (!expand) { out << "<br>"; continue; }
+            out << "</summary>";
+            for (const auto& example : examples) {
+                if (!example.isObject()) continue;
+                out << "<div>";
+                if (example["selector"].isString()) out << "<code>" << escape(example["selector"].asString()) << "</code> ";
+                if (example["url"].isString()) report_url(out, example["url"].asString(), origin);
+                if (example["context"].isString()) out << " " << escape(example["context"].asString());
+                out << "</div>";
+            }
+            out << "</details>";
+        }
+        if (values.isArray() && count(name) > values.size()) out << "<small>Showing the " << values.size() << " most used</small>";
+        out << "</td></tr>";
+    }
+    out << "</tbody></table></div>";
+}
+
 void readable_evidence(std::ostream& out, const Value& value, const string& origin,
                        std::string_view key = {}, unsigned depth = 0) {
     if (depth >= 12) { out << "More detail in the portable report"; return; }
@@ -228,6 +288,7 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
         out << "<dl class=evidence-fields>";
         for (const auto& name : value.getMemberNames()) {
             const auto& child = value[name];
+            if (name == "scales" && child.isObject()) continue;
             if (name == "status" && (child == "measured" || child == "parsed" || child == "verified" || child == "complete")) continue;
             if (child.isNull() || ((child.isArray() || child.isObject()) && child.empty()) ||
                 (child.isString() && child.asString().empty())) continue;
@@ -236,6 +297,7 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
             out << "</dd>";
         }
         out << "</dl>";
+        if (value["scales"].isObject() && !value["scales"].empty()) css_scales(out, value["scales"], origin);
     } else if (value.isArray()) {
         if (value.empty()) { out << "None"; return; }
         out << "<ul class=evidence-items>";
@@ -250,7 +312,8 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
         else out << (value.asBool() ? "Yes" : "No");
     } else if (value.isString()) {
         const auto raw = value.asString();
-        if (key.ends_with("_jpeg")) {
+        if (key == "cache-control") cache_tags(out, raw);
+        else if (key.ends_with("_jpeg")) {
             if (raw.size() <= 180'000 && raw.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == string::npos)
                 out << "<img loading=lazy alt=\"" << escape(evidence_label(string(key)))
                     << "\" style=\"max-width:100%;height:auto\" src=\"data:image/jpeg;base64," << raw << "\">";
@@ -448,7 +511,11 @@ body{max-width:76rem;margin:3rem auto;padding:0 1.25rem}
 h1{font-size:2.8rem;letter-spacing:-.05em;margin-bottom:0}
 h2{margin-top:2rem} code,td,summary{overflow-wrap:anywhere}
 table{width:100%;border-collapse:collapse;text-align:left}
-.table-scroll{overflow:auto}
+.table-scroll{overflow:auto;max-height:65vh;scroll-padding-top:4rem}
+.table-scroll thead th{position:sticky;top:0;z-index:1;background:Canvas;box-shadow:0 1px var(--line)}
+.directives{display:flex;flex-wrap:wrap;gap:.3rem;min-width:9rem}
+.directives .badge{max-width:100%;box-sizing:border-box}
+@media print{.table-scroll{max-height:none;overflow:visible}.table-scroll thead th{position:static}}
 .filters{display:flex;flex-wrap:wrap;gap:.45rem;align-items:end}
 .filters label{min-width:0}
 .filters input,.filters select{box-sizing:border-box;max-width:min(100%,36rem)}
@@ -575,6 +642,20 @@ html{scroll-padding-top:3.5rem}
 .metrics small,.metrics b{display:inline-block;margin-left:.7rem}
 @media(max-width:42rem){.metrics,.priority{grid-template-columns:1fr}.priority>span:last-child{text-align:left}}
 @media print{.report-nav,.priority{display:none}}
+.waterfall>div{display:grid;grid-template-columns:8em 1fr auto;align-items:center;gap:.6em;margin-top:.5em;font-variant-numeric:tabular-nums}
+.waterfall>div>span:nth-child(2){background:var(--wash);overflow:hidden}
+.waterfall i{display:block;height:.65rem;background:var(--link);border-radius:.3rem}
+.waterfall code{overflow-wrap:anywhere}
+a.score-link{text-decoration:underline;text-underline-offset:.2em;text-decoration-color:var(--line)}
+a.score-link:hover,a.score-link:focus-visible{text-decoration-color:currentColor}
+@media(max-width:30rem){.waterfall>div{grid-template-columns:1fr auto}.waterfall>div>span:nth-child(2){grid-row:2;grid-column:1/-1}}
+.scales caption{text-align:left;font-weight:600;padding-block:.5rem}
+.scales td,.scales th{vertical-align:top}
+.scales details{margin:0;padding:0;border:none}
+.scales summary{padding:.3rem 0;font-weight:400}
+.scales small{font-variant-numeric:tabular-nums;color:GrayText}
+.scales details>div{padding:.3rem .8rem;background:var(--wash);overflow-wrap:anywhere}
+.swatch{display:inline-block;width:1em;height:1em;border:1px solid var(--line);border-radius:.3em;vertical-align:middle;margin-right:.4em}
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
         << escape(report.target) << "</code></p><p><span class=badge>" << report.discovered << " unique URLs</span> <span class=badge>"
@@ -588,6 +669,13 @@ Copy Findings for Agent</button> <span id=copy-status role=status></span></p><te
 aria-label="Findings for an agent">)HTML" << escape(agent_findings(report)) << R"HTML(</textarea>
 <script nonce=")HTML" << nonce << R"HTML(">
 document.addEventListener('DOMContentLoaded', () => {
+    for (const chip of document.querySelectorAll('.swatch')) {
+        const color = chip.nextElementSibling.textContent;
+        if (/^(?:#[a-f0-9]{3,8}|[a-z]+|(?:rgb|hsl)a?\([0-9.,% /]+\))$/i.test(color) && CSS.supports('color', color)) {
+            chip.style.backgroundColor = color;
+            chip.hidden = false;
+        }
+    }
     const nav = document.createElement('nav');
     nav.className = 'report-nav';
     nav.setAttribute('aria-label', 'Report sections');
@@ -841,6 +929,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         }
         out << "</tbody></table></div></section>";
     }
+    size_t preview_budget = 8 * 1024 * 1024;
     bool quality_visible = false;
     browser_index = 0;
     for (const auto& page : report.browsers) {
@@ -851,6 +940,20 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             out << "<h2 id=lab>Page details</h2>";
             quality_visible = true;
         }
+        const auto asset_link = [&](const string& url) {
+            const auto& previews = page["image_previews"];
+            string data;
+            if (previews.isObject() && previews[url].isString()) data = previews[url].asString();
+            const bool show = !data.empty() && data.size() <= 32768 && data.size() <= preview_budget &&
+                data.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == string::npos;
+            if (show) {
+                preview_budget -= data.size();
+                out << "<div class=asset-link><img width=40 height=40 alt='' loading=lazy decoding=async src='data:image/webp;base64,"
+                    << data << "'>";
+            }
+            report_url(out, url, origin);
+            if (show) out << "</div>";
+        };
         out << "<section><h3 id=page-" << browser_index << ">";
         report_url(out, page["requested_url"].asString(), origin);
         out << "</h3><div class=page-actions>";
@@ -890,11 +993,32 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             if (loss) {
                 if (explain) out << "<b>−" << loss << " points</b>";
                 else out << "<b>Over target</b>";
-                out << "<span class=hint>" << metric.guidance << "</span>";
+                const auto& paint = timings["paint"];
+                if (std::string_view(metric.key) == "lcp_ms" && paint.isObject() && paint["guidance"].isString())
+                    out << "<span class=hint>" << escape(paint["guidance"].asString()) << "</span>";
+                else out << "<span class=hint>" << metric.guidance << "</span>";
             }
             out << "</div>";
         }
         out << "</div>";
+        const auto& paint = timings["paint"];
+        if (paint.isObject() && paint["resource"].isString() && paint["server_ms"].isNumeric()
+            && paint["delay_ms"].isNumeric() && paint["load_ms"].isNumeric() && paint["render_ms"].isNumeric()
+            && timings["lcp_ms"].isNumeric() && timings["lcp_ms"].asDouble() > 0) {
+            out << "<details class=waterfall" << (paint["guidance"].isString() ? " open" : "")
+                << "><summary>LCP breakdown</summary>";
+            report_url(out, paint["resource"].asString(), origin);
+            double offset = 0;
+            for (const auto& [key, label] : {std::pair{"server_ms", "First byte"}, {"delay_ms", "Request delay"},
+                                            {"load_ms", "Resource load"}, {"render_ms", "Render delay"}}) {
+                const double ms = paint[key].asDouble();
+                const auto width = std::clamp(ms / timings["lcp_ms"].asDouble(), 0., 1.) * 100;
+                out << "<div><span>" << label << "</span><span aria-hidden=true><i style='margin-left:"
+                    << offset << "%;width:" << width << "%'></i></span><b>" << ms << " ms</b></div>";
+                offset += width;
+            }
+            out << "</details>";
+        }
         if (explain && total > 100) out << "<small>Performance scores stop at zero.</small>";
         const auto& deep = page["deep"];
         if (!deep.isObject() && frontend.isObject()) {
@@ -930,7 +1054,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                                "<th>Warm bytes</th><th>Cold CDN status</th></tr></thead><tbody>";
                         for (const auto& asset : cache) {
                             out << "<tr><td>";
-                            report_url(out, asset["url"].asString(), origin);
+                            asset_link(asset["url"].asString());
                             out << "</td><td>" << escape(asset["delivery"].asString()) << "</td><td>"
                                 << (asset["transfer_bytes"].isNumeric() ? asset["transfer_bytes"].asString() : "Unobserved")
                                 << "</td><td>" << escape(asset["cdn_cache"].asString()) << "</td></tr>";
@@ -972,9 +1096,10 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             for (const bool show_issues : {true, false}) for (const auto& asset : assets) {
                 if (flagged(asset) != show_issues) continue;
                 out << "<tr><td>";
-                report_url(out, asset["url"].asString(), origin);
-                out << "</td><td><code>" << escape(asset["headers"]["cache-control"].asString())
-                    << "</code></td><td>";
+                asset_link(asset["url"].asString());
+                out << "</td><td>";
+                cache_tags(out, asset["headers"]["cache-control"].asString());
+                out << "</td><td>";
                 if (asset["freshness_seconds"].isNumeric()) {
                     const auto value = asset["freshness_seconds"].asUInt();
                     if (value && value % 86400 == 0) out << value / 86400 << " days";
@@ -1247,6 +1372,48 @@ if (topics.size > 1) {
     topic.parentElement.hidden = false;
     for (const [label,total] of [...topics].sort()) topic.add(new Option(label + ' (' + total + ')', label));
 }
+// Index once by the existing page membership, including shared asset findings.
+if (pages) {
+  const byId = new Map(rows.map(row => [row.element.id.slice(8), row.topic]));
+  const topicsByPage = new Map([...pages.options].slice(1).map(option =>
+    [option.value, new Set(option.dataset.ids.trim().split(' ').map(id => byId.get(id)))]));
+  const labels = ['Performance', 'Caching', 'Accessibility', 'Design and DOM'];
+  function linkScores(container, scores) {
+    const page = container.querySelector('button[data-page]')?.dataset.page;
+    const available = topicsByPage.get(page);
+    if (!available) return;
+    scores.forEach((score, i) => {
+      if (!score || !available.has(labels[i]) || !score.querySelector('svg') && !score.matches('strong')) return;
+      const link = document.createElement('a');
+      link.className = 'score-link ' + score.className;
+      link.href = '#' + new URLSearchParams({page, topic: labels[i]});
+      const value = (score.querySelector('b') || score).textContent.trim();
+      link.setAttribute('aria-label', labels[i] + ' ' + value + ', show findings');
+      if (score.matches('strong')) {
+        score.replaceWith(link);
+        link.append(score);
+      } else {
+        link.append(...score.childNodes);
+        score.replaceWith(link);
+      }
+      link.addEventListener('click', event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        search.value = severity.value = rule.value = '';
+        pages.value = page;
+        if (changed) changed.checked = false;
+        topic.value = topics.size > 1 ? labels[i] : '';
+        filter();
+        search.focus({preventScroll:true});
+        document.getElementById('all-findings').scrollIntoView();
+      });
+    });
+  }
+  for (const row of document.querySelectorAll('#matrix tbody tr'))
+    linkScores(row, labels.map((_, i) => row.cells[i+1].querySelector('strong')));
+  for (const cards of document.querySelectorAll('.score-cards'))
+    linkScores(cards.parentElement, [...cards.children]);
+}
 function restore() {
   const values = new URLSearchParams(location.hash.slice(1));
   search.value = values.get('q') || '';
@@ -1306,6 +1473,7 @@ restore();
 filter(false);
 function reveal() {
   const match = /^#(finding-\d+|all-findings)$/.exec(location.hash);
+  if (!match && location.hash.includes('=')) document.getElementById('all-findings').scrollIntoView();
   if (!match) return;
   const target = document.getElementById(match[1]);
   if (!target) return;

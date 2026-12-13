@@ -589,7 +589,7 @@ struct ReportDetail: View {
                     scanActions
                 }
             }
-            .padding(.horizontal, 20).padding(.vertical, 12)
+            .padding(.horizontal, 16).padding(.vertical, 8)
             Divider()
             if let html = activeComparison?.html ?? workspace.availableHTML(report) {
                 ReportReader(url: html)
@@ -637,12 +637,14 @@ struct ReportDetail: View {
 
     private var scanActions: some View {
         HStack(spacing: 8) {
-            compareButton.fixedSize()
+            compareButton.buttonStyle(.borderless).fixedSize()
             ScheduleMenu(schedule: workspace.savedSite(for: report)?.schedule,
                          denied: workspace.scheduledNotificationDenied) {
                 workspace.setSchedule($0, for: report)
             }
+            .menuStyle(.borderlessButton)
             .fixedSize()
+            Divider().frame(height: 18)
             Button("Run Again", systemImage: "arrow.clockwise") {
                 if let site = workspace.selectedSite { workspace.startSavedSite(site) }
                 else { workspace.rescan(report) }
@@ -655,32 +657,46 @@ struct ReportDetail: View {
     }
 
     private var overview: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(report.snapshot.target).font(.callout.weight(.medium)).textSelection(.enabled).lineLimit(1)
-            Text(report.metadata.created.formatted(date: .abbreviated, time: .shortened))
-                .font(.caption).foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                let summary = report.snapshot.summary
-                if summary.isEmpty { Label("No findings", systemImage: "checkmark.circle") }
-                Text("\(summary.pageHTTPChecks) HTTP checks")
-                    .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
-                Text("\(summary.browserChecks) browser checks")
-                    .padding(.horizontal, 6).padding(.vertical, 2).background(.quaternary, in: Capsule())
+        let summary = report.snapshot.summary
+        let route = URL(string: report.snapshot.target)?.path ?? ""
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                if activeComparison != nil {
+                    Image(systemName: "rectangle.split.2x1").accessibilityLabel("Comparison")
+                }
+                Text(report.metadata.created.formatted(date: .abbreviated, time: .shortened))
+                    .font(.headline)
+                if !route.isEmpty && route != "/" {
+                    Text(route).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            HStack(spacing: 12) {
+                Label("\(summary.pageHTTPChecks) HTTP", systemImage: "network")
+                Label("\(summary.browserChecks) browser", systemImage: "safari")
                 if !report.snapshot.coverageComplete {
                     Label("Limited coverage", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
-                        .help("Some checks could not finish. Review the findings for skipped pages and timeouts.")
+                        .help("Review skipped pages and timeouts in Findings.")
+                } else if summary.isEmpty {
+                    Label("No findings", systemImage: "checkmark.circle")
                 }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+        .help(report.snapshot.target)
+        .contextMenu {
+            Button("Copy URL") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(report.snapshot.target, forType: .string)
+            }
         }
     }
 
     private var compareButton: some View {
         Group {
             if activeComparison != nil {
-                Button("Show Current Scan", systemImage: "arrow.uturn.backward") { workspace.removeComparison() }
+                Button("Exit Comparison", systemImage: "arrow.uturn.backward") { workspace.removeComparison() }
             } else {
                 let history = workspace.previous(for: report)
                 Menu {

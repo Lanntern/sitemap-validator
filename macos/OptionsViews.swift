@@ -57,7 +57,7 @@ struct AuditOptionsView: View {
                         }
                     }
                     fileRow("Extra typo dictionary", $options.typoDictionary, types: [.plainText])
-                    Text("Spelling uses macOS dictionaries automatically.").font(.caption).foregroundStyle(.secondary)
+                    Text("Only known English misspellings are flagged by default.").font(.caption).foregroundStyle(.secondary)
                     fileRow("Editorial style", $options.copyStyle, types: [.json])
                 }
                 if (options.browser || options.strictQuality == true) && !browserAvailable {
