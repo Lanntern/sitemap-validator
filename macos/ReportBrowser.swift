@@ -98,6 +98,7 @@ struct LocalReportView: NSViewRepresentable {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.userContentController.add(context.coordinator, name: "previewImage")
+        configuration.userContentController.add(context.coordinator, name: "categoryPrefs")
         configuration.userContentController.addUserScript(WKUserScript(
             source: """
             document.documentElement.dataset.embedded = 'true';
@@ -136,6 +137,7 @@ struct LocalReportView: NSViewRepresentable {
 
     static func dismantleNSView(_ view: WKWebView, coordinator: Coordinator) {
         view.configuration.userContentController.removeScriptMessageHandler(forName: "previewImage")
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "categoryPrefs")
         view.stopLoading()
         view.navigationDelegate = nil
     }
@@ -143,7 +145,19 @@ struct LocalReportView: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.frameInfo.isMainFrame, message.webView === controls.browser,
-                  let data = message.body as? String else { return }
+                  message.webView?.url?.standardizedFileURL.path == file?.standardizedFileURL.path else { return }
+            if message.name == "categoryPrefs" {
+                guard let pair = message.body as? [String], pair.count == 2,
+                      pair[0].hasPrefix("audit.filters."), pair[0].utf8.count <= 350,
+                      pair[1].utf8.count <= 2048 else { return }
+                if pair[1].isEmpty {
+                    UserDefaults.standard.removeObject(forKey: pair[0])
+                } else {
+                    UserDefaults.standard.set(pair[1], forKey: pair[0])
+                }
+                return
+            }
+            guard let data = message.body as? String else { return }
             controls.showImage(data)
         }
 
@@ -155,6 +169,13 @@ struct LocalReportView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard controls.browser === webView else { return }
             controls.ready = true
+            let loaded = file
+            webView.evaluateJavaScript("typeof preferencesKey === 'string' ? preferencesKey : null") { [weak self, weak webView] value, _ in
+                guard let self, self.file == loaded, let key = value as? String,
+                      key.hasPrefix("audit.filters."), let saved = UserDefaults.standard.string(forKey: key) else { return }
+                webView?.callAsyncJavaScript("window.restoreAuditFilters?.(key, saved)",
+                    arguments: ["key": key, "saved": saved], in: nil, in: .page, completionHandler: nil)
+            }
             webView.evaluateJavaScript("!!document.getElementById('search')") { [weak self] value, _ in
                 self?.controls.searchable = value as? Bool == true
             }

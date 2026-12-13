@@ -154,6 +154,16 @@ void Report::compare(const Value& previous) {
                 changes["added"].append(current);
                 continue;
             }
+            if (previous["audit_profile"] == profile && current["lastmod"].isString() &&
+                !current["lastmod"].asString().empty() && current["lastmod"] == former->second["lastmod"] &&
+                previous_bodies.contains(url) && current_bodies.contains(url) &&
+                previous_bodies.at(url) != current_bodies.at(url)) {
+                Value evidence;
+                evidence["lastmod"] = current["lastmod"];
+                add("info", "lastmod.response_changed", url, "Page bytes changed while the sitemap date stayed the same.",
+                    current["sitemap"].asString(), current["line"].asUInt(),
+                    "Check the content diff. Update lastmod only for meaningful changes, excluding build IDs and dynamic values.", evidence);
+            }
             if (!current["lastmod"].isString() || !former->second["lastmod"].isString() ||
                 current["lastmod"] == former->second["lastmod"]) continue;
             changes["date_changes"] = changes["date_changes"].asUInt() + 1;
@@ -171,6 +181,22 @@ void Report::compare(const Value& previous) {
                                        previous["coverage_complete"].asBool();
     }
     const bool comparable = previous.isMember("audit_profile") && previous["audit_profile"] == profile;
+    if (comparable && previous["diagnostics"]["discovery"]["crawl_complete"].asBool() &&
+        diagnostics["discovery"]["crawl_complete"].asBool()) {
+        std::map<string,unsigned> depths;
+        for (const auto& page:previous["pages"]) if (page["link_depth"].isUInt())
+            depths[page["url"].asString()]=page["link_depth"].asUInt();
+        for (const auto& page:pages) {
+            const auto address=page["url"].asString();
+            if (!depths.contains(address) || !page["link_depth"].isUInt() || page["link_depth"].asUInt()<=depths.at(address)) continue;
+            Value info;
+            info["previous_clicks"]=depths.at(address);
+            info["current_clicks"]=page["link_depth"];
+            info["linking_pages"]=page["linking_pages"];
+            add("info","discovery.deeper",address,"The shortest observed link path grew.",{},0,
+                "Check whether a navigation link was removed. Link important destinations from a relevant hub.",info);
+        }
+    }
     const bool deep_profile = profile.isMember("deep") && profile["deep"].asBool();
     if (comparable && profile.isMember("quality") && profile["quality"].asBool() && previous["browser_pages"].isArray()) {
         std::map<string, const Value*> old_pages;
@@ -197,6 +223,13 @@ void Report::compare(const Value& previous) {
                 (*match->second)["deep"]["viewport"] != page["deep"]["viewport"]) continue;
             if ((*match->second)["conditions"]["viewport"]!=page["conditions"]["viewport"] ||
                 (*match->second)["conditions"]["scheme"]!=page["conditions"]["scheme"]) continue;
+            std::set<string> known;
+            for (const auto& cost : (*match->second)["origin_costs"]) known.insert(cost["origin"].asString());
+            if (!known.empty()) for (const auto& cost : page["origin_costs"]) {
+                if (!cost["external"].asBool() || known.contains(cost["origin"].asString())) continue;
+                add("info", "privacy.new_origin", address, "The initial load contacted a new external origin.",
+                    {}, 0, "Verify this dependency and check which data it receives before consent.", cost);
+            }
             if (page["viewport_jpeg"].isString() && (*match->second)["viewport_jpeg"].isString() &&
                 !page["viewport_jpeg"].asString().empty() && !(*match->second)["viewport_jpeg"].asString().empty())
                 baseline["previous_views"][address]=(*match->second)["viewport_jpeg"];
@@ -231,7 +264,19 @@ void Report::compare(const Value& previous) {
             }
             }
         }
+        std::map<std::pair<string,bool>,string> retired;
+        for (const auto& [address, samples] : old_assets)
+            if (samples.size()==1 && !new_assets.contains(address)) retired.emplace(*samples.begin(), address);
         for (const auto& [address, observed] : new_assets) {
+            if (observed.size()==1 && !old_assets.contains(address)) {
+                const auto old=retired.find(*observed.begin());
+                if (old!=retired.end() && !observed.begin()->first.empty()) {
+                    Value evidence;
+                    evidence["previous_url"]=old->second;
+                    add("info","cache.renamed_unchanged",address,"A new immutable URL matches a previously downloaded asset.",
+                        {},0,"Compare both files. Use a content hash to keep unchanged assets reusable across deployments.",evidence);
+                }
+            }
             const auto former = old_assets.find(address);
             if (former == old_assets.end() || former->second.size() != 1 || observed.size() != 1 ||
                 former->second.begin()->second != observed.begin()->second || former->second == observed) continue;

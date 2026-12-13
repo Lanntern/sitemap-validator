@@ -1,3 +1,4 @@
+#include "experience.hpp"
 #include "review.hpp"
 #include "experiments.hpp"
 #include "audit.hpp"
@@ -617,6 +618,16 @@ public:
                 Value evidence;
                 evidence["resource_url"] = field(response, "url");
                 evidence["status"] = status;
+                if (status>=500 && response["headers"].isObject()) {
+                    Value headers(Json::objectValue);
+                    for (const auto& name:response["headers"].getMemberNames())
+                        if (response["headers"][name].isString()) headers[lower(name)]=response["headers"][name];
+                    if (const auto ttl=error_cache_lifetime(headers);ttl && *ttl>300) {
+                        evidence["freshness_seconds"]=*ttl;
+                        report.add("warning","cache.error_lifetime",url.absolute,"A server error declares more than five minutes of freshness.",{},0,
+                            "Separate transient error caching from successful responses. Review browser and CDN error TTLs.",evidence);
+                    }
+                }
                 finding("warning", "browser.http_error", "HTTP " + std::to_string(status) + " " + field(response, "url"), evidence);
             }
             if (field(params, "type") == "Document" && (frame_id.empty() || field(params, "frameId") == frame_id)) {
@@ -667,6 +678,8 @@ public:
         const bool testing=trial.isObject();
         const auto kind=testing?field(trial,"kind"):string{};
         bool blocked=false;
+        Value deferred;
+        Clock::time_point resume=Clock::time_point::max();
         inspect_quality = options.quality && !testing;
         auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
         auto handle = [&](const Value& message) {
@@ -676,6 +689,12 @@ public:
                 const auto address = field(params["request"], "url");
                 if (testing && field(params,"resourceType")=="Script") {
                     Value reply; reply["requestId"]=params["requestId"];
+                    if (kind=="delay" && !blocked && address==field(trial,"target")) {
+                        deferred=reply;
+                        blocked=true;
+                        resume=Clock::now()+std::chrono::seconds(5);
+                        return;
+                    }
                     const bool deny=kind=="script" && address==field(trial,"target");
                     if (deny) {blocked=true;reply["errorReason"]="BlockedByClient";}
                     cdp.send(deny?"Fetch.failRequest":"Fetch.continueRequest",reply,session,deadline);
@@ -747,7 +766,12 @@ public:
             if (nav.isMember("errorText")) throw std::runtime_error(nav["errorText"].asString());
             if (!nav.isMember("loaderId") && address != url.absolute) return nav; // Same-document history changes.
             while (!loaded) {
-                auto message = cdp.receive(deadline);
+                if (resume<=Clock::now()) {
+                    cdp.send("Fetch.continueRequest",deferred,session,deadline);
+                    resume=Clock::time_point::max();
+                }
+                auto message = cdp.receive(std::min(deadline,resume));
+                if (!message && resume<deadline) continue;
                 if (!message) throw std::runtime_error("The browser did not receive the page load event within the " + std::to_string(options.timeout) + " second timeout.");
                 handle(*message);
             }
@@ -757,7 +781,7 @@ public:
             add_script(quality_observer);
             set_cache(false);
         }
-        if (testing && kind!="control" && kind!="script") {
+        if (testing && kind!="control" && kind!="script" && kind!="delay") {
             Json::StreamWriterBuilder writer;
             writer["indentation"]="";
             const auto code=string(experiments::install)+"("+Json::writeString(writer,Value(kind))+","+
@@ -794,7 +818,7 @@ public:
             auto health=call("Runtime.evaluate",input)["result"]["value"];
             if (!health.isObject() || !sample.isObject()) throw std::runtime_error("Trial unavailable");
             for (auto key:{"lcp_ms","ttfb_ms","blocking_ms","cls"}) health[key]=sample[key];
-            if (kind=="script") health["applied"]=blocked;
+            if (kind=="script" || kind=="delay") health["applied"]=blocked && resume==Clock::time_point::max();
             health["errors"]=static_cast<unsigned>(std::ranges::count_if(report.findings,[](const auto& issue){
                 return issue.severity=="error" && issue.code!="browser.request_failed";
             }));
@@ -1000,6 +1024,7 @@ public:
                             scenario = name;
                             deadline = Clock::now() + std::chrono::seconds(options.timeout);
                             options.step(name, url.absolute);
+                            const auto start=Clock::now();
                             try {
                                 auto result = action();
                                 if (!result.isObject()) throw std::runtime_error("The browser did not return scenario evidence.");
@@ -1015,6 +1040,7 @@ public:
                                 report.add("warning", "scenario.incomplete", url.absolute, "A browser scenario did not finish.", {}, 0,
                                            "Inspect the named scenario and retry with a longer timeout.", steps[name]);
                             }
+                            deep["duration_ms"][name]=Json::Int64(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-start).count());
                         };
                         auto capture = [&] {
                             Value input;
@@ -1032,16 +1058,66 @@ public:
                             return status;
                         });
                         run("review", [&] {return inspect_page(call,evaluate,wait_events);});
+                        run("experience", [&] {
+                            auto result=evaluate(experience::snapshot,true);
+                            if (result.isMember("shingles")) {
+                                Value sketch;
+                                result.removeMember("shingles",&sketch);
+                                std::set<unsigned> current;
+                                for (const auto& v:sketch) current.insert(v.asUInt());
+                                for (const auto& other:report.browsers) {
+                                    const auto& prior=other["content_sketch"];
+                                    if (prior.empty() || other["url"]==metadata["url"]) continue;
+                                    unsigned shared=0;
+                                    for (const auto& v:prior) shared+=current.contains(v.asUInt());
+                                    const auto overlap=100*shared/std::max(sketch.size(),prior.size());
+                                    if (overlap<85) continue;
+                                    Value detail;
+                                    detail["similar_page"]=other["url"];
+                                    detail["sample_overlap_percent"]=overlap;
+                                    report.add("info","seo.similar_content",url.absolute,"Main content closely resembles another page.",{},0,
+                                        "Compare the pages and confirm each has a distinct purpose before consolidating.",detail);
+                                    break;
+                                }
+                                metadata["content_sketch"]=sketch;
+                            }
+                            const auto check=[&](const char* key,const char* code,const char* message,const char* fix) {
+                                if (result[key].empty()) {result.removeMember(key);return;}
+                                Value evidence;
+                                evidence[key]=result[key];
+                                report.add("info",code,url.absolute,message,{},0,fix,evidence);
+                            };
+                            check("anchors","layout.anchor_offset","An anchor may land beneath the header.","Open the fragment directly. Set scroll-padding-top on the scroller or scroll-margin-top on the destination.");
+                            check("synthetic_links","a11y.synthetic_link","A link role lacks a native destination.","Use an anchor with href so users can copy the URL or open a new tab.");
+                            check("duplicate_regions","a11y.duplicate_live_regions","Live regions contain identical messages.","Check with a screen reader and announce each update through one region.");
+                            check("double_views","analytics.duplicate_view","Two page views targeted the same property and location within half a second.","Check for overlapping automatic and manual page views.");
+                            check("wide_title","seo.title_preview","The title exceeds a 600 px search preview.","Place important words first. Check the preview before shortening the title.");
+                            result["image_candidates"]=evaluate(experience::images);
+                            check("image_candidates","performance.responsive_image","A smaller candidate covers the displayed image at this pixel density.","Compare sizes with the actual slot width on a fresh load. Account for intentional zoom or cropping.");
+                            result["clipped_text"]=evaluate(experience::spacing,true);
+                            check("clipped_text","a11y.text_spacing","Increased text spacing caused clipping.","Allow wrapping and replace fixed heights with minimum heights.");
+                            return result;
+                        });
                         run("scroll", [&] {
                             Value result;
                             const auto before = capture();
-                            evaluate("siteAudit.phase='scroll'; siteAudit.shifts=[]; siteAudit.scrollEnd=false");
+                            evaluate("siteAudit.frames=[];siteAudit.phase='scroll'; siteAudit.shifts=[];requestAnimationFrame(function tick(t){if(siteAudit.phase==='scroll'){siteAudit.frames.push(t);requestAnimationFrame(tick)}}); siteAudit.scrollEnd=false");
                             for (unsigned step = 1; step <= 6; ++step) {
                                 if (!evaluate("(async()=>{siteAudit.scrollStep=" + std::to_string(step) +
                                     "; const y=scrollY; scrollBy({top:Math.max(240,innerHeight*.8),behavior:'instant'});"
                                     " await siteAudit.wait(190); siteAudit.scrollEnd=scrollY===y; return !siteAudit.scrollEnd})()", true).asBool()) break;
                             }
                             evaluate("siteAudit.phase=''");
+                            result["frames"]=evaluate(R"JS((()=>{
+                              const times=siteAudit.frames, gaps=times.slice(1).map((t,i)=>t-times[i]).sort((a,b)=>a-b);
+                              if(gaps.length<12)return null;
+                              const median=gaps[Math.floor(gaps.length/2)];
+                              return {samples:gaps.length,median_ms:Math.round(median*10)/10,worst_ms:Math.round(gaps.at(-1)),
+                                stalls:gaps.filter(n=>n>Math.max(32,median*2.5)).length};
+                            })())JS");
+                            if (result["frames"]["stalls"].asUInt()>=3)
+                                report.add("info","performance.scroll_stalls",url.absolute,"Scrolling repeatedly missed the observed frame cadence.",{},0,
+                                    "Profile scroll listeners, forced layouts and repaint regions on a physical device.",result["frames"]);
                             result["shifts"] = evaluate("siteAudit.shifts");
                             double maximum = 0, window = 0, first = 0, last = 0;
                             for (const auto& shift : result["shifts"]) {
@@ -1508,6 +1584,19 @@ public:
                         }
                     }
                 }
+                if (slow) for (const auto* mode:{"mouse","keyboard","touch"}) {
+                    const auto& samples=std::as_const(row)[mode];
+                    if (samples.size()!=3 || !samples[0]["open_ms"].isNumeric() || !samples[1]["open_ms"].isNumeric() ||
+                        !samples[2]["open_ms"].isNumeric()) continue;
+                    const auto first=samples[0]["open_ms"].asDouble(), mid=samples[1]["open_ms"].asDouble(), last=samples[2]["open_ms"].asDouble();
+                    if (last>first+150 && mid>first+50 && last>mid+50) {
+                        Value evidence;
+                        evidence["selector"]=row["selector"]; evidence["input"]=mode;
+                        for (auto v:{first,mid,last}) evidence["open_ms"].append(v);
+                        report.add("info","performance.control_degradation",url.absolute,"A control slowed down in three consecutive cycles.",{},0,
+                            "Repeat the action and check for accumulating event listeners or retained DOM nodes.",evidence);
+                    }
+                }
                 if (memory.size()==3) {
                     row["after_reset"]=memory;
                     auto growth=[&](const char* key,double minimum) {
@@ -1713,6 +1802,14 @@ public:
             row["reason"] = error.what();
         }
         offline(false);
+        if (row["status"]=="launch page rendered offline") {
+            wait_events(900);
+            script["expression"]="({online:navigator.onLine,busy:!!document.querySelector('[aria-busy=true],progress:not([value])'),content:!!document.body?.innerText.trim()})";
+            row["reconnected"]=call("Runtime.evaluate",script)["result"]["value"];
+            if (row["reconnected"]["online"].asBool() && !row["reconnected"]["content"].asBool())
+                report.add("info","browser.reconnect_blank",launch.absolute,"Content disappeared after reconnecting.",{},0,
+                    "Repeat offline launch and restore connectivity. Keep the offline view until fresh content is ready.",row);
+        }
         return row;
     }
 
@@ -1814,6 +1911,11 @@ public:
             row["samples"] = static_cast<unsigned>(values.size());
             row["minimum"] = values.front();
             row["maximum"] = values.back();
+            if (values.size()>=6) {
+                row["median_interval_low"]=values.front();
+                row["median_interval_high"]=values.back();
+                row["nominal_confidence_percent"]=100*(1-std::ldexp(1.,1-static_cast<int>(values.size())));
+            }
             row["median"] = (values[(values.size() - 1) / 2] + values[values.size() / 2]) / 2;
         }
         return result;
@@ -1983,10 +2085,12 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                     auto& tests=result["performance_detail"]["tests"];
                     result["experiments"]=Value(Json::arrayValue);
                     size_t progress=0;
+                    unsigned planned=std::min(90u,tests.size()*6);
                     if (tests.isArray()) for (const auto& test:tests) {
-                        if (cleanup_failed || progress>=36) break;
+                        if (cleanup_failed || progress>=90) break;
                         Value pairs(Json::arrayValue);
-                        for (unsigned round=0;round<3 && !cleanup_failed;++round) {
+                        unsigned rounds=3;
+                        for (unsigned round=0;round<rounds && !cleanup_failed && progress<90;++round) {
                             Value pair;
                             for (unsigned side=0;side<2 && !cleanup_failed;++side) {
                                 const bool modified=(side+round)%2;
@@ -1994,12 +2098,13 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                                 if (!modified) trial["kind"]="control";
                                 trial["capture"]=round==0;
                                 const auto name=modified?"variant":"control";
-                                options.step("experiment",field(test,"name")+(modified?" / modified":" / original"),progress++,tests.size()*6);
+                                options.step("experiment",field(test,"name")+(modified?" / modified":" / original"),progress++,planned);
                                 Report isolated;
                                 try {pair[name]=visit(isolated,trial);}
                                 catch (const std::exception&) {pair[name]["failed"]=true;}
                             }
                             pairs.append(pair);
+                            if (round==2 && planned+4<=90 && experiments::noisy(test,pairs)) {rounds=5;planned+=4;}
                             if (pair["control"]["failed"].asBool()||pair["variant"]["failed"].asBool()) break;
                         }
                         result["experiments"].append(experiments::summarize(test,pairs));
@@ -2017,6 +2122,7 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
             }
             options.step("browser", {}, ++completed, urls.size());
         }
+        for (auto& page:report.browsers) page.removeMember("content_sketch");
         for (const string key:{"title","description_text"}) {
             std::map<string,std::set<string>> by_text;
             for (const auto& page:report.browsers) {

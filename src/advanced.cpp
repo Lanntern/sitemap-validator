@@ -178,6 +178,8 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
             if (auto parsed = parse_url(address); parsed && parsed->origin == root.origin) document["excluded"].append(address);
         write_json_atomic(checkpoint, document);
     };
+    std::map<string,std::set<string>> edges;
+    size_t edge_count=0;
     while (!queue.empty() && attempted < options.crawl_limit) {
         std::vector<Url> batch;
         while (!queue.empty() && batch.size() < options.jobs && batch.size() + attempted < options.crawl_limit) {
@@ -205,7 +207,10 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
             for (const auto& raw : document_links(response)) {
                 if (scheduled.size() >= 250'000) { uncertain = true; break; }
                 auto url = parse_url(raw);
-                if (url && url->origin == root.origin && scheduled.insert(raw).second) queue.push_back(*url);
+                if (!url || url->origin!=root.origin) continue;
+                if (edge_count<250000 && url->absolute!=batch[i].absolute &&
+                    edges[batch[i].absolute].insert(url->absolute).second) ++edge_count;
+                if (scheduled.insert(raw).second) queue.push_back(*url);
             }
         }
         if (attempted > 0 && attempted % 256 < options.jobs) save();
@@ -229,6 +234,25 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         } else throw std::runtime_error("Crawl manifest expects a URL array or a routes object");
     }
     auto& result = report.diagnostics["discovery"];
+    // A resumed crawl lacks earlier edges. Never compare a partial graph as a complete one.
+    if (!seed.empty() && checkpoint.empty() && !edges.empty() && edge_count<250000) {
+        std::map<string,unsigned> depth{{seed,0}},incoming;
+        std::deque<string> frontier{seed};
+        while (!frontier.empty()) {
+            auto source=frontier.front();
+            frontier.pop_front();
+            for (const auto& dest:edges[source]) {
+                ++incoming[dest];
+                if (depth.emplace(dest,depth.at(source)+1).second) frontier.push_back(dest);
+            }
+        }
+        for (auto& page:report.pages) {
+            const auto address=page["url"].asString();
+            if (!depth.contains(address)) continue;
+            page["link_depth"]=depth.at(address);
+            page["linking_pages"]=incoming[address];
+        }
+    }
     result["attempted"] = attempted;
     result["remaining"] = static_cast<Json::UInt64>(queue.size());
     result["crawl_complete"] = options.crawl_limit && queue.empty() && !uncertain;

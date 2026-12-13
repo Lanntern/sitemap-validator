@@ -38,7 +38,7 @@ struct AuditOptionsView: View {
                         get: { options.experiments == true },
                         set: { options.experiments = $0 ? true : nil }
                     ))
-                    Text("Up to 36 extra visits in isolated browser sessions. Changes stay local.")
+                    Text("Up to 90 extra visits in isolated browser sessions. Changes stay local.")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("Test interactions and repeat visits", isOn: Binding(
                         get: { options.browserScenarios == true },

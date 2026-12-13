@@ -13,7 +13,7 @@
 #include <stdexcept>
 
 namespace {
-constexpr auto help = R"HELP(site-audit 0.4.1
+constexpr auto help = R"HELP(site-audit 0.4.2
 
 Usage: site-audit SITE [options]
        site-audit mcp SITE [options]
@@ -38,8 +38,8 @@ Options
   --quality             Strict browser audit for speed, asset caching, accessibility and copy.
   --deep                Add scroll, keyboard, layout, interaction and revisit scenarios.
   --deployment ID       Label this run with a deployed Git SHA or release name.
-  --experiments         Pair local optimization trials on the first browser page (up to 36 extra visits).
-  --repeat N            Cold measurements in a deep scan (3–5, lower values use 3).
+  --experiments         Pair local optimization trials on the first browser page (up to 90 extra visits).
+  --repeat N            Cold measurements in a deep scan (3–9, lower values use 3).
   --webdriver ADDRESS   Local W3C endpoint, safari=URL or firefox=URL. Repeatable.
   --pagespeed MODE      Opt in to Google PageSpeed (mobile, desktop or both).
   --pagespeed-pages N   Maximum public pages to send (default 3, maximum 20).
@@ -78,6 +78,7 @@ Options
   --gsc-inspect N        Inspect up to N listed URLs using the indexed-version API.
   --crawler-log PATH     Reconcile normalized server events and Google crawler ranges.
   --csv PATH             Export actionable findings as CSV.
+  --retest CODE          Keep one rule plus scan errors. Combine with --changed-only for selected URLs.
   --rule CODE            Filter the CSV to one exact finding code.
   --fail-on LEVEL       error (default), warning, or never.
   --progress            Write newline-delimited progress events to stderr.
@@ -119,7 +120,7 @@ Options parse_args(int argc, char** argv) {
         }
         else if (flag == "--experiments") options.experiments = options.quality = true;
         else if (flag == "--deep") options.deep = options.quality = true;
-        else if (flag == "--repeat") options.repeat = std::max(3u, integer(take(), 5, flag, 1));
+        else if (flag == "--repeat") options.repeat = std::max(3u, integer(take(), 9, flag, 1));
         else if (flag == "--webdriver") options.webdriver.push_back(take());
         else if (flag == "--pagespeed") {
             options.pagespeed = take();
@@ -157,6 +158,7 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--gsc-inspect") options.gsc_inspect = integer(take(), 200, flag);
         else if (flag == "--crawler-log") options.verified_log_file = take();
         else if (flag == "--csv") options.csv_path = take();
+        else if (flag == "--retest") options.retest = take();
         else if (flag == "--rule") options.only_rule = take();
         else if (flag == "--cache-dir") options.cache_dir = take();
         else if (flag == "--full") options.full = true;
@@ -196,6 +198,8 @@ Options parse_args(int argc, char** argv) {
         throw std::runtime_error("--changed-only requires --changed or --changed-since");
     if (options.changed_only && options.sitemap_only)
         throw std::runtime_error("--changed-only requires page checks");
+    if (!options.retest.empty() && (!options.baseline_path.empty() || !options.only_rule.empty()))
+        throw std::runtime_error("--retest cannot be combined with --baseline or --rule");
     if (!options.only_rule.empty() && options.csv_path.empty()) throw std::runtime_error("--rule requires --csv");
     if ((!options.compare_site.empty() || !options.crawl_manifest.empty() || options.crawl_limit ||
          options.extension_fetches || !options.gsc_file.empty() || !options.gsc_property.empty() || !options.redirect_maps.empty() ||
@@ -355,7 +359,7 @@ int run_cli(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && string(argv[1]) == "--version") {
-        std::cout << "site-audit 0.4.1\n";
+        std::cout << "site-audit 0.4.2\n";
         return 0;
     }
 #ifndef _WIN32
@@ -368,6 +372,7 @@ int run_cli(int argc, char** argv) {
         options.step("preparing");
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
+        if (mcp && !options.retest.empty()) throw std::runtime_error("--retest requires a CLI scan");
         if (mcp) {
             if (options.json_path=="-" || !options.html_path.empty() || !options.csv_path.empty() || !options.agent_path.empty())
                 throw std::runtime_error("MCP supports only --json FILE for output");
@@ -376,6 +381,14 @@ int run_cli(int argc, char** argv) {
         auto previous = options.baseline_path.empty() ? Value() : read_json(utf8_path(options.baseline_path));
         if (!options.cache_dir.empty()) std::filesystem::create_directories(utf8_path(options.cache_dir));
         auto report = run_audit(options);
+        if (!options.retest.empty()) {
+            report.profile["retest"]=options.retest;
+            report.diagnostics["retest"]=options.retest;
+            std::erase_if(report.findings,[&](const Finding& f){
+                return f.code!=options.retest && !(f.severity=="error" && !report.complete) &&
+                       f.code!="scenario.incomplete" && f.code!="browser.unavailable" && f.code!="browser.scan_failed";
+            });
+        }
         if (!options.deployment.empty()) report.diagnostics["deployment"]=options.deployment;
         options.step("writing");
         if (!options.baseline_path.empty()) report.compare(previous);

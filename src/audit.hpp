@@ -65,7 +65,7 @@ struct Options {
     bool new_only = false, full = false, expect_indexable = false;
     bool diagnose = false, changed_only = false, extension_fetches = false, inventory_requested = false;
     unsigned crawl_limit = 0, gsc_inspect = 0;
-    string gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
+    string retest, gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
@@ -134,6 +134,7 @@ Xml parse_xml(const string& body);
 Value read_json(const std::filesystem::path& path);
 Report report_from_json(const Value& value);
 void write_json_atomic(const std::filesystem::path& path, const Value& value);
+std::optional<unsigned> error_cache_lifetime(const Value& headers);
 string body_fingerprint(std::string_view input);
 Value audit_profile(const Options& options);
 struct SourceHistory {
