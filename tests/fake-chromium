@@ -94,6 +94,10 @@ while packet := incoming.read(1):
             event("Network.responseReceived", {
                 "type": "Script", "response": {"url": address + "missing.js", "status": 404},
             })
+        if "/median" in address:
+            event("Network.responseReceived", {"type": "Script", "requestId": "cdn", "response": {
+                "url": "https://static.cloudflareinsights.com/beacon.min.js", "status": 200,
+                "headers":{"CF-Cache-Status":"MISS","Cache-Control":"max-age=20","Vary":"Accept-Encoding"}}})
         if "/perf-fixture" in address:
             for i, (name, kind, mime, size, encoding) in enumerate([
                     ("site.js", "Script", "text/javascript", 24000, ""),
@@ -138,6 +142,9 @@ while packet := incoming.read(1):
             result = {"result": {"value": {"language": "en", "text": "Definately 2025-01-19, 21/01/2025 and January 22, 2025.",
                       "lcp_url": address + "/hero.webp", "lcp_start": 700, "lcp_end": 1100,
                       "ttfb_ms": 600, "lcp_ms": 2800, "cls": 0.2, "blocking_ms": 10}}}
+            if "/median" in address:
+                result["result"]["value"].update(lcp_ms=[4500, 1844, 1500][(navigate_counts[address]-1)%3],
+                    ttfb_ms=400,cls=0.01,blocking_ms=10)
             if "/typo-fixture" in address:
                 result["result"]["value"].update(language="sv" if "swedish" in address else "en",
                     text="Recieved, recieved! recieving definitely successful successfully necessary Lanntern Gryphline TEH adress teh DEFInately https://test/definately user@definately.com definately_key ødefinately")
@@ -178,7 +185,7 @@ while packet := incoming.read(1):
             result = {"result": {"value": {"selector": "#focused", "covered": False}}}
         elif deep and "device_scale" in expression:
             result = {"result": {"value": {"width": 800, "height": 600, "device_scale": 1}}}
-        elif "await axe.run()" in expression:
+        elif "await axe.run(" in expression:
             result = {"result": {"value": {"version": "fixture", "violations": [
                 {"id": "image-alt", "impact": "critical", "help": "Image alternatives", "nodes": [{"selector": ["img"]}]}
             ], "incomplete": [], "passes": 13}}}

@@ -122,7 +122,10 @@ public:
 void audit_reachability(const Options& options, const Url& root, const std::set<string>& origins, Report& report) {
     if (!options.crawl_limit && options.crawl_manifest.empty()) return;
     auto listed = inventory(report.inventory);
-    std::set<string> reached, scheduled, expected;
+    std::set<string> reached, scheduled, expected, excluded;
+    for (const auto& issue : report.findings)
+        if (issue.code == "html.meta_noindex" || issue.code == "page.header_noindex" || issue.code == "page.meta_noindex")
+            excluded.insert(issue.url);
     std::deque<Url> queue;
     if (options.crawl_limit) {
         auto seed = root;
@@ -159,6 +162,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         restore(saved["queue"], [&](const Url& url) { queue.push_back(url); });
         restore(saved["scheduled"], [&](const Url& url) { scheduled.insert(url.absolute); });
         restore(saved["reached"], [&](const Url& url) { reached.insert(url.absolute); });
+        if (saved["excluded"].isArray()) restore(saved["excluded"], [&](const Url& url) { excluded.insert(url.absolute); });
         uncertain = uncertain || saved["uncertain"].asBool();
     }
     auto save = [&] {
@@ -170,6 +174,8 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         for (const auto& url : queue) document["queue"].append(url.absolute);
         for (const auto& url : scheduled) document["scheduled"].append(url);
         for (const auto& url : reached) document["reached"].append(url);
+        for (const auto& address : excluded)
+            if (auto parsed = parse_url(address); parsed && parsed->origin == root.origin) document["excluded"].append(address);
         write_json_atomic(checkpoint, document);
     };
     while (!queue.empty() && attempted < options.crawl_limit) {
@@ -186,6 +192,13 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         for (size_t i = 0; i < batch.size(); ++i) {
             const auto& response = responses[i];
             if (!response.error.empty() || response.status < 200 || response.status >= 300) { uncertain = true; continue; }
+            Value check;
+            Report scratch;
+            check_indexing(batch[i], response, options, {}, 0, {}, check, scratch);
+            if (check["indexing"]["html_noindex"].asBool() || check["indexing"]["header_noindex"].asBool()) {
+                excluded.insert(batch[i].absolute);
+                if (auto final = parse_url(response.final_url); final && final->origin == root.origin) excluded.insert(final->absolute);
+            }
             reached.insert(batch[i].absolute);
             if (auto final = parse_url(response.final_url); final && final->origin == root.origin) reached.insert(final->absolute);
             if (response.truncated) uncertain = true;
@@ -223,7 +236,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
     result["expected_urls"] = static_cast<Json::UInt64>(expected.size());
     if (options.crawl_limit && !result["crawl_complete"].asBool()) report.complete = false;
     for (const auto& url : reached) {
-        if (!listed.contains(url)) report.add("info", "discovery.reachable_unlisted", url,
+        if (!listed.contains(url) && !excluded.contains(url)) report.add("info", "discovery.reachable_unlisted", url,
             "An internally reachable URL is absent from the audited sitemap inventory.");
     }
     if (options.crawl_limit) for (const auto& url : listed) {
@@ -232,7 +245,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
                        {}, 0, "Check internal links or widen the crawl before classifying it as orphaned.", result);
     }
     for (const auto& url : expected) {
-        if (listed.contains(url)) continue;
+        if (listed.contains(url) || excluded.contains(url)) continue;
         report.add("warning", options.crawl_limit && !reached.contains(url) ? "discovery.expected_missing_both" :
                    "discovery.expected_unlisted", url, "An expected route is absent from the audited sitemap inventory.",
                    {}, 0, "Check route generation and the sitemap's inclusion conditions.", result);

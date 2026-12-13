@@ -199,18 +199,34 @@ A brief introduction.
             body = f'<urlset xmlns="{NS}"><url><loc>{base}/delivery</loc></url></urlset>'
         elif self.path == "/delivery":
             extra["ETag"] = '"delivery"'
+            extra["X-Large-Fixture"] = "z" * 7400
             extra["Cache-Control"] = "public, max-age=60"
             extra["Content-Security-Policy-Report-Only"] = "script-src 'unsafe-inline'; frame-ancestors 'none'"
             body = "<!doctype html><title>Delivery</title>"
+        elif self.path == "/hidden-start":
+            body = '<a href="/exclude-meta">Meta</a><a href="/exclude-header">Header</a>'
+        elif self.path == "/exclude-meta":
+            body = '<html><head><meta name="robots" content="noindex"></head><body>Draft</body></html>'
+        elif self.path == "/exclude-header":
+            extra["X-Robots-Tag"] = "noindex"
+            body = "Hidden"
         elif self.path == "/quality":
             body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
 <style>.same { color: red } .same { color: red } :root { --brand: red }</style>
-<body><main><h1>Definately test this</h1><p>2025-01-19 and 21/01/2025</p>
+<body><dialog open id="notice">Welcome</dialog><main><h1>Definately test this</h1>
+<details><summary>Test menu</summary>More</details>
+<p>Expires 2020-01-01 <span role="button">today</span></p>
+<div aria-hidden="true" style="color:#eee;background:white" id="skip-contrast">Invisible to AT</div><p>2025-01-19 and 21/01/2025</p>
 <p class=same>Existing interface</p><button></button><script src="/quality.js"></script></main></body></html>"""
         elif self.path == "/quality.js":
             content_type = "text/javascript"
             extra["Cache-Control"] = "no-store"
-            body = "window.fixture = true;" + " " * 20000
+            body = """window.fixture = true;
+document.querySelector('h1').textContent='Definately test this page';
+fetch('/api-status').catch(()=>{document.querySelector('main').insertAdjacentHTML('beforeend','<div role=alert>Retry</div>')});""" + " " * 20000
+        elif self.path == "/api-status":
+            content_type = "application/json"
+            body = "{}"
         elif self.path == "/console":
             body = """<!doctype html><meta name="robots" content="noindex"><title>Fixture</title>
 <h1>Fixture</h1><script src="/gone"></script><script>console.error("fixture console error");
@@ -222,6 +238,8 @@ throw new Error("Uncaught fixture error")</script>"""
             extra.get("Last-Modified") and self.headers.get("If-Modified-Since") == extra["Last-Modified"]
         ):
             status, body = 304, b""
+            if self.path == "/delivery":
+                extra.pop("ETag", None)
         if isinstance(body, str):
             body = body.encode()
         self.send_response(status)
@@ -512,6 +530,11 @@ class AuditTest(unittest.TestCase):
         llms = self.audit("--only", "llms", status=1)
         self.assertIn("llms.link_soft_404", {x["code"] for x in llms["findings"]})
 
+    def test_unlisted_excludes_noindex(self):
+        report = self.audit("--crawl", "6", "--fail-on", "never", target="/hidden-start")
+        self.assertGreaterEqual(report["diagnostics"]["discovery"]["reached_urls"], 3)
+        self.assertFalse(any("/exclude-" in f["url"] and "unlisted" in f["code"] for f in report["findings"]))
+
     def test_advanced_audit_joins_discovery_and_google_observations(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -792,6 +815,8 @@ class AuditTest(unittest.TestCase):
             self.assertIn("Enforced CSP present 0", view)
             self.assertIn("Framing restriction 0", view)
         page = report["pages"][0]["delivery"]
+        self.assertIn("headers.field_size", {f["code"] for f in report["findings"]})
+        self.assertEqual(["info"], [f["severity"] for f in report["findings"] if f["code"]=="http.revalidation_headers_missing"])
         self.assertFalse(page["enforced_csp"])
         self.assertTrue(page["report_only_csp"])
         self.assertEqual("revalidated", page["validator_probe"]["outcome"])
@@ -861,6 +886,26 @@ class AuditTest(unittest.TestCase):
             nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", rendered)[1]
             self.assertEqual(rendered.count(f'<script nonce="{nonce}">'), 2)
             self.assertNotIn("<script>", rendered)
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_median_and_external_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "report.html"
+            report = self.audit("--sitemap-only", "--browser", str(PROJECT / "tests/fake-chromium"),
+                                "--quality", "--browser-url", "/median", "--browser-wait", "0",
+                                "--fail-on", "never", "--html", str(html))
+            page = report["browser_pages"][0]
+            self.assertEqual(100, page["quality"]["lab"]["score"])
+            for state in ("cold","warm"):
+                self.assertEqual(3, page["measurements"][state]["runs"])
+                self.assertEqual(1844, page["measurements"][state]["metrics"]["lcp_ms"]["median"])
+            self.assertTrue(all(f["reproduce"] and 0 < f["confidence"] <= 100 for f in report["findings"]))
+            issues = {f["code"]:f for f in report["findings"]}
+            self.assertEqual("near_miss", issues["performance.lcp_ms"]["severity"])
+            self.assertEqual(44, issues["performance.lcp_ms"]["evidence"]["margin"])
+            self.assertEqual("info", issues["cache.asset_short_ttl"]["severity"])
+            self.assertIn("cdn.repeated_miss", issues)
+            self.assertIn("Cold and warm medians", html.read_text())
 
     @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
     def test_download_opportunities(self):
@@ -992,7 +1037,7 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(0.12, steps["scroll"]["post_load_cls"])
             self.assertEqual("measured", steps["keyboard"]["status"])
             self.assertEqual("no eligible controls", steps["interactions"]["status"])
-            self.assertEqual(2, steps["repeats"]["runs"])
+            self.assertEqual(3, steps["repeats"]["runs"])
             self.assertTrue(steps["navigation"]["restored_from_bfcache"])
             deliveries = {item["url"].split("/")[-1]: item["delivery"] for item in steps["warm-cache"]["assets"]}
             self.assertEqual("browser cache", deliveries["asset.0123abcd.js"])
@@ -1016,11 +1061,20 @@ class AuditTest(unittest.TestCase):
                             "--browser-wait", "250", "--timeout", "12", "--fail-on", "never")
         self.assertEqual(1, len(report["browser_pages"]), report["findings"])
         steps = report["browser_pages"][0]["deep"]["observations"]
+        self.assertEqual("measured", steps["review"]["status"], steps["review"])
+        self.assertTrue(steps["review"]["expired"])
+        self.assertTrue(steps["review"]["reader_gaps"])
+        self.assertEqual("measured", steps["slow-controls"]["status"], steps["slow-controls"])
+        self.assertEqual(3,len(steps["slow-controls"]["controls"][0]["keyboard"]))
+        self.assertTrue(steps["review"]["render"]["changes"])
+        self.assertTrue(steps["fallbacks"]["requests"][0]["blocked"], steps["fallbacks"])
+        self.assertTrue(steps["fallbacks"]["requests"][0]["error_message"])
+        self.assertFalse(any(f["code"]=="a11y.modal_escape" for f in report["findings"]))
         self.assertEqual("measured", steps["scroll"]["status"], steps["scroll"])
         self.assertGreaterEqual(steps["frontend"]["counts"]["variables"], 1)
         self.assertEqual(".same", steps["frontend"]["duplicate"][0]["selector"])
         self.assertLess(steps["frontend"]["visual_style"]["score"], 100)
-        self.assertEqual(2, steps["repeats"]["runs"], steps["repeats"])
+        self.assertEqual(3, steps["repeats"]["runs"], steps["repeats"])
         self.assertEqual("measured", steps["warm-cache"]["status"], steps["warm-cache"])
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME") and os.environ.get("SITE_AUDIT_AXE_PATH"),
@@ -1033,6 +1087,10 @@ class AuditTest(unittest.TestCase):
         self.assertTrue({"a11y.button-name", "copy.possible_typo", "copy.date_format", "cache.asset_not_fresh"}.issubset(codes),
                         report["findings"])
         quality = report["browser_pages"][0]["quality"]
+        conditions = report["browser_pages"][0]["conditions"]
+        self.assertEqual(1, conditions["overlay_count"])
+        self.assertEqual({"light","dark"}, set(conditions["contrast_failures"]))
+        self.assertNotIn("skip-contrast", json.dumps([f for f in report["findings"] if "contrast" in f["code"]]))
         self.assertIn("performance.asset_compression", codes)
         self.assertIsNotNone(quality["lab"]["ttfb_ms"])
         self.assertIsNotNone(quality["lab"]["cls"])

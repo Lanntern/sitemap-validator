@@ -1,3 +1,4 @@
+#include "review.hpp"
 #include "audit.hpp"
 #include "browser_scenarios.hpp"
 #include "frontend_inspection.hpp"
@@ -398,8 +399,23 @@ constexpr auto image_previews = R"JS((() => {
 })())JS";
 
 constexpr auto axe_audit = R"JS((async () => {
-  const result = await axe.run();
-  const summarize = items => items.map(rule => ({
+  const result = await axe.run(document, {elementRef:true});
+  const visible = node => {
+    const el = node.element;
+    if (!el || el.closest('[hidden],[inert],[aria-hidden=true],:disabled') ||
+        !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+    for (const r of el.getClientRects()) {
+      const x=(Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
+      const y=(Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
+      if (r.right<=0 || r.bottom<=0 || r.left>=innerWidth || r.top>=innerHeight) continue;
+      const hit = document.elementFromPoint(x,y);
+      if (hit && el.contains(hit)) return true;
+    }
+    return false;
+  };
+  for (const list of [result.violations,result.incomplete])
+    for (const rule of list) if (rule.id==='color-contrast') rule.nodes=rule.nodes.filter(visible);
+  const summarize = items => items.filter(rule=>rule.nodes.length).map(rule => ({
     id: rule.id, impact: rule.impact, description: rule.description,
     help: rule.help, help_url: rule.helpUrl, tags: rule.tags, count: rule.nodes.length,
     nodes: rule.nodes.slice(0, 12).map(node => ({
@@ -428,7 +444,16 @@ class PageAudit {
     };
     std::map<string, Transfer> transfers;
     std::map<string, string> stylesheet_urls;
+    std::map<string, unsigned> sheet_lengths;
+    std::map<string, std::set<string>> variants;
     Value bfcache_reasons;
+    string document_request;
+    Value cdn{Json::objectValue};
+    std::set<string> endpoints;
+    string blocked_api;
+    bool intercepted = false;
+    unsigned paint_count=0;
+    double painted_area=0;
     bool warm = false;
     std::set<std::pair<string, string>> seen;
     std::map<string, string> requests;
@@ -466,8 +491,14 @@ public:
         if (name == "CSS.styleSheetAdded" && stylesheet_urls.size() < 1500) {
             const auto& header = params["header"];
             stylesheet_urls[field(header, "styleSheetId")] = field(header, "sourceURL");
+            if (header["length"].isUInt()) sheet_lengths[field(header,"sourceURL")]=header["length"].asUInt();
+        }
+        if (name=="LayerTree.layerPainted") {
+            ++paint_count;
+            painted_area+=params["clip"]["width"].asDouble()*params["clip"]["height"].asDouble();
         }
         if (!started) return;
+        if (!blocked_api.empty() && name!="Page.loadEventFired") return;
         const auto request_id = field(params, "requestId");
         auto transfer = transfers.find(request_id);
         if (name == "Page.backForwardCacheNotUsed") {
@@ -484,6 +515,8 @@ public:
             loaded = true;
         } else if (name == "Network.requestWillBeSent") {
             const auto address = field(params["request"], "url");
+            if (inspect_quality && endpoints.size()<12 && (params["type"]=="XHR" || params["type"]=="Fetch") &&
+                field(params["request"],"method")=="GET" && address.starts_with(url.origin+"/")) endpoints.insert(address);
             if (requests.size() < 10'000) requests[request_id] = address;
             if ((inspect_quality || warm) && !request_id.empty() && transfers.size() < 4000) {
                 auto& row = transfers[request_id];
@@ -506,6 +539,31 @@ public:
                 row.browser_cache = row.browser_cache || response["fromDiskCache"].asBool() ||
                                     response["fromPrefetchCache"].asBool();
                 row.service_worker = response["fromServiceWorker"].asBool();
+            }
+            if (inspect_quality && params["type"]=="Document" && field(params,"frameId")==frame_id) document_request=request_id;
+            if (started && blocked_api.empty() && status==200 && (field(response,"url").starts_with("https://") || field(response,"url").starts_with("http://")) && !response["fromDiskCache"].asBool() &&
+                !response["fromServiceWorker"].asBool() && cdn.size()<2000) {
+                const auto address=field(response,"url");
+                string cache,age,vary;
+                const auto& headers=response["headers"];
+                if (headers.isObject()) for (const auto& name:headers.getMemberNames()) {
+                    auto key=lower(name);
+                    if (key=="cf-cache-status" || (key=="x-cache" && cache.empty())) cache=lower(field(headers,name.c_str()));
+                    if (key=="age") age=field(headers,name.c_str());
+                    if (key=="vary") vary=field(headers,name.c_str());
+                }
+                if (!cache.empty() || !age.empty()) {
+                    auto& row=cdn[address.substr(0,address.find('?'))];
+                    const char* key=cache.starts_with("hit") || cache.starts_with("tcp_hit") ? "hits" :
+                        cache.starts_with("miss") || cache.starts_with("tcp_miss") ? "misses" : "unknown";
+                    row[key]=row[key].asUInt()+1;
+                    if (!age.empty()) row["age"]=age.substr(0,24);
+                    if (!vary.empty()) row["vary"]=vary.substr(0,200);
+                    if (address.contains('?')) row["query"]=true;
+                    auto& keys=variants[address.substr(0,address.find('?'))];
+                    if (keys.size()<32) keys.insert(address);
+                    row["variants"]=static_cast<unsigned>(keys.size());
+                }
             }
             if (inspect_quality && status >= 200 && status < 300 && quality_assets.size() < 1500) {
                 const auto type = field(params, "type");
@@ -574,7 +632,7 @@ public:
             Value evidence;
             evidence["source"] = source;
             evidence["source_url"] = field(entry, "url");
-            finding("warning", csp ? "browser.csp" : "browser.log", message, evidence);
+            finding(csp && !normalized.contains("report-only") ? "error" : "warning", csp ? "browser.csp" : "browser.log", message, evidence);
         }
     }
 
@@ -586,6 +644,13 @@ public:
             if (field(message, "method") == "Fetch.requestPaused") {
                 const auto& params = message["params"];
                 const auto address = field(params["request"], "url");
+                if (field(params,"resourceType")=="Fetch" || field(params,"resourceType")=="XHR") {
+                    Value reply; reply["requestId"]=params["requestId"];
+                    const bool block=!blocked_api.empty() && address==blocked_api && field(params["request"],"method")=="GET";
+                    if (block) { intercepted=true; reply["errorReason"]="Failed"; }
+                    cdp.send(block?"Fetch.failRequest":"Fetch.continueRequest",reply,session,deadline);
+                    return;
+                }
                 const auto destination = parse_url(address);
                 const auto frame = field(params, "frameId");
                 const bool main_document = (frame_id.empty() || frame == frame_id) && address != "about:blank";
@@ -652,10 +717,11 @@ public:
         };
         if (options.quality) {
             add_script(quality_observer);
-            set_cache(true);
+            set_cache(false);
         }
         if (options.deep) {
             add_script(scenarios::boot);
+            add_script(review::boot);
             for (const auto* command : {"DOM.enable", "CSS.enable", "Profiler.enable", "CSS.startRuleUsageTracking"})
                 call(command);
             Value coverage;
@@ -732,6 +798,14 @@ public:
                         return output["result"]["value"];
                     };
                     evaluate(quality_observer);
+                    auto& conditions = metadata["conditions"];
+                    conditions = evaluate(review::prepare, true);
+                    if (!conditions.isObject()) conditions = Value(Json::objectValue);
+                    conditions["cache"] = "Fresh browser context, cache enabled";
+                    conditions["throttling"] = "None during navigation";
+                    conditions["post_load_wait_ms"]=options.browser_wait;
+                    conditions["cold_repeats"]="Cache bypass after first visit";
+                    conditions["warm_repeats"]="Browser cache enabled";
                     vitals = evaluate(quality_snapshot);
                     const auto hints = evaluate(performance_snapshot);
                     if (hints.isArray()) {
@@ -750,6 +824,38 @@ public:
                                 metadata["image_previews"][address] = preview["data"];
                         }
                     }
+                    auto measure = [&](bool warm_run) {
+                        deadline = Clock::now() + std::chrono::seconds(options.timeout * 5);
+                        auto summary = check_repeats(call, navigate, wait_events, set_cache, options, vitals, warm_run);
+                        metadata["measurements"][warm_run ? "warm" : "cold"] = summary;
+                        return summary;
+                    };
+                    auto run_axe = [&] {
+                        evaluate(axe_source);
+                        accessibility = evaluate(axe_audit, true);
+                        for (const auto* scheme : {"light", "dark"}) {
+                            Value media;
+                            media["features"][0]["name"] = "prefers-color-scheme";
+                            media["features"][0]["value"] = scheme;
+                            call("Emulation.setEmulatedMedia", media);
+                            try {
+                                evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
+                                const auto checks = evaluate(axe_audit, true);
+                                auto& count = conditions["contrast_failures"][scheme];
+                                count = 0;
+                                for (const auto& issue : checks["violations"]) if (field(issue,"id") == "color-contrast") {
+                                    count = issue["count"];
+                                    if (lower(field(conditions, "scheme")) == scheme) continue;
+                                    auto evidence = issue;
+                                    evidence["theme"] = scheme;
+                                    report.add("warning", "a11y.theme_contrast", url.absolute,
+                                        string("Visible text fails contrast in ") + scheme + " mode.", {}, 0,
+                                        "Check the reported foreground and background colors in this scheme.", evidence);
+                                }
+                            } catch (...) { call("Emulation.setEmulatedMedia"); throw; }
+                        }
+                        call("Emulation.setEmulatedMedia");
+                    };
                     if (options.deep) {
                         auto& deep = metadata["deep"];
                         deep["browser_wait_ms"] = options.browser_wait;
@@ -795,11 +901,11 @@ public:
                         run("accessibility", [&] {
                             Value status;
                             if (axe_source.empty()) { status["status"] = "unavailable"; return status; }
-                            evaluate(axe_source);
-                            accessibility = evaluate(axe_audit, true);
+                            run_axe();
                             status["rules_needing_review"] = accessibility["incomplete"].size();
                             return status;
                         });
+                        run("review", [&] {return inspect_page(call,evaluate,wait_events);});
                         run("scroll", [&] {
                             Value result;
                             const auto before = capture();
@@ -822,7 +928,7 @@ public:
                             result["post_load_cls"] = maximum;
                             result["scroll_steps"] = evaluate("siteAudit.scrollStep ?? 0");
                             result["reached_end"] = evaluate("siteAudit.scrollEnd");
-                            if (maximum > .03) {
+                            if (maximum >= .0315) {
                                 result["before_jpeg"] = before;
                                 result["after_jpeg"] = capture();
                                 finding(maximum > .10 ? "error" : "warning", "performance.post_load_cls",
@@ -842,6 +948,10 @@ public:
                             input["type"] = "keyUp";
                             call("Input.dispatchKeyEvent", input);
                         };
+                        for (bool slow : {false,true}) run(slow ? "slow-controls" : "controls", [&] {
+                            deadline=Clock::now()+std::chrono::seconds(std::max(options.timeout,75u));
+                            return profile_controls(call,evaluate,key,wait_events,slow);
+                        });
                         run("keyboard", [&] {
                             Value result;
                             result["focus"] = Value(Json::arrayValue);
@@ -923,7 +1033,7 @@ public:
                                         report.add("warning", "a11y.modal_initial_focus", url.absolute,
                                                    "Keyboard focus remained outside the open modal.", {}, 0,
                                                    "Move focus inside the modal when opening it.", modal_focus);
-                                    const auto modal_open = evaluate("Boolean(document.querySelector('dialog:modal,[aria-modal=true]:not([hidden])')?.getClientRects().length)");
+                                    const auto modal_open = evaluate("Boolean(globalThis.auditModal=[...document.querySelectorAll('dialog[open],[role=dialog],[aria-modal=true]')].find(el=>el.getClientRects().length&&!el.closest('[hidden],[inert],[aria-hidden=true]')))");
                                     if (modal_open.isBool() && modal_open.asBool()) {
                                         key("Tab", 9);
                                         const auto tab = evaluate(scenarios::focus);
@@ -934,12 +1044,12 @@ public:
                                         action["modal_tested"] = true;
                                     }
                                 }
-                                auto before = evaluate(scenarios::focus);
-                                key("Escape", 27);
-                                action["focus_before_escape"] = before;
-                                action["focus_after_escape"] = evaluate(scenarios::focus);
                                 if (action["modal_tested"].asBool()) {
-                                    const auto open = evaluate("Boolean(document.querySelector('dialog:modal,[aria-modal=true]:not([hidden])')?.getClientRects().length)");
+                                    action["focus_before_escape"] = evaluate(scenarios::focus);
+                                    key("Escape", 27);
+                                    wait_events(180);
+                                    action["focus_after_escape"] = evaluate(scenarios::focus);
+                                    const auto open = evaluate("Boolean(globalThis.auditModal?.isConnected && auditModal.getClientRects().length && !auditModal.closest('[hidden],[aria-hidden=true]'))");
                                     if (open.isBool() && open.asBool())
                                         finding("warning", "a11y.modal_escape", "The modal remained open after pressing Escape.", action);
                                     else if (field(action["focus_after_escape"], "selector") != field(action, "selector"))
@@ -952,7 +1062,7 @@ public:
                             evaluate("siteAudit.phase=''");
                             result["event_timings"] = evaluate("siteAudit.events");
                             for (const auto& timing : result["event_timings"])
-                                if (timing["duration_ms"].asDouble() > 200)
+                                if (timing["duration_ms"].asDouble() >= 210)
                                     finding("warning", "performance.slow_interaction", "An audited interaction exceeded 200 ms.", timing);
                             if (actions.empty()) result["status"] = "no eligible controls";
                             return result;
@@ -975,31 +1085,6 @@ public:
                                 finding("warning", "a11y.narrow_reflow", "The page appears to overflow at 320 CSS pixels.", result);
                             }
                             call("Emulation.clearDeviceMetricsOverride");
-                            if (!axe_source.empty()) {
-                                const auto theme = [&](const string& value) {
-                                    Value media;
-                                    media["features"][0]["name"] = "prefers-color-scheme";
-                                    media["features"][0]["value"] = value;
-                                    call("Emulation.setEmulatedMedia", media);
-                                    evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
-                                    auto checks = evaluate(axe_audit, true);
-                                    for (const auto& item : checks["violations"]) {
-                                        if (field(item, "id") != "color-contrast") continue;
-                                        auto evidence = item;
-                                        evidence["theme"] = value;
-                                        report.add("warning", "a11y.theme_contrast", url.absolute,
-                                                   "Text contrast fails in the " + value + " theme.", {}, 0,
-                                                   "Check the reported colors in the selected theme.", evidence);
-                                    }
-                                    return checks;
-                                };
-                                for (const auto* value : {"light", "dark"}) {
-                                    auto checks = theme(value);
-                                    result[value]["violations"] = checks["violations"].size();
-                                    result[value]["needs_review"] = checks["incomplete"];
-                                }
-                                call("Emulation.setEmulatedMedia");
-                            }
                             return result;
                         });
                         run("frontend", [&] {
@@ -1010,6 +1095,29 @@ public:
                         });
                         run("coverage", [&] {
                             Value result;
+                            using Interval=std::pair<unsigned,unsigned>;
+                            std::map<string,std::vector<Interval>> css_ranges;
+                            auto covered=[](std::vector<Interval>& ranges) {
+                                std::ranges::sort(ranges);
+                                unsigned last=0, total=0;
+                                for (const auto& [start,end]:ranges) if (end>std::max(start,last)) {
+                                    total+=end-std::max(start,last);last=end;
+                                }
+                                return total;
+                            };
+                            auto estimate=[&](Value& row,const string& address,unsigned length,unsigned unused) {
+                                const auto match=quality_assets.find(address);
+                                if (!length || unused>length || match==quality_assets.end()) return;
+                                const auto bytes=match->second["cold_transfer_bytes"].asUInt64();
+                                if (!bytes) return;
+                                row["transfer_bytes"]=bytes;
+                                row["observed_on"].append(url.absolute);
+                                const auto estimate=static_cast<Json::UInt64>(double(bytes)*unused/length);
+                                row["estimated_unused_bytes"]=estimate;
+                                if (estimate>=32768 && double(unused)/length>=.4)
+                                    report.add("info","performance.asset_coverage",address,"A large share of this file was unused in tested states.",{},0,
+                                        "Review coverage across routes before splitting shared code. Defer feature-specific imports and styles until needed.",row);
+                            };
                             const auto styles = call("CSS.stopRuleUsageTracking")["ruleUsage"];
                             std::map<string, std::pair<unsigned, unsigned>> css;
                             for (const auto& range : styles) {
@@ -1017,25 +1125,37 @@ public:
                                 if (it == stylesheet_urls.end() || it->second.empty()) continue;
                                 auto& [seen, used] = css[it->second];
                                 ++seen;
-                                if (range["used"].asBool()) ++used;
+                                if (range["used"].asBool()) {
+                                    ++used;
+                                    css_ranges[it->second].emplace_back(range["startOffset"].asUInt(),range["endOffset"].asUInt());
+                                }
                             }
                             for (const auto& [address, counts] : css) {
                                 Value row;
                                 row["url"] = address; row["rules"] = counts.first; row["used_rules"] = counts.second;
+                                const auto length=sheet_lengths[address], applied=covered(css_ranges[address]);
+                                if (length>=applied) estimate(row,address,length,length-applied);
                                 result["stylesheets"].append(row);
                             }
                             const auto scripts = call("Profiler.takePreciseCoverage")["result"];
                             for (const auto& script : scripts) {
                                 const auto address = field(script, "url");
                                 if (!parse_url(address) || result["scripts"].size() >= 150) continue;
-                                unsigned count = 0, used = 0;
+                                unsigned count = 0, used = 0, length=0;
+                                std::vector<Interval> unused;
                                 for (const auto& function : script["functions"]) {
                                     if (function["ranges"].empty()) continue;
                                     ++count;
+                                    for(const auto& range:function["ranges"]) {
+                                        const auto end=range["endOffset"].asUInt();
+                                        length=std::max(length,end);
+                                        if(!range["count"].asUInt64()) unused.emplace_back(range["startOffset"].asUInt(),end);
+                                    }
                                     if (function["ranges"][0]["count"].asUInt64() > 0) ++used;
                                 }
                                 Value row;
                                 row["url"] = address; row["functions"] = count; row["called_functions"] = used;
+                                estimate(row,address,length,covered(unused));
                                 result["scripts"].append(row);
                             }
                             call("Profiler.stopPreciseCoverage");
@@ -1047,17 +1167,21 @@ public:
                                                "Check matching credentials, resource type and cache policy.", preload);
                             return result;
                         });
+                        const auto violations=evaluate("reviewState.errors");
+                        if (violations.isArray()) for (const auto& violation:violations)
+                            finding(violation["disposition"]=="report"?"info":"error","browser.csp_event",
+                                    "CSP violation during browser checks: "+field(violation,"directive"),violation);
                         // Finish document-local scenarios before leaving this execution context.
                         run("navigation", [&] {
                             return check_history(call, evaluate, wait_events, url, report);
                         });
-                        const auto cold_vitals = vitals;
                         run("repeats", [&] {
-                            return check_repeats(call, navigate, wait_events, set_cache, options, cold_vitals);
+                            return measure(false);
                         });
                         run("warm-cache", [&] {
                             return check_revisit(navigate, wait_events, set_cache, options, assets);
                         });
+                        run("warm-timings", [&] { return measure(true); });
                         const auto& setup = std::as_const(report.diagnostics)["site_setup"]["manifest"];
                         if (field(setup, "status") == "parsed") {
                             const auto launch = parse_url(field(setup, "start_url"));
@@ -1068,13 +1192,53 @@ public:
                                 });
                             }
                         }
+                        run("fallbacks", [&] {
+                            Value result;
+                            if (endpoints.empty()) {result["status"]="No same-origin GET requests observed";return result;}
+                            Value rules=interception;
+                            rules["patterns"][1]["resourceType"]="Fetch";
+                            rules["patterns"][2]["resourceType"]="XHR";
+                            call("Fetch.enable",rules);
+                            try {
+                                for (const auto& endpoint:endpoints) {
+                                    deadline=Clock::now()+std::chrono::seconds(options.timeout);
+                                    blocked_api=endpoint;
+                                    intercepted=false;
+                                    navigate("about:blank");
+                                    navigate(url.absolute);
+                                    wait_events(1800);
+                                    Value query;
+                                    query["returnByValue"]=true;
+                                    query["expression"]=R"JS((()=>({
+                                      busy:[...document.querySelectorAll('[aria-busy=true],progress:not([value]),[role=progressbar]')].some(el=>el.getClientRects().length),
+                                      error_message:[...document.querySelectorAll('[role=alert],[data-error]')].some(el=>el.getClientRects().length&&el.innerText.trim()),
+                                      has_text:(document.querySelector('main')||document.body)?.innerText.trim().length>40
+                                    }))())JS";
+                                    auto observed=call("Runtime.evaluate",query)["result"]["value"];
+                                    if (intercepted && observed["busy"].asBool()) {
+                                        wait_events(2000);
+                                        observed=call("Runtime.evaluate",query)["result"]["value"];
+                                        observed["followup_ms"]=3800;
+                                    }
+                                    observed["path"]=endpoint.substr(0,endpoint.find('?'));
+                                    observed["blocked"]=intercepted;
+                                    result["requests"].append(observed);
+                                    if(intercepted && !observed["error_message"].asBool() &&
+                                        (observed["busy"].asBool() || !observed["has_text"].asBool()))
+                                        report.add("info","browser.api_fallback",url.absolute,"The page may lack an API failure fallback.",{},0,
+                                            "Block this request and check for a visible retry or offline state after 1.8 seconds.",observed);
+                                }
+                            } catch (...) { blocked_api.clear();call("Fetch.enable",interception);throw; }
+                            blocked_api.clear();
+                            call("Fetch.enable",interception);
+                            return result;
+                        });
                         if (options.crux) deep["field"] = field_vitals(url, options.timeout);
                         scenario.clear();
                     } else {
                         if (!axe_source.empty()) {
                             options.step("accessibility", url.absolute);
-                            evaluate(axe_source);
-                            accessibility = evaluate(axe_audit, true);
+                            run_axe();
                         }
                         options.step("frontend", url.absolute);
                         evaluate(scenarios::boot);
@@ -1083,6 +1247,10 @@ public:
                             audit_frontend(url, frontend, report);
                             metadata["frontend"] = std::move(frontend);
                         }
+                        options.step("repeats", url.absolute);
+                        measure(false);
+                        options.step("warm-cache", url.absolute);
+                        measure(true);
                     }
                 } catch (const std::exception& error) {
                     report.complete = false;
@@ -1090,12 +1258,213 @@ public:
                     report.add("warning", "quality.browser_incomplete", url.absolute, error.what(), {}, 0,
                                "Retry with a longer browser timeout and check whether the page finishes loading.");
                 }
+                const auto& cold = std::as_const(metadata)["measurements"]["cold"]["metrics"];
+                if (!vitals.isObject()) vitals = Value(Json::objectValue);
+                if (cold["lcp_ms"]["median"].asDouble() != vitals["lcp_ms"].asDouble() || cold["ttfb_ms"]["median"].asDouble() != vitals["ttfb_ms"].asDouble()) vitals.removeMember("lcp_url");
+                for (const auto* name : {"lcp_ms","ttfb_ms","cls","blocking_ms"}) {
+                    vitals["sample_counts"][name] = cold[name]["samples"];
+                    vitals[name] = cold[name]["samples"].asUInt() >= 3 ? cold[name]["median"] : Value{};
+                }
+                if (!cdn.empty()) {
+                    metadata["cdn"]=cdn;
+                    for (const auto& address:cdn.getMemberNames()) {
+                        const auto& row=cdn[address];
+                        if (row["misses"].asUInt()<3 || row["hits"].asUInt()) continue;
+                        Value evidence=row;
+                        evidence["observed_on"].append(url.absolute);
+                        report.add("info","cdn.repeated_miss",address,"All classified CDN samples missed across at least three requests.",{},0,
+                            "Check cache eligibility and TTL. Keep private or personalized responses out of shared caches.",evidence);
+                        if (row["variants"].asUInt()>1 || !field(row,"vary").empty())
+                            report.add("info","cdn.key_variants",address,"Cache key variation may contribute to repeated misses.",{},0,
+                                "Compare query variants and Vary inputs. Only normalize keys when the response is identical.",evidence);
+                    }
+                }
                 metadata["quality"] = audit_quality(options, url, vitals, assets, accessibility, report);
             }
         }
         metadata["findings"] = emitted;
         metadata["requested_url"] = url.absolute;
         return metadata;
+    }
+
+    Value profile_controls(auto& call, auto& evaluate, auto& key, auto& wait_events, bool slow) {
+        Value result;
+        result["profile"] = slow ? "4× CPU slowdown, 150 ms latency, 1.6 Mbps down, 750 kbps up" : "Unthrottled";
+        const auto controls = evaluate(review::controls);
+        if (!controls.isArray() || controls.empty()) { result["status"] = "No eligible controls"; return result; }
+        auto throttle = [&](bool on) {
+            Value cpu, network;
+            cpu["rate"] = on ? 4 : 1;
+            call("Emulation.setCPUThrottlingRate", cpu);
+            network["offline"] = false;
+            network["latency"] = on ? 150 : 0;
+            network["downloadThroughput"] = on ? 200000 : -1;
+            network["uploadThroughput"] = on ? 93750 : -1;
+            call("Network.emulateNetworkConditions", network);
+        };
+        auto metrics = [&] {
+            Value values;
+            const auto response = call("Performance.getMetrics");
+            for (const auto& metric : response["metrics"]) values[field(metric,"name")] = metric["value"];
+            return values;
+        };
+        call("Performance.enable");
+        try {
+            if (slow) throttle(true);
+            for (Json::ArrayIndex i = 0; i < controls.size(); ++i) {
+                auto row = controls[i];
+                std::vector<double> times;
+                bool clipped = false, keyboard = false, touch = false, mouse = false;
+                for (unsigned trial=0; trial<(slow?3u:1u); ++trial) for (const string mode : {"mouse","keyboard","touch"}) {
+                    evaluate("siteAudit.mode='" + mode + "'");
+                    const auto point = evaluate(string(review::start) + "(" + std::to_string(i) + ")");
+                    if (!point.isObject() || !point["x"].isNumeric()) continue;
+                    const auto before = metrics();
+                    Value pos;
+                    pos["x"] = point["x"]; pos["y"] = point["y"];
+                    if (mode == "keyboard") {
+                        if (!point["tip"].asBool()) key("Enter",13);
+                    } else if (mode == "touch") {
+                        Value event;
+                        event["type"] = "touchStart"; event["touchPoints"].append(pos);
+                        call("Input.dispatchTouchEvent",event);
+                        event["type"] = "touchEnd"; event["touchPoints"].clear();
+                        call("Input.dispatchTouchEvent",event);
+                    } else {
+                        pos["type"] = "mouseMoved";
+                        call("Input.dispatchMouseEvent",pos);
+                        if (!point["tip"].asBool()) {
+                            pos["button"]="left"; pos["clickCount"]=1;
+                            pos["type"]="mousePressed"; call("Input.dispatchMouseEvent",pos);
+                            pos["type"]="mouseReleased"; call("Input.dispatchMouseEvent",pos);
+                        }
+                    }
+                    auto sample = evaluate(review::finish,true);
+                    const auto after = metrics();
+                    for (const auto* name : {"LayoutDuration","RecalcStyleDuration","TaskDuration"})
+                        if (before[name].isNumeric() && after[name].isNumeric())
+                            sample[string(name)+"_ms"] = (after[name].asDouble()-before[name].asDouble())*1000;
+                    if (sample["open_ms"].isNumeric()) times.push_back(sample["open_ms"].asDouble());
+                    clipped |= sample["clipped"].asBool();
+                    if (mode=="mouse") mouse|=sample["visible"].asBool();
+                    if (mode=="keyboard") keyboard|=sample["visible"].asBool();
+                    if (mode=="touch") touch|=sample["visible"].asBool();
+                    row[mode].append(sample);
+                    pos["type"]="mouseMoved"; pos["x"]=0; pos["y"]=0;
+                    call("Input.dispatchMouseEvent",pos);
+                    evaluate(review::reset);
+                    wait_events(80);
+                }
+                std::ranges::sort(times);
+                if (times.size()>=3) {
+                    row["median_open_ms"]=(times[(times.size()-1)/2]+times[times.size()/2])/2;
+                    if (times.back()>300 && times.back()-times.front()>200)
+                        finding("info","performance.variable_switch","Control timing varied by more than 200 ms across input methods.",row);
+                }
+                if (times.size()>=3 && row["median_open_ms"].asDouble()>=210)
+                    finding("warning","performance.view_switch","A control took over 210 ms to display its target.",row);
+                if (clipped) finding("warning","a11y.popup_clipped","A popup extended outside the viewport.",row);
+                if (mouse && !touch && !keyboard && row.isMember("touch") && row.isMember("keyboard"))
+                    finding("warning","a11y.pointer_only","Only the pointer probe revealed this control’s content.",row);
+                result["controls"].append(row);
+            }
+        } catch (...) { if (slow) throttle(false); throw; }
+        if (slow) throttle(false);
+        return result;
+    }
+
+    Value inspect_page(auto& call, auto& evaluate, auto& wait_events) {
+        auto result = evaluate(review::inspect);
+        auto notify = [&](const char* key, const char* rule, const char* message, const char* fix) {
+            if (result[key].empty()) return;
+            Value evidence;
+            evidence[key]=result[key];
+            report.add("info",rule,url.absolute,message,{},0,fix,evidence);
+        };
+        notify("reader_gaps","copy.reader_gap","Removing inline controls changes the text.",
+               "Check the extracted sentence. Keep essential wording outside controls or provide an equivalent text alternative.");
+        notify("expired","copy.past_deadline","An expiry label or countdown references a past date.",
+               "Confirm whether this offer or event is still active. Mark archived material clearly.");
+        notify("small_targets","a11y.small_target","Some control boxes are smaller than 44 CSS pixels.",
+               "Check hit areas and spacing on touch devices. Extend padding where adjacent controls are hard to select.");
+        notify("hover_only","a11y.hover_only","A hover handler has no obvious keyboard equivalent.",
+               "Test focus and tap access. Provide a keyboard trigger and a dismissal method.");
+        notify("fonts","performance.font_display","Loaded fonts use auto or block display.",
+               "Check text visibility during a slow load. Consider swap or optional with matched fallback metrics.");
+        notify("heading_font_without_preload","performance.heading_font","A heading uses a downloaded font without a font preload.",
+               "Verify the font request is late before preloading the exact critical WOFF2 with crossorigin.");
+        notify("effects","performance.large_effect","Large blur layers or a background LCP image need review.",
+               "Inspect decode and paint in a trace. Reduce the filtered area or resize the background to its displayed size.");
+        if (!document_request.empty()) try {
+            Value request; request["requestId"]=document_request;
+            const auto response=call("Network.getResponseBody",request);
+            const auto body=field(response,"body");
+            if (!response["base64Encoded"].asBool() && !body.empty() && body.size()<=512*1024) {
+                Json::StreamWriterBuilder writer;
+                result["render"]=evaluate(string(review::compare)+"("+Json::writeString(writer,Value(body))+")");
+                if (result["render"]["font_signal"].isString())
+                    report.add("info","performance.font_render",url.absolute,field(result["render"],"font_signal"),{},0,
+                        "Replay the load with a filmstrip. Check font-display and align fallback metrics.",result["render"]["font_samples"]);
+                if (result["render"]["after_download_ms"].asDouble()>200 && !result["effects"].empty())
+                    report.add("info","performance.image_render_gap",url.absolute,"LCP followed image transfer by over 200 ms on a page with large visual effects.",{},0,
+                        "Inspect decode, main-thread work and raster tasks in a trace. Compare with blur disabled before attributing the delay.",result["render"]);
+                if (!result["render"]["changes"].empty())
+                    report.add("info","copy.rendered_change",url.absolute,"Server text changed after scripts ran.",{},0,
+                        "Check initial data freshness and hydration. Recorded shifts are observations, not proof of causation.",result["render"]);
+            } else result["comparison"]="Server HTML unavailable or over 512 KiB";
+        } catch (const std::exception&) { result["comparison"]="Server response not retained"; }
+        call("Performance.enable");
+        auto metrics=[&] {
+            Value out;
+            const auto data=call("Performance.getMetrics");
+            for (const auto& entry:data["metrics"]) out[field(entry,"name")]=entry["value"];
+            return out;
+        };
+        bool tracking=false;
+        try { call("LayerTree.enable"); tracking=true; } catch (const std::exception&) {}
+        const auto before=metrics();
+        paint_count=0; painted_area=0;
+        result["animations"]=evaluate(review::animation);
+        wait_events(800);
+        const auto after=metrics();
+        if (tracking) {
+            result["idle_800ms"]["paint_events"]=paint_count;
+            result["idle_800ms"]["total_painted_css_px"]=painted_area;
+            call("LayerTree.disable");
+        }
+        for (const auto* name:{"LayoutCount","RecalcStyleCount","TaskDuration"})
+            if (after[name].isNumeric() && before[name].isNumeric())
+                result["idle_800ms"][name]=after[name].asDouble()-before[name].asDouble();
+        const auto& idle=result["idle_800ms"];
+        if (paint_count>20 || idle["LayoutCount"].asDouble()>15 || idle["TaskDuration"].asDouble()>.24)
+            finding("info","performance.idle_work","Substantial main-thread work continued during an idle sample.",idle);
+        for (const auto& animation:result["animations"]) if (animation.isObject() && !animation["properties"].empty()) {
+            report.add("info","performance.animation_cost",url.absolute,"An animation changes layout or blur properties.",{},0,
+                "Try transform or opacity and compare a trace. Visible bounds estimate the affected area, not exact painted pixels.",animation);
+            break;
+        }
+        auto emulate=[&](const char* name,const char* value){
+            Value media;
+            media["features"][0]["name"]=name;
+            media["features"][0]["value"]=value;
+            call("Emulation.setEmulatedMedia",media);
+            wait_events(180);
+        };
+        try {
+            emulate("prefers-reduced-motion","reduce");
+            result["reduced_motion"]=evaluate(review::animation);
+            for (const auto& anim:result["reduced_motion"]) if (anim.isObject() && (anim["loop"].asBool()||anim["duration_ms"].asDouble()>500)) {
+                notify("reduced_motion","a11y.reduced_motion","Motion continues with reduced motion enabled.","Disable decorative animation under prefers-reduced-motion.");
+                break;
+            }
+            emulate("forced-colors","active");
+            result["forced_colors"]=evaluate(R"JS([...document.querySelectorAll('button,input,select,[role=button]')].slice(0,300)
+              .filter(el=>{const s=getComputedStyle(el);return el.getClientRects().length && s.visibility==='visible' &&
+                s.color===s.backgroundColor && s.color!=='rgba(0, 0, 0, 0)'}).map(siteAudit.selector).slice(0,20))JS");
+            if (result["forced_colors"].isArray()) notify("forced_colors","a11y.forced_colors","Control text matches its background in forced colors.","Check system colors, focus indicators and control borders.");
+        } catch (...) { call("Emulation.setEmulatedMedia"); throw; }
+        call("Emulation.setEmulatedMedia");
+        return result;
     }
 
     Value check_app_offline(auto& call, auto& navigate, auto& wait_events, const Url& launch) {
@@ -1199,18 +1568,20 @@ public:
             output.add("warning", "browser.back_state_changed", page.absolute,
                        "Going Back changed the page’s scroll position or form control state.", {}, 0,
                        "Check history restoration and avoid discarding user input when the page loads again.", result);
-        else if (!bfcache_reasons.empty())
+        if (!bfcache_reasons.empty() || (after["restored"].isBool() && !after["restored"].asBool()))
             output.add("info", "browser.bfcache_ineligible", page.absolute, "The browser reloaded the page on Back.", {}, 0,
                        "Review the browser’s eligibility reasons for this navigation.", result);
         return result;
     }
 
     Value check_repeats(auto& call, auto& navigate, auto& wait_events, auto& set_cache,
-                        const Options& options, const Value& first) {
+                        const Options& options, const Value& first, bool warm_run) {
         Value result;
-        set_cache(true);
-        std::vector<Value> samples{first};
-        for (unsigned i = 1; i < options.repeat; ++i) {
+        set_cache(!warm_run);
+        result["cache"] = warm_run ? "Warm, cache enabled" : "Cold, fresh context then cache bypass";
+        std::vector<Value> samples;
+        if (!warm_run) samples.push_back(first);
+        for (unsigned i = warm_run ? 0 : 1; i < (warm_run ? 3u : std::max(3u,options.repeat)); ++i) {
             navigate("about:blank");
             navigate(url.absolute);
             wait_events(options.browser_wait);
@@ -1219,12 +1590,19 @@ public:
             world["worldName"] = "SiteAuditQuality";
             Value input;
             input["contextId"] = call("Page.createIsolatedWorld", world)["executionContextId"];
+            input["returnByValue"]=true;
+            input["expression"] = review::prepare;
+            input["awaitPromise"] = true;
+            const auto preparation = call("Runtime.evaluate", input)["result"]["value"];
+            if (preparation["overlay_count"].isUInt()) result["overlays_per_repeat"].append(preparation["overlay_count"]);
             input["expression"] = quality_snapshot;
             input["returnByValue"] = true;
             const auto response = call("Runtime.evaluate", input);
             const auto& sample = response["result"]["value"];
             if (!sample.isObject()) throw std::runtime_error("Cold repeat did not produce browser timings.");
-            samples.push_back(sample);
+            Value metrics;
+            for (const auto* key : {"lcp_ms", "ttfb_ms", "cls", "blocking_ms"}) metrics[key] = sample[key];
+            samples.push_back(std::move(metrics));
         }
         result["runs"] = static_cast<unsigned>(samples.size());
         for (const auto* metric : {"lcp_ms", "ttfb_ms", "cls", "blocking_ms"}) {

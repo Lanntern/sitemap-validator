@@ -66,6 +66,17 @@ void check_delivery(const Url& url, const Response& response, Value& page, Repor
             emit("warning", "http.invalid_date", name, "An HTTP date could not be parsed.",
                  "Emit an HTTP-date in IMF-fixdate format, using GMT.");
     }
+    for (const auto& [name, values] : response.headers) for (const auto& value : values) {
+        const auto bytes = name.size() + value.size() + 4;
+        if (bytes < 7373) continue;
+        Value details;
+        details["header"] = name;
+        details["field_bytes"] = static_cast<Json::UInt64>(bytes);
+        details["reference_bytes"] = 8192;
+        report.add("warning", "headers.field_size", url.absolute,
+                   name + " uses at least 90% of an 8 KiB reference budget.", {}, 0,
+                   "Confirm the smallest per-field limit across your host, CDN and proxy. Remove redundant values without weakening policy.", details);
+    }
     const auto age = response.header("age");
     if (!age.empty() && !number(age))
         emit("warning", "http.invalid_age", "Age", "Cache age is malformed.",
@@ -226,9 +237,9 @@ bool probe_delivery(const Url& url, const Response& response, unsigned timeout, 
         for (const auto* key : {"etag", "vary", "cache-control", "expires", "content-location"})
             if (!response.header(key).empty() && reply.header(key).empty()) evidence["headers_missing_on_304"].append(key);
         if (!evidence["headers_missing_on_304"].empty())
-            report.add("warning", "http.revalidation_headers_missing", url.absolute,
+            report.add("info", "http.revalidation_headers_missing", url.absolute,
                        "The 304 omitted headers present on the sampled 200 response.", {}, 0,
-                       "Preserve applicable validator, variation and freshness headers when returning 304.", evidence);
+                       "Browsers retain stored validators when a 304 omits them. If you control the response, keep applicable headers consistent with the 200.", evidence);
     } else if (reply.status == 200 && reply.redirects.empty()) {
         evidence["outcome"] = "full response";
         if (!valid_etag(tag) || tag != reply.header("etag") || response.truncated || reply.truncated) return true;

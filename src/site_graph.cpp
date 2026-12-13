@@ -130,6 +130,9 @@ void audit_site_graph(const Options& options, const std::set<string>& origins, R
     std::map<string, long> statuses;
     for (const auto& [address, row] : native) statuses[address] = (*row)["status"].asInt();
     for (size_t i = 0; i < targets.size(); ++i) statuses[targets[i].absolute] = responses[i].status;
+    std::map<string, unsigned> hops;
+    for (const auto& [address, row] : native) hops[address] = (*row)["redirects"].size();
+    for (size_t i = 0; i < targets.size(); ++i) hops[targets[i].absolute] = responses[i].redirects.size();
     for (const auto& [source, destination] : canonical) {
         if (source == destination) continue;
         const auto next = canonical.find(destination);
@@ -152,6 +155,11 @@ void audit_site_graph(const Options& options, const std::set<string>& origins, R
     for (const auto& link : links) {
         Value evidence;
         evidence["destination"] = link.destination;
+        if (hops[link.destination] > 1 && emitted.emplace(link.source,link.destination,"#redirect").second) {
+            evidence["redirects"]=hops[link.destination];
+            report.add("warning","seo.link_redirect_chain",link.source,"An internal link follows multiple redirects.",{},0,
+                       "Update the link to point directly to the final canonical URL.",evidence);
+        }
         const auto status = statuses.find(link.destination);
         if (status != statuses.end() && (status->second == 404 || status->second == 410)) {
             evidence["status"] = static_cast<int>(status->second);

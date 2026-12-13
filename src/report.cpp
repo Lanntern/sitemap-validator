@@ -15,8 +15,37 @@
 #include <tuple>
 #include <array>
 
+namespace {
+struct Diagnosis { unsigned confidence; const char* reproduce; const char* cause; };
+Diagnosis diagnose(const Finding& f) {
+    const auto& c=f.code;
+    if (c=="copy.past_deadline" || c=="copy.reader_gap" || c=="copy.rendered_change")
+        return {55,"Compare the supplied excerpt with View Source and the rendered page, then read the sentence without interactive controls.","Content freshness and extraction"};
+    if (c.starts_with("cache.") || c.starts_with("performance.asset_") || c.starts_with("cdn."))
+        return {85,"Open Network with caching enabled. Reload the referring page twice and inspect this URL, its initiator, transfer size and response headers.","Resource delivery"};
+    if (c.starts_with("performance.") && f.evidence.isObject() && f.evidence["samples"].isUInt())
+        return {90,"Use the recorded viewport and network profile. Compare the median of three fresh navigations with the target.","Navigation timing"};
+    if (c.starts_with("performance.") || c.starts_with("scenario."))
+        return {65,"Record a Performance trace while repeating the named scenario. Compare layout, scripting and paint work over three trials.","Rendering and main-thread work"};
+    if (c.starts_with("a11y."))
+        return {75,"Use the recorded viewport and color scheme. Check the indicated element with keyboard, touch and the accessibility tree.","Accessibility and interaction"};
+    if (c.starts_with("headers.") || c.starts_with("http."))
+        return {95,"Inspect the document response in Network. Reload with caching enabled and compare any conditional response.","HTTP response policy"};
+    if (c.starts_with("browser."))
+        return {80,"Open DevTools with Preserve log enabled. Reload and repeat the recorded browser scenario.","Browser behavior"};
+    if (c.starts_with("copy.")) return {70,"Find the quoted text on the page and verify its context and language.","Editorial consistency"};
+    if (c.starts_with("css.") || c.starts_with("dom.")) return {80,"Inspect the reported selectors and computed styles at the recorded viewport.","Styles and document structure"};
+    if (c.starts_with("discovery.") || c.starts_with("seo.")) return {80,"Follow the source link and compare the final URL, index directives and rendered target with the sitemap.","Discovery and internal links"};
+    return {f.line ? 90u : 70u,"Open the affected URL and inspect the indicated source or response. Repeat the check with the same scan settings.","Site configuration and indexing"};
+}
+}
+
 Value Finding::json() const {
     Value value;
+    const auto diagnosis=diagnose(*this);
+    value["confidence"] = diagnosis.confidence;
+    value["reproduce"] = diagnosis.reproduce;
+    value["cause_group"] = diagnosis.cause;
     value["severity"] = severity;
     value["code"] = code;
     value["url"] = url;
@@ -147,6 +176,7 @@ string escape(std::string_view input) {
     return output;
 }
 std::string_view severity_label(std::string_view severity) {
+    if (severity == "near_miss") return "Near miss";
     if (severity == "error") return "Error";
     if (severity == "warning") return "Warning";
     return severity == "info" ? "Info" : severity;
@@ -479,7 +509,7 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
         std::map<string, unsigned> totals;
         for (const auto& group : groups) ++totals[report.findings[group.first].severity];
         out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(groups.size())) << "</a>";
-        for (const auto* severity : {"error", "warning", "info"})
+        for (const auto* severity : {"error", "warning", "near_miss", "info"})
             if (totals.contains(severity))
                 out << "<a href='#all-findings' data-severity-link='" << severity << "'>"
                     << severity_label(severity) << badge(std::to_string(totals[severity])) << "</a>";
@@ -489,7 +519,8 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
         unsigned shown = 0;
         for (const auto& group : groups) {
             const auto& issue = report.findings[group.first];
-            if (issue.severity == "info" || shown == 3) break;
+            if (issue.severity == "info" || issue.severity == "near_miss" || shown == 3) break;
+            if (!report.baseline.isNull() && !group.regression) continue;
             if (!shown++) out << "<h2>Review first</h2>";
             out << "<a class=priority href='#finding-" << group.first << "'><span class="
                 << (issue.severity == "error" ? "critical" : "caution") << ">" << severity_label(issue.severity)
@@ -799,6 +830,24 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
     out << "</header>";
     const auto groups = group_findings(report);
     audit_overview(out, report, groups, origin);
+    std::map<string,std::map<string,std::pair<size_t,unsigned>>> causes;
+    for (const auto& group:groups) {
+        if (!report.baseline.isNull() && !group.regression) continue;
+        const auto& issue=report.findings[group.first];
+        auto& row=causes[diagnose(issue).cause][issue.code];
+        if (!row.second) row.first=group.first;
+        row.second+=group.urls.size();
+    }
+    if (!causes.empty()) {
+        out<<"<details><summary>Likely causes"<<badge(std::to_string(causes.size()))<<"</summary>";
+        for (const auto& [name,rules]:causes) {
+            out<<"<h3>"<<escape(name)<<"</h3>";
+            for (const auto& [code,row]:rules)
+                out<<"<p><a href='#finding-"<<row.first<<"'>"<<escape(report.findings[row.first].message)<<"</a>"
+                   <<badge(std::to_string(row.second)+(row.second==1?" occurrence":" occurrences"))<<"</p>";
+        }
+        out<<"<small>Confidence is a rule-based estimate of evidence strength, not a probability.</small></details>";
+    }
     const auto& psi = report.diagnostics["pagespeed"];
     if (psi.isObject()) {
         std::set<string> notices;
@@ -975,7 +1024,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                "<div class=table-scroll><table><thead><tr><th>Resource</th><th>Total</th><th>Peak per load</th>"
                "<th>Loads</th><th>Review</th></tr></thead><tbody>";
         const std::map<string, string> labels{{"lazy_lcp", "Lazy LCP"}, {"repeated", "Repeat requests"},
-            {"compression", "Compression"}, {"blocking", "Render blocking"}, {"oversized", "Image size"}};
+            {"coverage","Unused code"},{"compression", "Compression"}, {"blocking", "Render blocking"}, {"oversized", "Image size"}};
         unsigned shown = 0;
         for (const auto it : ranked) {
             const auto& [address, row] = *it;
@@ -990,6 +1039,30 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             out << "</td></tr>";
         }
         out << "</tbody></table></div></section>";
+    }
+    struct HitRate { unsigned hits=0,misses=0,unknown=0;string vary,age;bool query=false; };
+    std::map<string,HitRate> paths;
+    for (const auto& page:report.browsers) if (page["cdn"].isObject()) for (const auto& address:page["cdn"].getMemberNames()) {
+        const auto& row=page["cdn"][address];
+        if (!row.isObject()) continue;
+        auto& rate=paths[address];
+        rate.hits+=row["hits"].asUInt(); rate.misses+=row["misses"].asUInt(); rate.unknown+=row["unknown"].asUInt();
+        if (row["vary"].isString()) rate.vary=row["vary"].asString();
+        if (row["age"].isString()) rate.age=row["age"].asString();
+        rate.query |= row["query"].asBool();
+    }
+    if (!paths.empty()) {
+        out<<"<details><summary>CDN hit rate by path"<<badge(std::to_string(paths.size()))<<"</summary>"
+             "<p>Explicit hits and misses only. Age alone does not establish a hit.</p><div class=table-scroll><table><thead>"
+             "<tr><th>Path</th><th>Hit rate</th><th>Hits</th><th>Misses</th><th>Unknown</th><th>Last age</th><th>Cache key</th></tr></thead><tbody>";
+        for(const auto& [address,r]:paths) {
+            out<<"<tr><td><code>"<<escape(visible_address(address,origin))<<"</code></td><td>";
+            const auto total=static_cast<uint64_t>(r.hits)+r.misses;
+            if(total) out<<100ULL*r.hits/total<<"%"; else out<<"—";
+            out<<"</td><td>"<<r.hits<<"</td><td>"<<r.misses<<"</td><td>"<<r.unknown<<"</td><td>"
+               <<(r.age.empty()?"—":escape(r.age)+" s")<<"</td><td>"<<badge(r.query?"Query":"")<<badge(r.vary.empty()?"":"Vary: "+r.vary)<<"</td></tr>";
+        }
+        out<<"</tbody></table></div></details>";
     }
     size_t preview_budget = 8 * 1024 * 1024;
     bool quality_visible = false;
@@ -1031,7 +1104,30 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         score_card("Automated accessibility", quality["accessibility"]["score"]);
         const auto& frontend = page["frontend"].isObject() ? page["frontend"] : page["deep"]["observations"]["frontend"];
         if (frontend.isObject()) score_card("Visual style", frontend["visual_style"]["score"]);
-        out << "</div><div class=metrics>";
+        out << "</div>";
+        if (page["conditions"].isObject()) {
+            out<<"<details><summary>Run conditions</summary>";
+            readable_evidence(out,page["conditions"],origin);
+            out<<"</details>";
+        }
+        if (page["measurements"].isObject()) {
+            out<<"<details><summary>Cold and warm medians</summary><div class=table-scroll><table><thead><tr>"
+                  "<th>Measurement</th><th>Cold</th><th>Warm</th></tr></thead><tbody>";
+            for (const auto& metric:lab::metrics) {
+                out<<"<tr><th>"<<metric.label<<"</th>";
+                for(const auto* phase:{"cold","warm"}) {
+                    const auto& row=page["measurements"][phase]["metrics"][metric.key];
+                    out<<"<td>";
+                    if (row["median"].isNumeric() && row["samples"].asUInt()>=3)
+                        out<<row["median"].asDouble()<<(std::string_view(metric.key)=="cls"?"":" ms")<<badge(std::to_string(row["samples"].asUInt())+" runs");
+                    else out<<"Insufficient samples";
+                    out<<"</td>";
+                }
+                out<<"</tr>";
+            }
+            out<<"</tbody></table></div></details><h4>Cold median</h4>";
+        }
+        out<<"<div class=metrics>";
         const auto& timings = quality["lab"];
         int total = 0;
         bool complete = timings["score"].isNumeric();
@@ -1052,6 +1148,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             const auto loss = metric.deduction(value.asDouble());
             out << "<strong class=" << (value.asDouble() > metric.error ? "critical" : loss ? "caution" : "normal")
                 << ">" << value.asDouble() << unit << "</strong><small>Target ≤ " << metric.warning << unit << "</small>";
+            if (metric.near(value.asDouble())) out << badge("Near miss") << " +" << value.asDouble()-metric.warning << unit;
             if (loss) {
                 if (explain) out << "<b>−" << loss << " points</b>";
                 else out << "<b>Over target</b>";
@@ -1101,13 +1198,15 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 << viewport["width"].asUInt() << " × " << viewport["height"].asUInt()
                 << " CSS pixels</span>" << badge(deep["network_profile"].asString()) << "</p>";
             const std::pair<const char*, const char*> labels[] = {
-                {"scroll", "Scrolling and late layout shifts"}, {"keyboard", "Keyboard focus"},
+                {"review","Content, visual effects and accessibility"}, {"controls","Control timings"}, {"slow-controls","Slow device timings"},
+                {"fallbacks","API failure checks"}, {"scroll", "Scrolling and late layout shifts"}, {"keyboard", "Keyboard focus"},
                 {"interactions", "Menu, search and filter interactions"}, {"layout", "Reflow and themes"},
                 {"accessibility", "Initial axe accessibility checks"}, {"frontend", "CSS design tokens and DOM complexity"}, {"coverage", "CSS, JavaScript and preloads in tested states"},
                 {"navigation", "Back navigation"}, {"repeats", "Repeated cold measurements"}, {"warm-cache", "Warm cache revisit"}
             };
             for (const auto& [key, label] : labels) {
                 const auto& step = deep["observations"][key];
+                if (step.isNull() || (string(key)=="repeats" && page["measurements"].isObject())) continue;
                 out << "<details><summary>" << label
                     << badge(step["status"].isString() ? step["status"].asString() : "Not run") << "</summary>";
                 if (step.isObject()) {
@@ -1117,7 +1216,37 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                     detail.removeMember("after_jpeg");
                     detail.removeMember("screenshot_jpeg");
                     const auto& cache = std::as_const(detail)["assets"];
-                    if (cache.isArray()) {
+                    if (detail["controls"].isArray() && (string(key)=="controls" || string(key)=="slow-controls")) {
+                        out<<"<p>"<<escape(detail["profile"].asString())<<"</p>"
+                               "<div class=table-scroll><table><thead><tr><th>Control</th><th>Median open</th><th>Mouse</th><th>Keyboard</th><th>Touch</th></tr></thead><tbody>";
+                        for (const auto& row:detail["controls"]) {
+                            out<<"<tr><td>"<<escape(row["kind"].asString())<<" <code>"<<escape(row["selector"].asString())<<"</code></td><td>";
+                            if (row["median_open_ms"].isNumeric()) out<<row["median_open_ms"].asDouble()<<" ms";
+                            else out<<"—";
+                            for (const auto* mode:{"mouse","keyboard","touch"}) {
+                                unsigned visible=0;
+                                for(const auto& trial:row[mode]) if(trial["visible"].asBool()) ++visible;
+                                out<<"</td><td>";
+                                if (row[mode].empty()) out<<"—"; else out<<visible<<"/"<<row[mode].size()<<" opened";
+                            }
+                            out<<"</td></tr>";
+                        }
+                        out<<"</tbody></table></div><details><summary>Event timing and rendering work</summary>";
+                        readable_evidence(out,detail["controls"],origin);
+                        out<<"</details>";
+                    } else if (string(key)=="coverage" && (detail["scripts"].isArray() || detail["stylesheets"].isArray())) {
+                        out<<"<p>Estimated unused transfer uses the share of source offsets not covered in tested states. Compression and later interactions can change the result.</p>"
+                               "<div class=table-scroll><table><thead><tr><th>File</th><th>Transferred</th><th>Estimated unused</th></tr></thead><tbody>";
+                        for (const auto* kind:{"scripts","stylesheets"}) for (const auto& file:detail[kind]) {
+                            if(!file.isObject() || !file["url"].isString()) continue;
+                            out<<"<tr><td>";report_url(out,file["url"].asString(),origin);
+                            for (const auto* column:{"transfer_bytes","estimated_unused_bytes"})
+                                out<<"</td><td>"<<(file[column].isUInt64()?transfer_size(file[column].asUInt64()):"—");
+                            out<<"</td></tr>";
+                        }
+                        out<<"</tbody></table></div>";
+                        if(!detail["preloads"].empty()) readable_evidence(out,detail["preloads"],origin);
+                    } else if (cache.isArray()) {
                         out << "<p>" << detail["observed_transfer_bytes"].asUInt64() << " bytes transferred across sampled assets.</p>"
                                "<div class=table-scroll><table><thead><tr><th>Asset</th><th>Warm delivery</th>"
                                "<th>Warm bytes</th><th>Cold CDN status</th></tr></thead><tbody>";
@@ -1151,7 +1280,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         const auto& assets = quality["cache"]["assets"];
         if (!assets.empty()) {
             const auto flagged = [](const Value& asset) {
-                return !asset["issues"].empty() || asset["finding"].isString();
+                return !asset["third_party"].asBool() && (!asset["issues"].empty() || asset["finding"].isString());
             };
             const auto needs_attention = std::count_if(assets.begin(), assets.end(), flagged);
             out << "<details><summary>Asset cache policy" << badge(std::to_string(assets.size()) + " checked");
@@ -1167,6 +1296,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 out << "<tr><td>";
                 asset_link(asset["url"].asString());
                 out << "</td><td>";
+                if (asset["provider"].isString()) out << badge(asset["provider"].asString());
                 cache_tags(out, asset["headers"]["cache-control"].asString());
                 out << "</td><td>";
                 if (asset["freshness_seconds"].isNumeric()) {
@@ -1178,6 +1308,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
                 } else out << "Unspecified";
                 if (!needs_attention) { out << "</td></tr>"; continue; }
                 out << "</td><td style=\"text-align:left\">";
+                if (asset["third_party"].asBool()) { out << "</td></tr>"; continue; }
                 if (asset["issues"].isArray() && !asset["issues"].empty()) {
                     for (const auto& issue : asset["issues"])
                         out << "<p><strong>" << escape(issue["reason"].asString()) << "</strong><br>"
@@ -1331,7 +1462,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
     out << "<h2 id=all-findings>Findings</h2><div class=filters>"
            "<label>Search <input id=search type=search></label>"
            "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
-           "<option>warning</option><option>info</option></select></label>"
+           "<option>warning</option><option value=near_miss>Near miss</option><option>info</option></select></label>"
            "<label hidden>Category <select id=topic><option value=''>All</option></select></label>"
            "<label>Rule <select id=rule><option value=''>All</option>";
     for (const auto& [code, total] : counts)
@@ -1362,6 +1493,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             << escape(severity_label(issue.severity)) << "</span>";
         const bool multiple = group.urls.size() > 1;
         out << escape(issue.message);
+        if (issue.severity=="near_miss" && issue.evidence.isObject() && issue.evidence["margin"].isNumeric())
+            out<<" +"<<issue.evidence["margin"].asDouble()<<(issue.code.ends_with("_ms")?" ms":"");
+        if (issue.evidence.isObject() && issue.evidence["provider"].isString()) out<<badge(issue.evidence["provider"].asString());
         if (multiple) out << badge(std::to_string(group.urls.size()) + " URLs");
         if (group.regression) out << "<span data-regression>" << (multiple ? badge("Includes changes") : "") << "</span>";
         if (!multiple) for (const auto& status : group.urls.begin()->second) out << badge(status);
@@ -1373,6 +1507,8 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             if (multiple) for (const auto& status : statuses) out << badge(status);
             out << "</div>";
         }
+        const auto diagnosis=diagnose(issue);
+        out << "</dd><dt>Confidence</dt><dd>" << diagnosis.confidence << "/100</dd><dt>Reproduce</dt><dd>" << diagnosis.reproduce;
         out << "</dd><dt>Rule</dt><dd><code>" << escape(issue.code) << "</code></dd>";
         if (!issue.sitemap.empty()) {
             out << "<dt>Source</dt><dd>";
@@ -1519,7 +1655,7 @@ function filter(save = true) {
     if (!row.element.hidden) visible++;
   }
   document.querySelector('#count').textContent = visible ? visible + ' of ' + rows.length +
-    (rows.length === 1 ? ' finding' : ' findings') : 'No matches. Clear filters to see all findings.';
+    (rows.length === 1 ? ' finding' : ' findings') : changesOnly && !query && !allowed && !topic.value && !severity.value && !rule.value ? 'No new or worsened findings.' : 'No matches. Clear filters to see all findings.';
   document.querySelector('#reset').disabled = !(search.value || topic.value || severity.value || rule.value || allowed || changesOnly);
   if (save) {
     const values = new URLSearchParams();
@@ -1541,6 +1677,7 @@ document.querySelector('#reset').addEventListener('click', () => {
   search.focus();
 });
 restore();
+if (changed && !location.hash) changed.checked = true;
 filter(false);
 function reveal() {
   const match = /^#(finding-\d+|all-findings)$/.exec(location.hash);
@@ -1670,7 +1807,7 @@ Report report_from_json(const Value& value) {
             !finding["url"].isString() || !finding["message"].isString())
             throw std::runtime_error("Invalid finding in the report");
         auto severity = finding["severity"].asString();
-        if (severity != "info" && severity != "warning" && severity != "error")
+        if (severity != "near_miss" && severity != "info" && severity != "warning" && severity != "error")
             throw std::runtime_error("Invalid finding severity in the report");
         report.add(finding["severity"].asString(), finding["code"].asString(), finding["url"].asString(),
                    finding["message"].asString(), finding["sitemap"].asString(), finding["line"].asUInt(),

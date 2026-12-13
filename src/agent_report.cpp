@@ -36,7 +36,7 @@ string location(const string& raw, const string& origin) {
     return clean(raw);
 }
 
-unsigned rank(const string& severity) { return severity == "error" ? 0 : severity == "warning" ? 1 : 2; }
+unsigned rank(const string& severity) { return severity == "error" ? 0 : severity == "warning" ? 1 : severity=="near_miss" ? 3 : 2; }
 }
 
 string agent_findings(const Report& report) {
@@ -52,6 +52,8 @@ string agent_findings(const Report& report) {
     std::map<Key, std::set<string>> grouped;
     for (size_t i = 0; i < report.findings.size(); ++i) {
         const auto& row = report.findings[i];
+        if (report.baseline["current_status"].isArray() &&
+            report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)]=="recurring") continue;
         auto& occurrences = grouped[{rank(row.severity), row.code, clean(row.message), clean(row.fix)}];
         std::ostringstream item;
         item << location(row.url, origin);
@@ -87,9 +89,10 @@ string agent_findings(const Report& report) {
         }
         occurrences.insert(item.str());
     }
+    if (grouped.empty() && !report.findings.empty()) result << "No new or worsened findings.\n";
     for (const auto& [key, occurrences] : grouped) {
         const auto& [severity, code, message, fix] = key;
-        result << "\n" << (severity == 0 ? "ERROR" : severity == 1 ? "WARN" : "INFO") << ' ' << code << " — " << message << '\n';
+        result << "\n" << (severity == 0 ? "ERROR" : severity == 1 ? "WARN" : severity==3 ? "NEAR" : "INFO") << ' ' << code << " — " << message << '\n';
         if (!fix.empty()) result << "Fix: " << fix << '\n';
         for (const auto& item : occurrences) result << "- " << item << '\n';
     }

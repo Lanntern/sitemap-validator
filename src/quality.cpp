@@ -79,7 +79,15 @@ string location(const string& address) {
 }
 
 // Rank by observed network cost, never by speculative time or byte savings.
-void transfer_checks(const Url& page, const Value& assets, Value& result, Report& report) {
+string provider(const string& address, const string& origin) {
+    auto parsed = parse_url(address);
+    if (!parsed) return {};
+    if (parsed->origin == "https://static.cloudflareinsights.com" ||
+        parsed->path.starts_with("/cdn-cgi/")) return "CDN managed";
+    return parsed->origin != origin ? "Other origin" : "";
+}
+
+void transfer_checks(const Url& page, const string& origin, const Value& assets, Value& result, Report& report) {
     std::vector<const Value*> ranked;
     Json::UInt64 total = 0;
     for (const auto& asset : assets) {
@@ -110,7 +118,10 @@ void transfer_checks(const Url& page, const Value& assets, Value& result, Report
             if (emitted++ >= 40) return;
             evidence["transfer_bytes"] = size;
             evidence["observed_on"].append(page.absolute);
-            report.add("warning", string("performance.asset_") + rule, address, message, {}, 0, fix, evidence);
+            const auto owner = provider(address, origin);
+            if (!owner.empty()) evidence["provider"] = owner;
+            report.add(owner.empty() && string(rule)!="blocking" ? "warning" : "info", string("performance.asset_") + rule, address, message, {}, 0,
+                       owner.empty() ? fix : "Provider managed by default. If you control this asset, review its delivery configuration.", evidence);
         };
         if (hint["lazy_lcp"].asBool())
             flag("lazy_lcp", "The largest paint image uses lazy loading.",
@@ -170,7 +181,9 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
         evidence["private"] = settings.private_cache;
         if (settings.shared_age && !settings.private_cache && settings.store)
             evidence["shared_freshness_seconds"] = *settings.shared_age;
-        evidence["third_party"] = parsed && parsed->origin != (final_origin.empty() ? page.origin : final_origin);
+        const auto owner = provider(address, final_origin.empty() ? page.origin : final_origin);
+        evidence["third_party"] = !owner.empty();
+        if (!owner.empty()) evidence["provider"] = owner;
         if (settings.age) {
             evidence["freshness_seconds"] = *settings.age;
             evidence["remaining_freshness_seconds"] = *settings.age - std::min(*settings.age, age);
@@ -178,19 +191,19 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
         const bool editable = !evidence["third_party"].asBool();
         string code, message;
         if (!settings.store || settings.revalidate || !settings.age || *settings.age <= age) {
-            ++missed;
+            if (editable) ++missed;
             code = "cache.asset_not_fresh";
             message = "This static asset has no explicit reusable freshness for a repeat visit.";
         } else if (*settings.age < year) {
-            ++short_lived;
+            if (editable) ++short_lived;
             code = "cache.asset_short_ttl";
             message = "This static asset's freshness lifetime is below the strict one-year target.";
         } else if (!versioned) {
-            ++mutable_long;
+            if (editable) ++mutable_long;
             code = "cache.long_ttl_unversioned";
             message = "This long-cached asset has no recognized version or content hash in its filename.";
         } else if (!settings.immutable) {
-            ++mutable_long;
+            if (editable) ++mutable_long;
             code = "cache.versioned_without_immutable";
             message = "This versioned asset has no immutable directive.";
         }
@@ -223,10 +236,10 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
                 advice = "Add immutable if every content change produces a new URL.";
             }
             if (!editable)
-                advice = "Review the provider’s policy. If the license permits it, serve a fingerprinted copy from your own origin with a long cache lifetime.";
+                advice = "Provider policy. No site change needed unless you manage this origin.";
             if (settings.private_cache)
                 advice = "Keep private responses private. Set a longer browser lifetime only if it is appropriate for this representation.";
-            add_issue(code, reason, advice, editable && code == "cache.asset_not_fresh" ? "error" : "warning");
+            add_issue(code, reason, advice, !editable ? "info" : code == "cache.asset_not_fresh" ? "error" : "warning");
         }
         if (parsed && editable && settings.store && !settings.private_cache) {
             auto vary = "," + lower(read(asset["headers"], "vary")) + ",";
@@ -276,12 +289,16 @@ int timing(const Url& page, const Value& rendered, Value& result, Report& report
         if (!value.isNumeric()) continue;
         ++observed;
         if (value.asDouble() <= metric.warning) continue;
+        const bool near = metric.near(value.asDouble());
         const bool error = value.asDouble() > metric.error;
         penalty += metric.deduction(value.asDouble());
         Value evidence;
         evidence["metric"] = metric.label;
         evidence["value"] = value;
         evidence["strict_budget"] = metric.warning;
+        evidence["samples"] = rendered["sample_counts"][metric.key];
+        evidence["margin"] = value.asDouble() - metric.warning;
+        evidence["margin_percent"] = 100 * (value.asDouble() - metric.warning) / metric.warning;
         const char* guidance = metric.guidance;
         if (std::string_view(metric.key) == "lcp_ms" && phases.isObject()) {
             evidence["paint"] = phases;
@@ -296,8 +313,8 @@ int timing(const Url& page, const Value& rendered, Value& result, Report& report
             else guidance = "The first byte took the most time. Check redirects, edge cache hits and origin latency.";
             result["paint"]["guidance"] = guidance;
         }
-        report.add(error ? "error" : "warning", string("performance.") + metric.key, page.absolute,
-                   string(metric.label) + " exceeded the strict lab budget.", {}, 0, guidance, evidence);
+        report.add(near ? "near_miss" : error ? "error" : "warning", string("performance.") + metric.key, page.absolute,
+                   string(metric.label) + (near ? " was within 5% above target." : " exceeded the strict lab budget."), {}, 0, guidance, evidence);
     }
     result["observed_metrics"] = observed;
     return observed == 4 ? std::min(100, penalty) : -1;
@@ -562,10 +579,12 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
 Value audit_quality(const Options& options, const Url& url, const Value& rendered, const Value& assets,
                     const Value& axe, Report& report) {
     Value result;
-    if (!assets.empty()) transfer_checks(url, assets, result["transfer"], report);
+    if (!assets.empty()) transfer_checks(url, read(rendered, "page_origin").empty() ? url.origin : read(rendered, "page_origin"), assets, result["transfer"], report);
     const auto network_penalty = cache_checks(url, read(rendered, "page_origin"), assets, result["cache"], report);
     const auto timing_penalty = timing(url, rendered, result["lab"], report);
-    if (!assets.empty() && assets.size() < 1500) result["cache"]["score"] = 100 - network_penalty;
+    if (assets.size() < 1500 && std::ranges::any_of(result["cache"]["assets"],
+            [](const Value& asset){return !asset["third_party"].asBool();}))
+        result["cache"]["score"] = 100 - network_penalty;
     if (assets.size() >= 1500)
         report.add("warning", "cache.observation_limit", url.absolute, "The browser asset observation limit was reached.");
     if (timing_penalty >= 0) result["lab"]["score"] = 100 - timing_penalty;
