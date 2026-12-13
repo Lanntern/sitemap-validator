@@ -58,6 +58,9 @@ string agent_findings(const Report& report) {
         std::ostringstream item;
         item << location(row.url, origin);
         if (!row.sitemap.empty() && row.sitemap != row.url) item << " in " << location(row.sitemap, origin);
+        const auto& files = report.source_history["affected_sources"][row.url];
+        if (files.isArray()) for (const auto& file : files)
+            if (file.isString()) item << " | mapped source " << clean(file.asString());
         if (row.line) item << ':' << row.line;
         if (report.baseline["current_status"].isArray()) {
             const auto status = report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)].asString();

@@ -165,7 +165,7 @@ final class Engine {
             }
         }
         try Task.checkCancellation()
-        if status != 0 && !(findingsAreSuccess && status == 1) {
+        if status != 0 && !(findingsAreSuccess && (status == 1 || status == 3)) {
             let input = try? FileHandle(forReadingFrom: log)
             defer { try? input?.close() }
             if let end = try? input?.seekToEnd() {
@@ -704,6 +704,7 @@ final class Workspace: ObservableObject {
             try Task.checkCancellation()
             try? FileManager.default.removeItem(at: json)
             try? FileManager.default.removeItem(at: baseline)
+            guard selectedReport?.id == record.id, previous(for: record).contains(where: { $0.id == other.id }) else { return }
             comparisonWork.append(stage)
             comparison = Comparison(currentID: record.id, previousID: other.id, html: html)
             retained = true
@@ -819,7 +820,11 @@ final class Workspace: ObservableObject {
         return try? displayedReport?.content.get()
     }
 
+    private var renderID = UUID()
+
     func display(_ record: ReportRecord) async {
+        renderID = UUID()
+        let request = renderID
         if availableHTML(record) != nil { return }
         var stage: URL?
         var retained = false
@@ -850,17 +855,17 @@ final class Workspace: ObservableObject {
             }
             try FileManager.default.removeItem(at: json)
             try Task.checkCancellation()
-            guard selectedReport?.id == record.id else { return }
+            guard renderID == request, selectedReport?.id == record.id else { return }
             comparisonWork.append(folder)
             retained = true
-            if let automatic, comparison?.currentID != record.id,
+            if let automatic, !dismissedAutomaticComparison.contains(record.id), comparison?.currentID != record.id,
                records.contains(where: { $0.id == automatic.previousID }) {
                 comparison = automatic
             }
             displayedReport = DisplayedReport(id: record.id, content: .success(html))
         } catch is CancellationError {
         } catch {
-            if selectedReport?.id == record.id { displayedReport = DisplayedReport(id: record.id, content: .failure(error)) }
+            if !Task.isCancelled, renderID == request, selectedReport?.id == record.id { displayedReport = DisplayedReport(id: record.id, content: .failure(error)) }
         }
     }
 

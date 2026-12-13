@@ -30,6 +30,7 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable, Sendable {
 struct ScanOptions: Codable, Equatable, Sendable {
     var mode: ScanMode = .standard
     var browser = false
+    var browserWorkers: Int? = nil
     var strictQuality: Bool? = nil
     var experiments: Bool? = nil
     var browserScenarios: Bool? = nil
@@ -97,6 +98,11 @@ struct ScanOptions: Codable, Equatable, Sendable {
             if browser || strictQuality == true {
                 guard let browserPath else { throw AppError.browserMissing }
                 result += ["--browser", browserPath.path]
+                if strictQuality != true, let count = browserWorkers, count > 1,
+                   !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                   ProcessInfo.processInfo.thermalState == .nominal {
+                    result += ["--browser-jobs", String(min(count, 4))]
+                }
             }
             if strictQuality == true {
                 if experiments == true { result += ["--experiments"] }

@@ -298,6 +298,60 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(status, result.returncode, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def test_live_output_aliases_are_rejected_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp)/"baseline.json"
+            file.write_text("unchanged")
+            for args in (["--html",file,"--csv",file], ["--json",file,"--baseline",file],
+                         ["--html",file,"--copy-style",file]):
+                result = subprocess.run([BINARY,self.base,*args],capture_output=True,timeout=10)
+                self.assertEqual(2,result.returncode)
+                self.assertEqual("unchanged",file.read_text())
+
+    def test_unmeasured_retest_is_inconclusive(self):
+        r=self.audit("--sitemap-only","--retest","performance.scroll_stalls",status=3)
+        self.assertFalse(r["coverage_complete"])
+        self.assertEqual("inconclusive",r["diagnostics"]["retest_status"])
+        self.assertIn("retest.inconclusive",{f["code"] for f in r["findings"]})
+
+    def test_baseline_requires_positive_cache_observation(self):
+        old=self.audit("--sitemap-only","--fail-on","never")
+        asset=self.base+"/bundle.js"
+        old["findings"]=[dict(severity="warning",code="cache.asset_short_ttl",url=asset,message="Short cache")]
+        with tempfile.TemporaryDirectory() as d:
+            base=Path(d)/"base.json"
+            base.write_text(json.dumps(old))
+            r=self.audit("--sitemap-only","--fail-on","never","--baseline",str(base))
+            self.assertFalse(r["baseline"]["fixed"])
+            self.assertEqual(asset,r["baseline"]["unverified"][0]["url"])
+
+    @unittest.skipIf(os.name=="nt","The fixture uses POSIX descriptors")
+    def test_browser_workers_preserve_order_and_reject_stale_events(self):
+        args=["--sitemap-only","--browser",str(PROJECT/"tests/fake-chromium"),"--browser-wait","0",
+              "--fail-on","never","--browser-url","/console","--browser-url","/quality"]
+        serial=self.audit(*args)
+        parallel=self.audit(*args,"--browser-jobs","2")
+        self.assertEqual([self.base+"/console",self.base+"/quality"],
+                         [p["requested_url"] for p in parallel["browser_pages"]])
+        self.assertEqual(serial["findings"],parallel["findings"])
+        reversed_order=self.audit(*args[:-4],"--browser-url","/quality","--browser-url","/console")
+        self.assertNotEqual(serial["audit_profile"],reversed_order["audit_profile"])
+        failed=self.audit(*args[:-4],"--browser-url","/stale-load","--timeout","1")
+        self.assertIn("browser.scan_failed",{f["code"] for f in failed["findings"]})
+
+    @unittest.skipIf(os.name=="nt","The fixture uses POSIX descriptors")
+    def test_dependency_expansion(self):
+        with tempfile.TemporaryDirectory() as d:
+            data=Path(d)/"scan.json"
+            asset={"url":self.base+"/shared.js"}
+            data.write_text(json.dumps({"target":self.base+"/","browser_pages":[
+                {"requested_url":self.base+path,"quality":{"cache":{"assets":[asset]}}}
+                for path in ("/quality","/console","/quality")]}))
+            r=self.audit("--changed-only","--changed","/shared.js","--affected-by",str(data),
+                         "--browser",str(PROJECT/"tests/fake-chromium"),"--browser-wait","0","--fail-on","never")
+            self.assertEqual([self.base+"/console",self.base+"/quality"],
+                             [p["requested_url"] for p in r["browser_pages"]])
+
     def test_retest_scopes_findings_and_preserves_audit_errors(self):
         result = self.audit("--retest", "lastmod.missing", "--fail-on", "never")
         self.assertIn("lastmod.missing", {row["code"] for row in result["findings"]})
@@ -449,7 +503,8 @@ class AuditTest(unittest.TestCase):
                 self.assertEqual(["lastmod.invalid"], [x["code"] for x in report["baseline"]["recurring"]])
                 self.assertEqual(["lastmod.missing"], [x["code"] for x in report["baseline"]["fixed"]])
                 partial = self.audit("--only", "sitemap", "--baseline", str(baseline), "--new-only", "--max-pages", "1",
-                                     target="/state.xml")
+                                     target="/state.xml", status=1)
+                self.assertFalse(partial["baseline"]["comparable_scope"])
                 self.assertEqual([], partial["baseline"]["fixed"])
                 self.assertEqual(1, len(partial["baseline"]["unverified"]))
                 self.server.audit_state = 2
@@ -677,12 +732,21 @@ class AuditTest(unittest.TestCase):
                   {"id":3,"method":"tools/call","params":{"name":"audit_site","arguments":{"url":"other"}}},
                   {"id":4,"method":"tools/call","params":{"name":"audit_site"}},
                   {"id":5,"method":"tools/call","params":{"name":"last_report"}}]
+        for i, (name, args) in enumerate([
+            ("compare_runs", {}), ("get_regressions", {}),
+            ("verify_fix", {"rule":"test.absent"}), ("get_dependencies", {"url":"other"})
+        ], start=6):
+            requests.append({"id":i,"method":"tools/call","params":{"name":name,"arguments":args}})
         lines="".join(json.dumps(dict(r,jsonrpc="2.0"))+"\n" for r in requests)
         run=subprocess.run([BINARY,"mcp",self.base+"/discovery.xml","--sitemap-only"],
                            text=True,input=lines,capture_output=True,timeout=20,check=True)
         replies=[json.loads(line) for line in run.stdout.splitlines()]
-        self.assertEqual(len(replies),5)
-        self.assertEqual(len(replies[1]["result"]["tools"]),2)
+        self.assertEqual(len(replies),9)
+        for reply in replies[5:7]:
+            self.assertTrue(reply["result"]["content"][0]["text"])
+        self.assertIn("Inconclusive",replies[7]["result"]["content"][0]["text"])
+        self.assertEqual(replies[8]["error"]["code"],-32602)
+        self.assertTrue({"get_dependencies","get_regressions","verify_fix","explain_finding"} <= {t["name"] for t in replies[1]["result"]["tools"]})
         self.assertEqual(replies[2]["error"]["code"],-32602)
         self.assertEqual(replies[3]["result"]["content"],replies[4]["result"]["content"])
 

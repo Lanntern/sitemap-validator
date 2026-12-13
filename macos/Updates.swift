@@ -24,15 +24,19 @@ final class AppUpdates: ObservableObject {
         self.cancel = cancel
     }
 
+    private var completionID = UUID()
+
     fileprivate func finishCheck(_ text: String? = nil) {
         holdForRelaunch?(false)
+        completionID = UUID()
+        let token = completionID
         checking = false
         cancel = nil
         progress = text
         if let text {
             Task {
                 try? await Task.sleep(for: .seconds(4))
-                if !checking && progress == text { progress = nil }
+                if completionID == token && !checking && progress == text { progress = nil }
             }
         }
     }
