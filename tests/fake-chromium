@@ -94,6 +94,18 @@ while packet := incoming.read(1):
             event("Network.responseReceived", {
                 "type": "Script", "response": {"url": address + "missing.js", "status": 404},
             })
+        if "/perf-fixture" in address:
+            for i, (name, kind, mime, size, encoding) in enumerate([
+                    ("site.js", "Script", "text/javascript", 24000, ""),
+                    ("theme.css", "Stylesheet", "text/css", 34000, "br"),
+                    ("hero.webp", "Image", "image/webp", 98304, ""),
+                    ("again.js", "Script", "text/javascript", 234, ""),
+                    ("again.js", "Script", "text/javascript", 345, "")]):
+                resource = urljoin(address, "/" + name)
+                event("Network.requestWillBeSent", {"requestId": str(i), "request": {"url": resource}})
+                event("Network.responseReceived", {"type": kind, "requestId": str(i), "response": {
+                    "url": resource, "status": 200, "headers": {"Content-Type": mime, "Content-Encoding": encoding}}})
+                event("Network.loadingFinished", {"requestId": str(i), "encodedDataLength": size})
         if address.endswith("/image-test"):
             event("Network.responseReceived", {"type": "Image", "requestId": "image", "response": {
                 "url": address + "/hero.avif", "status": 200,
@@ -129,6 +141,11 @@ while packet := incoming.read(1):
             if "/typo-fixture" in address:
                 result["result"]["value"].update(language="sv" if "swedish" in address else "en",
                     text="Recieved, recieved! recieving definitely successful successfully necessary Lanntern Gryphline TEH adress teh DEFInately https://test/definately user@definately.com definately_key ødefinately")
+        elif "entry.renderBlockingStatus" in expression:
+            result = {"result": {"value": [
+                {"url": urljoin(address, "/theme.css"), "blocking_ms": 180},
+                {"url": urljoin(address, "/hero.webp"), "ratio": 2, "intrinsic": "800 × 800",
+                 "display": "400 × 400", "lazy_lcp": True}]}}
         elif "canvas.toDataURL('image/webp'" in expression:
             result = {"result": {"value": [{"url": address + "/hero.avif", "data": "UklGRg=="}]}}
         elif "counts.skipped_external" in expression:

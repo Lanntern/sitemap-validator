@@ -78,6 +78,71 @@ string location(const string& address) {
     return parsed->path.substr(parsed->path.rfind('/') + 1);
 }
 
+// Rank by observed network cost, never by speculative time or byte savings.
+void transfer_checks(const Url& page, const Value& assets, Value& result, Report& report) {
+    std::vector<const Value*> ranked;
+    Json::UInt64 total = 0;
+    for (const auto& asset : assets) {
+        if (!asset["cold_transfer_bytes"].isUInt64()) continue;
+        total += asset["cold_transfer_bytes"].asUInt64();
+        ranked.push_back(&asset);
+    }
+    if (ranked.empty()) return;
+    auto bytes = [](const Value* a) { return (*a)["cold_transfer_bytes"].asUInt64(); };
+    std::stable_sort(ranked.begin(), ranked.end(), [&](auto a, auto b) { return bytes(a) > bytes(b); });
+    result["bytes"] = total;
+    result["measured"] = static_cast<unsigned>(ranked.size());
+    result["observed"] = assets.size();
+    unsigned emitted = 0;
+    for (const auto* item : ranked) {
+        const auto& asset = *item;
+        const auto size = bytes(item);
+        const auto type = read(asset, "type");
+        const auto& hint = asset["timing_hint"];
+        const auto& headers = asset["headers"];
+        const auto encoding = lower(trim(read(headers, "content-encoding")));
+        const auto mime = lower(read(headers, "content-type"));
+        const bool script = type == "Script", css = type == "Stylesheet";
+        const bool text = (script && (mime.contains("javascript") || mime.contains("ecmascript"))) ||
+                          (css && mime.starts_with("text/css")) || mime.starts_with("image/svg+xml");
+        const auto address = read(asset, "url");
+        auto flag = [&](const char* rule, const char* message, const char* fix, Value evidence = {}) {
+            if (emitted++ >= 40) return;
+            evidence["transfer_bytes"] = size;
+            evidence["observed_on"].append(page.absolute);
+            report.add("warning", string("performance.asset_") + rule, address, message, {}, 0, fix, evidence);
+        };
+        if (hint["lazy_lcp"].asBool())
+            flag("lazy_lcp", "The largest paint image uses lazy loading.",
+                 "Remove loading=lazy from this image. Expose its URL in the initial HTML and consider fetchpriority=high.");
+        if (asset["network_requests"].asUInt() > 1) {
+            Value evidence;
+            evidence["requests"] = asset["network_requests"];
+            flag("repeated", "The same URL transferred more than once during initial load.",
+                 "Check duplicate imports, preload credentials, request destinations and response variation before removing requests.", evidence);
+        }
+        if (text && size >= 16 * 1024 && (encoding.empty() || encoding == "identity") && asset["network_requests"].asUInt() == 1)
+            flag("compression", "A text asset transferred without compression.",
+                 "Enable Brotli or gzip for this MIME type at the origin or CDN. Verify Content-Encoding and Vary: Accept-Encoding.");
+        if ((script || css) && hint["blocking_ms"].isNumeric() && hint["blocking_ms"].asDouble() >= 100) {
+            Value evidence;
+            evidence["request_duration_ms"] = hint["blocking_ms"];
+            flag("blocking", "A render-blocking request took at least 100 ms.",
+                 script ? "Use defer for ordered scripts that can wait for HTML parsing. Check dependencies before using async."
+                        : "Keep first-view styles critical. Split unrelated rules by route or media query and check for unstyled content.", evidence);
+        }
+        if (type == "Image" && mime.starts_with("image/") && !mime.starts_with("image/svg") &&
+            size >= 50 * 1024 && hint["ratio"].isNumeric() && hint["ratio"].asDouble() >= 2 && !hint["uncertain"].asBool()) {
+            Value evidence;
+            evidence["source_pixels"] = hint["intrinsic"];
+            evidence["display_pixels"] = hint["display"];
+            flag("oversized", "This raster image is at least twice the displayed dimensions.",
+                 "Generate smaller variants and set srcset and sizes for this layout. Keep the original for zoom or larger screens.", evidence);
+        }
+    }
+    if (emitted > 40) result["omitted"] = emitted - 40;
+}
+
 int cache_checks(const Url& page, const string& final_origin, const Value& assets, Value& result, Report& report) {
     static const std::regex version(R"((?:^|[._-])(?:[0-9a-f]{8,}|[0-9]+\.[0-9]+\.[0-9]+|v[0-9]+)(?:[._-]|$))", std::regex::icase);
     static const std::regex build_hash(R"(-([A-Za-z0-9_-]{8,16})\.[A-Za-z0-9]+$)");
@@ -89,6 +154,7 @@ int cache_checks(const Url& page, const string& final_origin, const Value& asset
         "Keep personalized responses private and HTML revalidatable.";
     for (const auto& asset : assets) {
         auto evidence = asset;
+        evidence.removeMember("timing_hint");
         const auto address = read(asset, "url");
         const auto parsed = parse_url(address);
         const auto settings = policy(asset["headers"]);
@@ -496,6 +562,7 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
 Value audit_quality(const Options& options, const Url& url, const Value& rendered, const Value& assets,
                     const Value& axe, Report& report) {
     Value result;
+    if (!assets.empty()) transfer_checks(url, assets, result["transfer"], report);
     const auto network_penalty = cache_checks(url, read(rendered, "page_origin"), assets, result["cache"], report);
     const auto timing_penalty = timing(url, rendered, result["lab"], report);
     if (!assets.empty() && assets.size() < 1500) result["cache"]["score"] = 100 - network_penalty;

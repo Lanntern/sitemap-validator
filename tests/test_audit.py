@@ -210,7 +210,7 @@ A brief introduction.
         elif self.path == "/quality.js":
             content_type = "text/javascript"
             extra["Cache-Control"] = "no-store"
-            body = "window.fixture = true;"
+            body = "window.fixture = true;" + " " * 20000
         elif self.path == "/console":
             body = """<!doctype html><meta name="robots" content="noindex"><title>Fixture</title>
 <h1>Fixture</h1><script src="/gone"></script><script>console.error("fixture console error");
@@ -863,6 +863,26 @@ class AuditTest(unittest.TestCase):
             self.assertNotIn("<script>", rendered)
 
     @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
+    def test_download_opportunities(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            html = Path(tmp) / "performance.html"
+            report = self.audit("--sitemap-only", "--browser", str(PROJECT / "tests/fake-chromium"),
+                                "--quality", "--browser-url", "/perf-fixture-a", "--browser-url", "/perf-fixture-b",
+                                "--browser-wait", "0", "--fail-on", "never", "--html", str(html))
+            issues = [f for f in report["findings"] if f["code"].startswith("performance.asset_")]
+            self.assertEqual(len(issues), 5, issues)
+            indexed = {f["code"].split("_", 1)[1]: f for f in issues}
+            self.assertEqual(set(indexed), {"compression", "blocking", "repeated", "oversized", "lazy_lcp"})
+            self.assertTrue(indexed["compression"]["url"].endswith("/site.js"))
+            self.assertEqual(indexed["repeated"]["evidence"]["transfer_bytes"], 579)
+            self.assertEqual(len(indexed["blocking"]["evidence"]["observed_on"]), 2)
+            self.assertEqual(report["browser_pages"][0]["quality"]["transfer"]["bytes"], 156883)
+            view = html.read_text(encoding="utf-8")
+            self.assertIn("192 KiB", view)
+            self.assertIn(">Render blocking</a>", view)
+            self.assertIn(">Image size</a>", view)
+
+    @unittest.skipIf(os.name == "nt", "The fixture uses POSIX descriptors")
     def test_cache_view(self):
         with tempfile.TemporaryDirectory() as tmp:
             html = Path(tmp) / "preview.html"
@@ -1013,6 +1033,7 @@ class AuditTest(unittest.TestCase):
         self.assertTrue({"a11y.button-name", "copy.possible_typo", "copy.date_format", "cache.asset_not_fresh"}.issubset(codes),
                         report["findings"])
         quality = report["browser_pages"][0]["quality"]
+        self.assertIn("performance.asset_compression", codes)
         self.assertIsNotNone(quality["lab"]["ttfb_ms"])
         self.assertIsNotNone(quality["lab"]["cls"])
         self.assertTrue(quality["accessibility"]["version"].startswith("4."))
