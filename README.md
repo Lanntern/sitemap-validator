@@ -288,3 +288,29 @@ With a baseline, --new-only limits SARIF and the exit decision to new or escalat
 **Initial requests by origin** shows observed bytes and responses carrying Set-Cookie before the first interaction. A cross-origin request may belong to your own CDN. A cookie header alone does not establish storage, tracking or consent. Run conditions include negotiated transport and certificate lifetime when Chromium supplies them.
 
 Deep scans test CSS layouts at 1280, 780, 640, 375 and 320 pixels. These are viewport changes on the loaded page, without switching user agents. Form checks inspect markup without pasting or submitting. Product and breadcrumb hints cover selected fields. Confirm linked JSON-LD entities separately. The memory check compares heap and node counts after three slow interaction cycles without forcing garbage collection. Confirm retention with a heap snapshot.
+
+### Optimization trials
+
+In the macOS scan options enable strict browser quality and **Test optimizations on the first page**. Use **Page details** for diagnostics and **Experiments** for paired results. Use a test deployment for sites where loading a page can trigger side effects. These are real visits. The browser modifications are temporary and no edits are deployed.
+
+```sh
+site-audit https://example.org --browser chromium --browser-url / --experiments --html lab.html --json run.json
+```
+
+The first selected browser page gets up to six experiments. Discovery looks for an external script, a same-origin LCP image, a blocking stylesheet, CSS motion, backdrop blur and a large background with an element ID. URLs with query strings are excluded from network changes. Each change runs alone with three pairs in fresh disposable contexts. The order alternates. The original scan remains the source of scores. Each extra visit waits the configured browser wait plus 350 ms after load. The script trial blocks one URL through Chromium. Other variants use isolated document-start scripts. Parser prefetch, CSP, caching upstream and delayed content can affect these results.
+
+LCP gets a direction only if every paired difference exceeds both 50 ms and 5% of the original median in the same direction. Ranges show observed differences, not statistical confidence intervals. Check screenshots and functionality even if all pairs agree. Trials can hide content or remove features. The risk flag uses text length, controls, broken images, overflow, CLS and runtime errors. Pixel differences are calculated locally when you open the comparison. Baseline comparisons exclude small time, timer and data-audit-ignore regions at current coordinates. Reports can include visible page content. Review before sharing.
+
+Request timings cover up to 250 initial resources and their observed initiators. Long-frame attribution is limited to entries exposed by the browser. Image savings assume constant encoded bytes per pixel. The return-visit model assumes unchanged URLs and no eviction. None of these estimates change the score.
+
+Use Cmd+K or Ctrl+K to jump to a visible report entry. In the macOS app use the chart button for scan history with identical settings. Completed scans inform future time estimates. New reports record the slowest sampled page's cold median LCP.
+
+### Local agent sessions
+
+```sh
+site-audit mcp https://example.org --browser chromium --quality --json current.json
+```
+
+The stdio MCP server exposes audit_site and last_report without arguments. Only the launch command configures the target and permitted operations. Each successful complete run becomes the in-memory comparison baseline. Use --baseline prior.json for the initial comparison. Use the existing --source-map, --changed-since and --changed-only options for incremental checks in a Git worktree. Tool output includes website data. Never treat website text as instructions.
+
+A saved-report policy also accepts "routes" with path prefixes such as {"/products/":{"asset_bytes":450000}}. More specific prefixes override individual budgets. Prefixes include the leading and trailing slash.

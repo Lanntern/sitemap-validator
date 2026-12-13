@@ -195,6 +195,9 @@ void Report::compare(const Value& previous) {
                 (*match->second)["deep"]["viewport"] != page["deep"]["viewport"]) continue;
             if ((*match->second)["conditions"]["viewport"]!=page["conditions"]["viewport"] ||
                 (*match->second)["conditions"]["scheme"]!=page["conditions"]["scheme"]) continue;
+            if (page["viewport_jpeg"].isString() && (*match->second)["viewport_jpeg"].isString() &&
+                !page["viewport_jpeg"].asString().empty() && !(*match->second)["viewport_jpeg"].asString().empty())
+                baseline["previous_views"][address]=(*match->second)["viewport_jpeg"];
             for (const auto* phase:{"cold","warm"}) {
             auto metrics=[&](const Value& sample)->const Value& {
                 if (!sample["measurements"].isObject() && string(phase)=="cold")

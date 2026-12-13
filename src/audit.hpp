@@ -68,7 +68,7 @@ struct Options {
     string gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
-    bool sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
+    bool experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
     unsigned quality_pages = 3, repeat = 3, pagespeed_pages = 3;
     string pagespeed;
     string axe_script, typo_dictionary, date_format, copy_style;

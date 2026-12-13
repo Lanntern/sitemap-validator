@@ -25,13 +25,33 @@ inline bool active(const string& date) {
 inline void apply(Report& report, const Value& policy) {
     if (!policy.isObject()) throw std::runtime_error("Expected a project policy object");
     for (const auto& key : policy.getMemberNames())
-        if (key!="budgets" && key!="accept") throw std::runtime_error("Unknown policy field: "+key);
-    const auto& limits=policy["budgets"];
-    if (policy.isMember("budgets") && !limits.isObject()) throw std::runtime_error("Expected budgets object");
-    if (limits.isObject()) for (const auto& key:limits.getMemberNames()) {
-        if ((key!="lcp_ms" && key!="asset_bytes" && key!="requests") || !limits[key].isUInt64())
-            throw std::runtime_error("Unknown budget or invalid limit: "+key);
-        for (const auto& page:report.browsers) {
+        if (key!="budgets" && key!="routes" && key!="accept") throw std::runtime_error("Unknown policy field: "+key);
+    auto validate=[](const Value& limits) {
+        if (!limits.isObject()) throw std::runtime_error("Expected budgets object");
+        for (const auto& key:limits.getMemberNames())
+            if ((key!="lcp_ms" && key!="asset_bytes" && key!="requests") || !limits[key].isUInt64())
+                throw std::runtime_error("Unknown budget or invalid limit: "+key);
+    };
+    if (policy.isMember("budgets")) validate(policy["budgets"]);
+    const auto& routes=policy["routes"];
+    std::vector<string> prefixes;
+    if (policy.isMember("routes")) {
+        if (!routes.isObject() || routes.size()>256) throw std::runtime_error("Expected at most 256 route prefixes");
+        prefixes=routes.getMemberNames();
+        for (const auto& prefix:prefixes) {
+            if (!prefix.starts_with("/") || !prefix.ends_with("/")) throw std::runtime_error("Route prefixes must start and end with /");
+            validate(routes[prefix]);
+        }
+        std::ranges::sort(prefixes,{},&string::size);
+    }
+    if (report.browsers.empty() && (!prefixes.empty() || !policy["budgets"].empty()))
+        throw std::runtime_error("Budgets require a browser scan");
+    for (const auto& page:report.browsers) {
+        auto limits=policy.get("budgets",Value(Json::objectValue));
+        const auto address=parse_url(page["requested_url"].asString());
+        for (const auto& prefix:prefixes) if (address && address->path.starts_with(prefix))
+            for (const auto& name:routes[prefix].getMemberNames()) limits[name]=routes[prefix][name];
+        for (const auto& key:limits.getMemberNames()) {
             const auto& lcp=page["measurements"]["cold"]["metrics"]["lcp_ms"];
             Value observed;
             string fix;
@@ -62,7 +82,6 @@ inline void apply(Report& report, const Value& policy) {
             report.add(observed.asDouble()<limits[key].asDouble()*1.05?"near_miss":"warning",
                        "budget."+key,url,string(label)+" exceeded the project budget.",{},0,fix,evidence);
         }
-        if (report.browsers.empty()) throw std::runtime_error("Budgets require a browser scan");
     }
     const auto& accept=policy["accept"];
     if (policy.isMember("accept") && (!accept.isArray() || accept.size()>500))

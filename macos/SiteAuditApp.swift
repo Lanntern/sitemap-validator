@@ -1,4 +1,5 @@
 import AppKit
+import Charts
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
@@ -564,10 +565,56 @@ struct WorkspaceView: View {
     }
 }
 
+private struct ScanTrends: View {
+    let records: [ReportRecord]
+    @Environment(\.dismiss) private var dismiss
+    @State private var speed = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Scan history").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Picker("Metric", selection: $speed) {
+                Text("Errors and warnings").tag(false)
+                Text("Slowest median LCP").tag(true)
+            }.pickerStyle(.segmented).labelsHidden()
+            let samples = records.filter { $0.snapshot.coverageComplete && (!speed || $0.snapshot.summary.worstLCP != nil) }
+            if samples.isEmpty {
+                ContentUnavailableView("No complete measurements", systemImage: "chart.xyaxis.line")
+            } else {
+                Chart(samples) { record in
+                    let summary = record.snapshot.summary
+                    let value = speed ? (summary.worstLCP ?? 0) : Double(summary.errors + summary.warnings)
+                    LineMark(x: .value("Scan", record.metadata.created), y: .value(speed ? "LCP (ms)" : "Issues", value))
+                        .symbol(.circle)
+                }.frame(height: 154)
+            }
+            List(records) { record in
+                let summary = record.snapshot.summary
+                HStack {
+                    Text(record.metadata.created.formatted(date: .abbreviated, time: .shortened))
+                    if !record.snapshot.coverageComplete { Text("Partial").foregroundStyle(.secondary) }
+                    if let note = record.metadata.note { Text(note).lineLimit(1).help(note) }
+                    Spacer()
+                    if speed {
+                        Text(summary.worstLCP.map { $0.formatted(.number.precision(.fractionLength(0))) + " ms" } ?? "—")
+                    } else {
+                        Text("\(summary.errors) errors, \(summary.warnings) warnings")
+                    }
+                }.monospacedDigit()
+            }
+        }.padding(20).frame(width: 540, height: 480)
+    }
+}
+
 struct ReportDetail: View {
     @ObservedObject var workspace: Workspace
     let report: ReportRecord
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showTrends = false
     @State private var compareSheet = false
     @State private var previousID: UUID?
 
@@ -606,6 +653,11 @@ struct ReportDetail: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: activeComparison?.html)
         .navigationTitle(report.title)
         .task(id: report.id) { await workspace.display(report) }
+        .sheet(isPresented: $showTrends) {
+            ScanTrends(records: workspace.records.filter {
+                $0.snapshot.target == report.snapshot.target && $0.metadata.options == report.metadata.options
+            })
+        }
         .sheet(isPresented: $compareSheet) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Compare Reports").font(.title2.bold())
@@ -637,6 +689,8 @@ struct ReportDetail: View {
 
     private var scanActions: some View {
         HStack(spacing: 8) {
+            Button("Scan history", systemImage: "chart.xyaxis.line") { showTrends = true }
+                .labelStyle(.iconOnly).buttonStyle(.borderless).help("Trends for the same scan settings")
             compareButton.buttonStyle(.borderless).fixedSize()
             ScheduleMenu(schedule: workspace.savedSite(for: report)?.schedule,
                          denied: workspace.scheduledNotificationDenied) {
@@ -815,6 +869,10 @@ private struct ScanStatusView: View {
                 if let started = workspace.phase.started {
                     TimelineView(.periodic(from: started, by: 1)) { context in
                         let elapsed = max(0, Int(context.date.timeIntervalSince(started)))
+                        if scanning, let expected = workspace.estimateSeconds, expected > elapsed {
+                            Text("About \(max(1, (expected - elapsed + 59) / 60)) min left")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         Text(Duration.seconds(elapsed).formatted(.time(pattern: .minuteSecond)))
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
