@@ -1,3 +1,4 @@
+#include "journeys.hpp"
 #include "experience.hpp"
 #include "review.hpp"
 #include "experiments.hpp"
@@ -695,7 +696,8 @@ public:
                         resume=Clock::now()+std::chrono::seconds(5);
                         return;
                     }
-                    const bool deny=kind=="script" && address==field(trial,"target");
+                    const bool deny=(kind=="script" && address==field(trial,"target")) ||
+                        (kind=="analytics" && std::ranges::any_of(trial["targets"],[&](const Value& t){return t==address;}));
                     if (deny) {blocked=true;reply["errorReason"]="BlockedByClient";}
                     cdp.send(deny?"Fetch.failRequest":"Fetch.continueRequest",reply,session,deadline);
                     return;
@@ -781,7 +783,15 @@ public:
             add_script(quality_observer);
             set_cache(false);
         }
-        if (testing && kind!="control" && kind!="script" && kind!="delay") {
+        const bool journey=kind=="journey" || kind=="reject" || kind=="accept";
+        if (journey) {
+            Json::StreamWriterBuilder writer;
+            writer["indentation"]="";
+            const auto code=string(journeys::boot)+"("+Json::writeString(writer,Value(url.absolute))+","+
+                Json::writeString(writer,Value(kind))+")";
+            add_script(code.c_str());
+        }
+        if (testing && !journey && kind!="analytics" && kind!="control" && kind!="script" && kind!="delay") {
             Json::StreamWriterBuilder writer;
             writer["indentation"]="";
             const auto code=string(experiments::install)+"("+Json::writeString(writer,Value(kind))+","+
@@ -812,13 +822,28 @@ public:
             world["frameId"]=frame_id;world["worldName"]="SiteAuditQuality";
             input["contextId"]=call("Page.createIsolatedWorld",world)["executionContextId"];
             input["returnByValue"]=true;
+            if (journey) {
+                deadline=Clock::now()+std::chrono::seconds(std::max(options.timeout,30u));
+                input["awaitPromise"]=true;
+                input["expression"]="globalThis.runJourney?.()";
+                auto result=call("Runtime.evaluate",input)["result"]["value"];
+                if (!result.isObject()) throw std::runtime_error("Journey unavailable");
+                if (kind!="journey" && result["dismissed"].asBool()) {
+                    navigate("about:blank");navigate(url.absolute);wait_events(options.browser_wait);
+                    world["frameId"]=call("Page.getFrameTree")["frameTree"]["frame"]["id"];
+                    input["contextId"]=call("Page.createIsolatedWorld",world)["executionContextId"];
+                    input["expression"]="!!document.querySelector('button[data-site-audit-"+kind+"]')?.getClientRects().length";
+                    result["banner_returned"]=call("Runtime.evaluate",input)["result"]["value"];
+                }
+                return result;
+            }
             input["expression"]=quality_snapshot;
             const auto sample=call("Runtime.evaluate",input)["result"]["value"];
             input["expression"]=experiments::health;
             auto health=call("Runtime.evaluate",input)["result"]["value"];
             if (!health.isObject() || !sample.isObject()) throw std::runtime_error("Trial unavailable");
             for (auto key:{"lcp_ms","ttfb_ms","blocking_ms","cls"}) health[key]=sample[key];
-            if (kind=="script" || kind=="delay") health["applied"]=blocked && resume==Clock::time_point::max();
+            if (kind=="script" || kind=="analytics" || kind=="delay") health["applied"]=blocked && resume==Clock::time_point::max();
             health["errors"]=static_cast<unsigned>(std::ranges::count_if(report.findings,[](const auto& issue){
                 return issue.severity=="error" && issue.code!="browser.request_failed";
             }));
@@ -1087,6 +1112,7 @@ public:
                                 evidence[key]=result[key];
                                 report.add("info",code,url.absolute,message,{},0,fix,evidence);
                             };
+                            check("covered_media","performance.covered_media","Large media was obscured at every sampled point.","Check whether the layer is needed before display. Defer hidden media when practical.");
                             check("anchors","layout.anchor_offset","An anchor may land beneath the header.","Open the fragment directly. Set scroll-padding-top on the scroller or scroll-margin-top on the destination.");
                             check("synthetic_links","a11y.synthetic_link","A link role lacks a native destination.","Use an anchor with href so users can copy the URL or open a new tab.");
                             check("duplicate_regions","a11y.duplicate_live_regions","Live regions contain identical messages.","Check with a screen reader and announce each update through one region.");
@@ -2073,6 +2099,41 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                     attach["flatten"] = true;
                     string session = call("Target.attachToTarget", attach)["sessionId"].asString();
                     auto result=PageAudit(url,output,origins).scan(browser,session,options,axe_source,trial);
+                    if (options.test_journeys && trial.isObject() && trial["kind"]=="journey" && result.isObject()) {
+                        // Closing the disposable context also closes the foreground blank tab.
+                        try {
+                            Value front;
+                            front["browserContextId"]=id;
+                            front["url"]="about:blank";
+                            front["background"]=false;
+                            call("Target.createTarget",front);
+                            auto run=[&](const string& method,Value params=Value(Json::objectValue)){
+                                return browser.command(method,std::move(params),session,Clock::now()+std::chrono::seconds(3),ignore);
+                            };
+                            auto sample=[&]{
+                                Value query,observation;
+                                query["expression"]="({hidden:document.hidden,requests:performance.getEntriesByType('resource').length})";
+                                query["returnByValue"]=true;
+                                observation=run("Runtime.evaluate",query)["result"]["value"];
+                                const auto metrics=run("Performance.getMetrics");
+                                for (const auto& metric:metrics["metrics"])
+                                    if (metric["name"]=="TaskDuration") observation["task"]=metric["value"];
+                                return observation;
+                            };
+                            run("Performance.enable");
+                            const auto a=sample();
+                            if (a["hidden"].asBool() && a["task"].isNumeric()) {
+                                std::this_thread::sleep_for(std::chrono::seconds(2));
+                                const auto b=sample();
+                                if (b["hidden"].asBool() && b["task"].asDouble()>=a["task"].asDouble()) {
+                                    auto& bg=result["background"];
+                                    bg["task_ms"]=(b["task"].asDouble()-a["task"].asDouble())*1000;
+                                    bg["requests"]=std::max(0,b["requests"].asInt()-a["requests"].asInt());
+                                    result.removeMember("missing_hook");
+                                }
+                            }
+                        } catch (const std::exception&) { /* Some engines do not support foreground targets. */ }
+                    }
                     close();
                     return result;
                 } catch (...) {close();throw;}
@@ -2080,6 +2141,49 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
             try {
                 auto result=visit(report,Value());
                 result["browser"]=version["product"];
+                if (options.test_journeys && !completed && result["html"].asBool()) {
+                    for (const string mode:{"journey","reject","accept"}) {
+                        if (cleanup_failed) break;
+                        options.step("journeys",url.absolute);
+                        Value trial;
+                        trial["kind"]=mode;
+                        Report isolated;
+                        try {
+                            const auto data=visit(isolated,trial);
+                            if (data["missing_hook"].asBool()) continue;
+                            result["journeys"][mode]=data;
+                            const auto& toggle=data["toggle"];
+                            auto note=[&](const char* code,const char* message,const char* fix){
+                                report.add("info",code,url.absolute,message,{},0,fix,data);
+                            };
+                            if (data["background"]["task_ms"].asDouble()>250)
+                                note("performance.background_work","A hidden tab spent over 250 ms on tasks in a two-second sample.","Repeat with a longer trace. Pause decorative work and unnecessary polling on visibilitychange.");
+                            if (toggle["ignored"].asBool()) note("browser.first_click","An early click had no effect but a later click worked.","Attach the handler earlier or disable the control until it is ready.");
+                            if (toggle["double_click_left_open"].asBool()) note("browser.toggle_state","Two rapid activations left the toggle open.","Check animation cancellation and synchronize aria-expanded with the displayed state.");
+                            if (toggle["scroll_locked"].asBool() && !toggle["double_click_left_open"].asBool()) note("layout.scroll_lock","Scrolling was locked after closing a test control.","Inspect overflow styles and restore the original scroll state.");
+                            if (toggle["last_five_ms"].asDouble()>toggle["first_five_ms"].asDouble()+100) note("performance.long_session","The final five interactions were slower than the first five.","Check retained elements and repeated subscriptions over twenty cycles.");
+                            if (data["search"]["stale"].asBool() && !data["search"]["busy"].asBool()) note("browser.search_stale","The displayed query disagreed with the last input.","Abort stale requests and check the response against the active query.");
+                            if (data["search"].isObject() && !data["search"]["empty_message"].asBool() && !data["search"]["busy"].asBool()) note("browser.search_empty","No text appeared in the empty results region.","Provide a visible no-results message and a reset action.");
+                            if (data["search"].isObject() && !data["search"]["live_region"].asBool()) note("a11y.search_update","No live status region found for dynamic search.","Check announcements with a screen reader and announce the result count.");
+                            for (const auto& issue:isolated.findings)
+                                if (issue.severity=="error" && issue.code!="browser.request_failed")
+                                    report.add(issue.severity,issue.code,issue.url,issue.message,{},0,issue.fix,issue.evidence);
+                            if (data["banner_returned"].asBool()) note("privacy.preference_reset","The consent choice appeared again on reload.","Check persistence of the selected preference and its scope.");
+                            if (mode=="reject" && data["dismissed"].asBool() && !data["after"].empty())
+                                note("privacy.review_requests","Known analytics hosts appeared during the rejection visit.","Inspect the request payload and consent state. A hostname alone cannot establish tracking.");
+                        } catch (const std::exception&) {
+                            report.complete=false;
+                            report.incomplete_urls.insert(url.absolute);
+                            result["journeys"][mode]["status"]="incomplete";
+                            report.add("warning","scenario.incomplete",url.absolute,"A marked test journey did not finish.",{},0,"Check the staging hooks and navigation behavior.",trial);
+                        }
+                    }
+                }
+                const auto& staged=std::as_const(result)["journeys"];
+                if (options.test_journeys && !completed && !staged["journey"]["toggle"].isObject() &&
+                    !staged["journey"]["search"].isObject() && !staged.isMember("accept") && !staged.isMember("reject"))
+                    report.add("info","scenario.no_hooks",url.absolute,"No marked staging controls were available.",{},0,
+                        "Mark a visible toggle, search field or consent buttons on the first browser page, or turn off staging interactions.");
                 if (options.experiments && !completed && !cleanup_failed && result["html"].asBool()) {
                     if (!result["performance_detail"].isObject()) result["performance_detail"]=Value(Json::objectValue);
                     auto& tests=result["performance_detail"]["tests"];

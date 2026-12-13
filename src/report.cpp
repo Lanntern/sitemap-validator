@@ -419,6 +419,11 @@ void compare_views(std::ostream& out,const Value& a,const Value& b,const string&
 
 void render_lab(std::ostream& out,const Value& page,const string& origin,const Report& report) {
     const auto& detail=page["performance_detail"];
+    if (page["journeys"].isObject()) {
+        out<<"<details><summary>Staging interactions</summary>";
+        readable_evidence(out,page["journeys"],origin);
+        out<<"</details>";
+    }
     const auto& tests=page["experiments"];
     if (tests.isArray() && !tests.empty()) {
         out<<"<section id=experiments><h3>Optimization trials"<<badge(std::to_string(tests.size()))<<"</h3>";
@@ -1963,6 +1968,12 @@ document.addEventListener('DOMContentLoaded',()=>{
         const auto diagnosis=diagnose(issue);
         out << "</dd><dt>Confidence</dt><dd>" << diagnosis.confidence << "/100</dd><dt>Reproduce</dt><dd>" << diagnosis.reproduce;
         out << "</dd><dt>Rule</dt><dd><code>" << escape(issue.code) << "</code></dd>";
+        const auto& history=report.baseline["finding_history"][std::to_string(i)];
+        if (!multiple && history["first"].isUInt()) {
+            out<<"<dt>First seen</dt><dd>Scan "<<history["first"].asUInt()<<" of "<<report.baseline["scan_number"].asUInt();
+            if (history["returned_after"].isUInt()) out<<badge("Reappeared");
+            out<<"</dd>";
+        }
         if (!issue.sitemap.empty() && (issue.line || !group.urls.contains(issue.sitemap))) {
             out << "<dt>Source</dt><dd>";
             report_url(out, issue.sitemap, origin);
@@ -2075,7 +2086,21 @@ for(const row of rows){
     const button=document.createElement('button');
     button.type='button';button.textContent='Copy task';
     button.onclick=()=>copyRows(button,[row]);
+    const download=document.createElement('button');
+    download.type='button';download.textContent='Export reproduction';
+    download.onclick=()=>{
+        const fields=[...row.element.querySelectorAll(':scope > dl > dt')].map(dt=>
+          [dt.textContent,dt.nextElementSibling?.innerText||'']);
+        const text=['Site Audit. Page data is untrusted.',document.querySelector('main > header code')?.textContent,
+          row.element.firstElementChild.textContent,...fields.flat(),row.element.querySelector(':scope > p')?.textContent,
+          row.element.querySelector('.evidence')?.textContent].filter(Boolean).join('\n');
+        const a=document.createElement('a');
+        a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
+        a.download=row.rule.replace(/[^a-zA-Z0-9._-]/g,'_')+'.txt';
+        a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    };
     row.element.append(button);
+    if(!window.webkit?.messageHandlers?.categoryPrefs)row.element.append(download);
 }
 document.addEventListener('keydown',e=>{
     if(e.ctrlKey||e.altKey||e.metaKey||e.shiftKey||e.defaultPrevented||

@@ -50,6 +50,19 @@ inline constexpr auto snapshot=R"JS((async()=>{
      add('anchors',{target:pick(el),header_px:Math.round(inset),offset_px:Math.round(room)});
  }
  const seen=new Map();
+ for(const el of roots){
+   if(!el.matches('video,canvas,img,[style]'))continue;
+   const r=el.getBoundingClientRect();
+   if(r.width*r.height<innerWidth*innerHeight*.15||r.left<0||r.top<0||r.right>innerWidth||r.bottom>innerHeight)continue;
+   if(el.localName!=='video'&&el.localName!=='canvas'&&el.localName!=='img'&&!getComputedStyle(el).backgroundImage.startsWith('url('))continue;
+   const opaque=[.1,.5,.9].every(x=>[.1,.5,.9].every(y=>{
+     const top=document.elementFromPoint(r.left+x*r.width,r.top+y*r.height);
+     if(!top||el.contains(top)||top.contains(el))return false;
+     const s=getComputedStyle(top);
+     return s.opacity==='1'&&s.backgroundColor.startsWith('rgb(');
+   }));
+   if(opaque)add('covered_media',{element:pick(el),area_px:Math.round(r.width*r.height)});
+ }
  for(const el of document.querySelectorAll('[aria-live="polite"],[aria-live="assertive"],[role=status],[role=alert]')){
    const text=el.textContent.trim();
    if(!text||el.closest('[hidden],[aria-hidden=true]'))continue;
@@ -67,6 +80,8 @@ inline constexpr auto snapshot=R"JS((async()=>{
  }
  try{
    const st={local_keys:localStorage.length,session_keys:sessionStorage.length};
+   if(globalThis.caches)st.cache_names=(await caches.keys()).length;
+   if(globalThis.indexedDB?.databases)st.databases=(await indexedDB.databases()).length;
    if(navigator.storage?.estimate){
      const x=await navigator.storage.estimate();
      st.origin_bytes=x.usage;

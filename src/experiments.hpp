@@ -72,6 +72,8 @@ inline constexpr auto snapshot=R"JS((()=>{
    file:(s.sourceURL||'').split(/[?#]/)[0].slice(0,300),function:(s.sourceFunctionName||'anonymous').slice(0,80),
    duration:Math.round(s.duration),layout:Math.round(s.forcedStyleAndLayoutDuration||0)})));
  for(const src of external.slice(1))add('Block external script','script',src);
+ const tracking=external.filter(src=>/(^|\.)(googletagmanager\.com|google-analytics\.com|doubleclick\.net|cloudflareinsights\.com|connect\.facebook\.net)$/.test(new URL(src).hostname));
+ if(tracking.length>1)tests.push({name:'Block observed analytics scripts',kind:'analytics',targets:tracking});
  if(external.length)add('Delay external script by 5 seconds','delay',external[0]);
  if(fonts.some(f=>f.status==='loaded'))add('Use system fonts','system');
  if([...document.images].some(i=>i.loading!=='lazy'&&i.getBoundingClientRect().top>innerHeight))add('Defer offscreen images','lazy');

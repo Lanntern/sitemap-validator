@@ -46,11 +46,16 @@ struct AuditOptionsView: View {
                     ))
                     .help("Scroll pages, check keyboard focus and layout, and compare cold and warm visits.")
                     if options.browserScenarios == true {
+                        Toggle("Test marked staging controls", isOn: Binding(
+                            get: { options.stagingJourneys == true },
+                            set: { options.stagingJourneys = $0 ? true : nil }
+                        ))
+                        .help("Clicks marked controls repeatedly and tests both consent choices in separate sessions. Use a disposable test site.")
                         Picker("Cold runs per page", selection: Binding(
                             get: { max(3, options.qualityRepeats ?? 3) },
                             set: { options.qualityRepeats = $0 }
                         )) {
-                            ForEach(3...5, id: \.self) { Text(String($0)).tag($0) }
+                            ForEach(3...9, id: \.self) { Text(String($0)).tag($0) }
                         }
                     }
                     Picker("Date format", selection: Binding(

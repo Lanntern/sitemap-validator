@@ -33,6 +33,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var strictQuality: Bool? = nil
     var experiments: Bool? = nil
     var browserScenarios: Bool? = nil
+    var stagingJourneys: Bool? = nil
     var qualityRepeats: Int? = nil
     var qualityPages: Int? = nil
     var cruxFieldData: Bool? = nil
@@ -100,7 +101,8 @@ struct ScanOptions: Codable, Equatable, Sendable {
                 if experiments == true { result += ["--experiments"] }
                 if let qualityPages { result += ["--quality-pages", String(max(1, min(qualityPages, 20)))] }
                 if browserScenarios == true {
-                    result += ["--deep", "--repeat", String(max(3, min(qualityRepeats ?? 3, 5)))]
+                    result += ["--deep", "--repeat", String(max(3, min(qualityRepeats ?? 3, 9)))]
+                    if stagingJourneys == true { result += ["--journeys"] }
                     if cruxFieldData == true { result += ["--crux"] }
                     appendLines(webDrivers ?? "", as: "--webdriver", to: &result)
                 } else {

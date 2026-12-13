@@ -40,6 +40,7 @@ Value audit_profile(const Options& options) {
         profile["quality_pages"] = options.quality_pages;
         if (options.deep) {
             profile["deep"] = true;
+            if (options.test_journeys) profile["journeys"]=true;
             profile["repeat"] = options.repeat;
             profile["crux"] = options.crux;
             profile["webdriver"] = list(options.webdriver);
@@ -223,6 +224,16 @@ void Report::compare(const Value& previous) {
                 (*match->second)["deep"]["viewport"] != page["deep"]["viewport"]) continue;
             if ((*match->second)["conditions"]["viewport"]!=page["conditions"]["viewport"] ||
                 (*match->second)["conditions"]["scheme"]!=page["conditions"]["scheme"]) continue;
+            const auto& old_usage=(*match->second)["deep"]["observations"]["experience"]["storage"]["origin_bytes"];
+            const auto& new_usage=page["deep"]["observations"]["experience"]["storage"]["origin_bytes"];
+            if (old_usage.isUInt64() && new_usage.isUInt64() &&
+                new_usage.asDouble()>old_usage.asDouble()*1.5+1048576) {
+                Value info;
+                info["previous_bytes"]=old_usage;
+                info["current_bytes"]=new_usage;
+                add("info","performance.storage_growth",address,"Fresh-visit storage usage increased substantially.",{},0,
+                    "Compare cache contents and database initialization on clean visits. Check for outdated precache entries.",info);
+            }
             std::set<string> known;
             for (const auto& cost : (*match->second)["origin_costs"]) known.insert(cost["origin"].asString());
             if (!known.empty()) for (const auto& cost : page["origin_costs"]) {
@@ -292,12 +303,48 @@ void Report::compare(const Value& previous) {
     baseline["current_status"] = Value(Json::arrayValue);
     for (size_t i = 0; i < findings.size(); ++i) baseline["current_status"].append("new");
 
+    const auto& prior=previous["baseline"];
+    const auto& generation=prior["scan_number"];
+    const unsigned run=comparable && generation.isUInt() && generation.asUInt()<1000000000?generation.asUInt()+1:comparable?2u:1u;
+    baseline["scan_number"]=run;
+    // Keep references only, never the entire prior report.
+    auto& history=baseline["history"];
+    history=Value(Json::objectValue);
+    if (comparable && prior["history"].isObject()) {
+        for (auto iter=prior["history"].begin();iter!=prior["history"].end() && history.size()<20000;++iter) {
+            const auto key=iter.name();
+            if (key.size()>64 || !(*iter)["first"].isUInt() || !(*iter)["last"].isUInt()) continue;
+            history[key]["first"]=(*iter)["first"];
+            history[key]["last"]=(*iter)["last"];
+        }
+    }
+    const auto fingerprint=[](const Identity& key){
+        const auto& [code,url,map,variant]=key;
+        return body_fingerprint(code+'\0'+url+'\0'+map+'\0'+variant);
+    };
     auto old = group(previous["findings"]);
+    if (comparable) for (const auto& entry:old) {
+        const auto id=fingerprint(entry.first);
+        if (history.size()>=20000 && !history.isMember(id)) break;
+        if (!history.isMember(id)) history[id]["first"]=run-1;
+        history[id]["last"]=run-1;
+    }
     Value values(Json::arrayValue);
     for (const auto& finding : findings) values.append(finding.json());
     auto current = group(values);
     for (const auto& [key, list] : current) {
         auto matched = old.find(key);
+        const auto id=fingerprint(key);
+        if (history.isMember(id) || history.size()<20000) {
+            if (!history.isMember(id)) history[id]["first"]=run;
+            const auto last=history[id]["last"].asUInt();
+            if (last>0 && last<run) for (const auto& item:list) {
+                auto& info=baseline["finding_history"][std::to_string(item.index)];
+                info["first"]=history[id]["first"];
+                if (last<run-1) info["returned_after"]=run-last-1;
+            }
+            history[id]["last"]=run;
+        }
         for (size_t i = 0; i < list.size(); ++i) {
             const auto& item = list[i];
             string state = "new";
@@ -327,6 +374,9 @@ void Report::compare(const Value& previous) {
                 code.starts_with("a11y.") || code.starts_with("performance.") || code.starts_with("copy.") || code.starts_with("seo."))
                 verified = verified && observed_browser.contains(url);
             // The scan's configuration alone cannot prove a particular interaction, target or asset was re-observed.
+            if (code.starts_with("privacy.") || code.starts_with("analytics.") || code.starts_with("layout.") ||
+                code.starts_with("cache.previous_") || code=="cache.error_lifetime" || code=="cache.renamed_unchanged" ||
+                code=="discovery.deeper" || code=="lastmod.response_changed") verified=false;
             if (deep_profile && (code.starts_with("scenario.") || code.starts_with("cross_browser.") ||
                 code.starts_with("a11y.") || code.starts_with("seo.") || code.starts_with("performance.") ||
                 code == "cache.immutable_bytes_changed"))

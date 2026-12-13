@@ -38,6 +38,7 @@ Options
   --quality             Strict browser audit for speed, asset caching, accessibility and copy.
   --deep                Add scroll, keyboard, layout, interaction and revisit scenarios.
   --deployment ID       Label this run with a deployed Git SHA or release name.
+  --journeys            Activate marked test controls and consent choices on staging only.
   --experiments         Pair local optimization trials on the first browser page (up to 90 extra visits).
   --repeat N            Cold measurements in a deep scan (3–9, lower values use 3).
   --webdriver ADDRESS   Local W3C endpoint, safari=URL or firefox=URL. Repeatable.
@@ -53,6 +54,7 @@ Options
   --json PATH           Save JSON. Use - for stdout with no text summary.
   --agent PATH          Write compact grouped findings for an agent.
   --html PATH           Save a self-contained HTML report.
+  --check-retired       Fetch up to 24 previously observed same-origin immutable JS and CSS URLs. Requires --baseline.
   --baseline PATH       Compare findings with a previous JSON report for this site.
   --new-only            Fail only for new or escalated findings. Requires --baseline.
   --cache-dir DIR       Reuse validated HTTP responses between runs.
@@ -118,6 +120,7 @@ Options parse_args(int argc, char** argv) {
             if (options.deployment.size()>100 || options.deployment.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/")!=string::npos)
                 throw std::runtime_error("Use a short deployment identifier");
         }
+        else if (flag == "--journeys") options.test_journeys = options.deep = options.quality = true;
         else if (flag == "--experiments") options.experiments = options.quality = true;
         else if (flag == "--deep") options.deep = options.quality = true;
         else if (flag == "--repeat") options.repeat = std::max(3u, integer(take(), 9, flag, 1));
@@ -140,6 +143,7 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--agent") options.agent_path = take();
         else if (flag == "--html") options.html_path = take();
         else if (flag == "--fail-on") options.fail_on = take();
+        else if (flag == "--check-retired") options.check_retired=true;
         else if (flag == "--baseline") options.baseline_path = take();
         else if (flag == "--progress") show_progress = true;
         else if (flag == "--new-only") options.new_only = true;
@@ -211,6 +215,7 @@ Options parse_args(int argc, char** argv) {
         if (!explicit_sitemap_limit) options.max_sitemaps = 1000;
         if (!explicit_llms_limit) options.max_llms_links = 1000;
     }
+    if (options.check_retired && (options.baseline_path.empty() || !options.deep)) throw std::runtime_error("--check-retired requires --baseline and --deep");
     if (options.new_only && options.baseline_path.empty()) throw std::runtime_error("--new-only requires --baseline");
     if (!options.changed_since.empty() && options.source_map.empty()) throw std::runtime_error("--changed-since requires --source-map");
     if ((!options.source_map.empty() || !options.changed_routes.empty() || options.expect_indexable) &&
@@ -391,6 +396,7 @@ int run_cli(int argc, char** argv) {
         }
         if (!options.deployment.empty()) report.diagnostics["deployment"]=options.deployment;
         options.step("writing");
+        if (options.check_retired) check_retired_assets(options,previous,report);
         if (!options.baseline_path.empty()) report.compare(previous);
         if (!options.html_path.empty()) write_html(utf8_path(options.html_path), report);
         if (!options.agent_path.empty()) write_agent_findings(utf8_path(options.agent_path), report);

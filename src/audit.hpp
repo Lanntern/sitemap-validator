@@ -68,7 +68,7 @@ struct Options {
     string retest, gsc_file, gsc_property, verified_log_file, compare_site, csv_path, only_rule, crawl_manifest, crawl_state;
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
-    bool experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
+    bool check_retired = false, test_journeys = false, experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
     unsigned quality_pages = 3, repeat = 3, pagespeed_pages = 3;
     string pagespeed, deployment;
     string axe_script, typo_dictionary, date_format, copy_style;
@@ -87,6 +87,7 @@ struct Response {
     std::vector<string> redirects;
     std::vector<long> redirect_statuses;
     bool truncated = false, revalidated = false;
+    double total_ms = 0;
     long transport_code = 0;
     string peer_ip;
     string header(const string& key) const;
@@ -152,6 +153,7 @@ std::vector<string> document_links(const Response& response);
 bool html_response(const Response& response);
 string classify_payload(const Response& response);
 void reconcile_search_evidence(const Options& options, const Url& root, Report& report);
+void check_retired_assets(const Options& options,const Value& previous,Report& report);
 void advanced_audit(const Options& options, const Url& root, const std::set<string>& origins, Report& report);
 void audit_extensions(const Options& options, const std::set<string>& origins, const Value& media, Report& report);
 void write_csv(const std::filesystem::path& path, const Report& report, const string& rule);

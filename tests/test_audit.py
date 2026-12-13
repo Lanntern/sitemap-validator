@@ -217,6 +217,12 @@ A brief introduction.
             <style>body {backdrop-filter:none} @keyframes slide { to { transform:translateX(20px) } }
             h1 {animation:slide 2s infinite}</style></head>
             <body><h1>Local comparison</h1><p>Stable content</p></body></html>"""
+        elif self.path == "/staging":
+            body = """<!doctype html><html lang=en><head><title>Staging</title></head><body>
+<button type=button data-site-audit-toggle aria-expanded=false onclick="this.setAttribute('aria-expanded',this.getAttribute('aria-expanded')!=='true')">Toggle</button>
+<button type=button data-site-audit-accept onclick="this.hidden=true">Accept</button>
+<button type=button data-site-audit-reject onclick="this.hidden=true">Reject</button>
+<input type=search data-site-audit-search><div data-site-audit-results data-query=old></div></body></html>"""
         elif self.path == "/quality":
             body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
 <style>.same { color: red } .same { color: red } :root { --brand: red }</style>
@@ -421,6 +427,13 @@ class AuditTest(unittest.TestCase):
                 regressed = self.audit("--sitemap-only", "--baseline", str(baseline), "--new-only",
                                        "--fail-on", "never", target="/state.xml")
                 self.assertEqual(["lastmod.missing"], [x["code"] for x in regressed["baseline"]["new"]])
+                baseline.write_text(json.dumps(report))
+                self.server.audit_state = 0
+                returned = self.audit("--sitemap-only", "--baseline", str(baseline),
+                                      "--fail-on", "never", target="/state.xml")
+                self.assertEqual(3, returned["baseline"]["scan_number"])
+                self.assertTrue(any(x.get("returned_after")==1 for x in returned["baseline"]["finding_history"].values()))
+                self.server.audit_state = 2
                 initial["findings"][0]["severity"] = "warning"
                 baseline.write_text(json.dumps(initial))
                 escalated = self.audit("--sitemap-only", "--baseline", str(baseline), "--new-only",
@@ -1217,6 +1230,17 @@ class AuditTest(unittest.TestCase):
             self.assertIn("Compare screenshots",view)
             self.assertIn("id=experiments",view)
             self.assertNotIn("browser.scan_failed",{row["code"] for row in data["findings"]})
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
+    def test_marked_staging_journeys(self):
+        report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
+                            "--journeys", "--browser-url", "/staging", "--browser-wait", "250",
+                            "--timeout", "12", "--fail-on", "never")
+        probes = report["browser_pages"][0]["journeys"]
+        self.assertEqual(20, probes["journey"]["toggle"]["cycles"])
+        self.assertTrue(probes["reject"]["banner_returned"])
+        self.assertTrue(probes["accept"]["dismissed"])
+        self.assertIn("browser.search_stale", {row["code"] for row in report["findings"]})
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
     def test_real_deep_browser_capture(self):

@@ -365,3 +365,45 @@ void advanced_audit(const Options& options, const Url& root, const std::set<stri
         options.step("evidence");
     reconcile_search_evidence(options, root, report);
 }
+
+void check_retired_assets(const Options& options,const Value& previous,Report& report) {
+    const auto root=parse_url(report.target);
+    if (!root || previous["target"]!=report.target || !previous["browser_pages"].isArray())
+        throw std::runtime_error("Retired asset checks require a matching browser baseline");
+    std::set<string> seen;
+    for (const auto& page:report.browsers)
+        for (const auto& asset:page["quality"]["cache"]["assets"]) seen.insert(asset["url"].asString());
+    std::vector<Url> batch;
+    for (const auto& page:previous["browser_pages"]) {
+        for (const auto& asset:page["quality"]["cache"]["assets"]) {
+            if (batch.size()==24) break;
+            if (!asset["immutable"].asBool() || !asset["body_fingerprint"].isString()) continue;
+            const auto url=parse_url(asset["url"].asString());
+            if (!url || url->origin!=root->origin || url->fragment || !url->query.empty() ||
+                !(url->path.ends_with(".js") || url->path.ends_with(".mjs") || url->path.ends_with(".css")) ||
+                !seen.insert(url->absolute).second) continue;
+            batch.push_back(*url);
+        }
+        if (batch.size()==24) break;
+    }
+    if (batch.empty()) return;
+    options.step("retired");
+    const auto responses=fetch_batch(batch,{root->origin},options.timeout,8192,options.jobs,false);
+    for (size_t i=0;i<responses.size();++i) {
+        const auto& r=responses[i];
+        const bool html=r.status==200 && lower(r.header("content-type")).starts_with("text/html");
+        if (r.status==404 || r.status==410 || html) {
+            Value evidence;
+            evidence["status"]=r.status;
+            evidence["content_type"]=r.header("content-type");
+            report.add("warning","cache.previous_asset_missing",batch[i].absolute,
+                "A script or stylesheet referenced by the previous build is no longer available.",{},0,
+                "Keep previous fingerprinted files available for open tabs. Test lazy navigation across deployments.",evidence);
+        } else if (!r.error.empty() || r.status>=400) {
+            report.complete=false;
+            report.incomplete_urls.insert(batch[i].absolute);
+            report.add("info","cache.previous_asset_unverified",batch[i].absolute,
+                "The previous asset could not be verified.",{},0,"Check the deployment archive and retry.",response_evidence(r));
+        }
+    }
+}
