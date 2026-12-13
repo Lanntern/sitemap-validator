@@ -70,7 +70,7 @@ struct Options {
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
     unsigned quality_pages = 3, repeat = 3, pagespeed_pages = 3;
-    string pagespeed;
+    string pagespeed, deployment;
     string axe_script, typo_dictionary, date_format, copy_style;
     std::vector<string> webdriver;
     std::function<void(std::string_view, std::string_view, size_t, size_t)> progress;

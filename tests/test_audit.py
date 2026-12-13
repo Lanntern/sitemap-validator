@@ -587,6 +587,21 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(two["diagnostics"]["discovery"]["crawl_complete"])
             self.assertEqual(2, two["diagnostics"]["discovery"]["reached_urls"])
 
+    def test_field_samples(self):
+        data=self.audit("--sitemap-only","--deployment","abc123",target="/discovery.xml")
+        url=self.base+"/article/"
+        data["browser_pages"]=[{"requested_url":url,"quality":{"lab":{"score":95}}}]
+        with tempfile.TemporaryDirectory() as tmp:
+            src,field,html=[Path(tmp)/name for name in ("input.json","visits.json","out.html")]
+            src.write_text(json.dumps(data))
+            field.write_text(json.dumps([{"url":url,"inp_ms":v} for v in [80,140,110,400]]))
+            cmd=[BINARY,"report",src,"--field-samples",field,"--html",html]
+            subprocess.run(cmd,check=True)
+            self.assertIn("abc123",html.read_text())
+            self.assertIn("INP P75</span><strong>140 ms",html.read_text())
+            field.write_text(json.dumps([{"url":url,"inp_ms":-1}]))
+            self.assertEqual(2,subprocess.run(cmd).returncode)
+
     def test_local_mcp_fixed_scope(self):
         requests=[{"id":1,"method":"initialize"},{"method":"notifications/initialized"},
                   {"id":2,"method":"tools/list"},

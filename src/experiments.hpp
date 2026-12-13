@@ -24,11 +24,27 @@ inline constexpr auto snapshot=R"JS((()=>{
  if(sheet) add('Defer a blocking stylesheet','style',sheet.href);
  if(document.getAnimations().some(a=>a.animationName || a.transitionProperty)) add('Stop CSS motion','motion');
  const elements=[...document.querySelectorAll('body *')].slice(0,1200);
- const effects=[],images=[];
+ const effects=[],images=[],obscured=[],palette=new Map(),gaps=new Set();
+ const near_colors=[],near_spacing=[];
+
  for(const el of elements){
    const r=el.getBoundingClientRect();
-   if(r.bottom<0||r.top>innerHeight||r.width*r.height<10000)continue;
+   if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth||!r.width||!r.height)continue;
    const s=getComputedStyle(el);
+   if(s.visibility!=='visible'||s.opacity==='0'||el.closest('[hidden],[inert],[aria-hidden=true]'))continue;
+   if(palette.size<60) for(const color of [s.color,s.backgroundColor]){
+     const channels=color.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
+     if(channels)palette.set(color,channels.slice(1).map(Number));
+   }
+   for(const value of [s.columnGap,s.rowGap,s.paddingInlineStart,s.paddingBlockStart]){
+     if(/^\d+px$/.test(value)&&parseInt(value)>2&&parseInt(value)<80)gaps.add(parseInt(value));
+   }
+   if(obscured.length<8&&el.matches('button,a[href],input,select')&&r.width>12&&r.height>12&&r.top>=0&&r.bottom<innerHeight&&r.left>=0&&r.right<innerWidth){
+     const top=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+     if(top&&!el.contains(top)&&!top.contains(el)&&top.closest('a,button,input,select'))
+       obscured.push({control:el.localName,id:el.id.slice(0,100),covered_by:top.localName,cover_id:top.id.slice(0,100)});
+   }
+   if(r.width*r.height<10000)continue;
    if(effects.length<12&&(/blur\(/.test(s.backdropFilter)||s.backgroundImage.startsWith('url('))) {
      const kind=/blur\(/.test(s.backdropFilter)?'blur':'background';
      effects.push({kind,element:el.localName+(el.id?'#'+el.id.slice(0,80):''),pixels:Math.round(r.width*r.height*devicePixelRatio**2)});
@@ -43,6 +59,10 @@ inline constexpr auto snapshot=R"JS((()=>{
        width:Math.ceil(r.width*devicePixelRatio),height:Math.ceil(r.height*devicePixelRatio)});
    }
  }
+ for(const [color,a] of palette)for(const [other,b] of palette)
+   if(color<other&&near_colors.length<12&&Math.hypot(...a.map((v,i)=>v-b[i]))<=7)
+     near_colors.push({color,similar:other});
+ for(const n of gaps)if(gaps.has(n+1))near_spacing.push(n+' and '+(n+1)+' px');
  const fonts=[...document.fonts].slice(0,80).map(f=>({family:f.family.slice(0,100),weight:f.weight,status:f.status,display:f.display}));
  const dynamic=[...document.querySelectorAll('time,[role=timer],[data-audit-ignore]')].slice(0,30).map(el=>{
    const r=el.getBoundingClientRect();return [r.x/innerWidth,r.y/innerHeight,r.width/innerWidth,r.height/innerHeight]
@@ -50,7 +70,7 @@ inline constexpr auto snapshot=R"JS((()=>{
  const tasks=(v?.frames||[]).flatMap(f=>(f.scripts||[]).slice(0,12).map(s=>({
    file:(s.sourceURL||'').split(/[?#]/)[0].slice(0,300),function:(s.sourceFunctionName||'anonymous').slice(0,80),
    duration:Math.round(s.duration),layout:Math.round(s.forcedStyleAndLayoutDuration||0)})));
- return {requests:list,tests,effects,images,tasks,fonts,dynamic,shifts:v?.shifts||[]};
+ return {requests:list,tests,effects,images,tasks,fonts,dynamic,near_colors,near_spacing,obscured,shifts:v?.shifts||[]};
 })())JS";
 
 // Runs in an isolated world before parsing. No site storage or network policy changes.

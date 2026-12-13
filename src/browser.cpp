@@ -907,6 +907,10 @@ public:
                         metadata["performance_detail"]=evaluate(experiments::snapshot);
                         if (!metadata["performance_detail"].isObject()) metadata["detail_unavailable"]=true;
                         auto& detail=metadata["performance_detail"];
+                        if (detail.isObject() && !detail["obscured"].empty())
+                            report.add("info","layout.control_overlap",url.absolute,
+                                "Another control covers the center of a visible target.",{},0,
+                                "Check the stacking order and hit area in the recorded viewport.",detail["obscured"]);
                         if (detail.isObject() && detail["requests"].isArray()) {
                             std::map<string,string> parents;
                             for (const auto& [id,t]:transfers) if (t.initiator.starts_with("https://") || t.initiator.starts_with("http://"))
@@ -916,7 +920,16 @@ public:
                         }
                         if (!options.experiments && metadata["performance_detail"].isObject())
                             metadata["performance_detail"].removeMember("tests");
-                        if (options.deep) metadata["viewport_jpeg"]=thumbnail();
+                        if (options.deep) {
+                            metadata["viewport_jpeg"]=thumbnail();
+                            evaluate(R"JS((()=>{
+                              siteAudit.initialBounds=new WeakMap();
+                              for (const el of [...document.querySelectorAll('button,summary,[role=tab],[data-site-audit-menu]')].slice(0,500)){
+                                const r=el.getBoundingClientRect();
+                                siteAudit.initialBounds.set(el,[r.x/innerWidth,r.y/innerHeight,r.width/innerWidth,r.height/innerHeight]);
+                              }
+                            })())JS");
+                        }
                     } catch (const std::exception&) {metadata["detail_unavailable"]=true;}
                     const auto hints = evaluate(performance_snapshot);
                     if (hints.isArray()) {
@@ -951,6 +964,8 @@ public:
                             call("Emulation.setEmulatedMedia", media);
                             try {
                                 evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
+                                if (options.deep && lower(field(conditions,"scheme"))!=scheme)
+                                    metadata["views"][scheme]=thumbnail();
                                 const auto checks = evaluate(axe_audit, true);
                                 auto& count = conditions["contrast_failures"][scheme];
                                 count = 0;
@@ -1189,6 +1204,7 @@ public:
                             for (const auto& [width,height] : {std::pair{1280,900}, {640,450}, {780,375}, {375,780}}) {
                                 apply(width,height,1);
                                 evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
+                                if (width==375) metadata["views"]["mobile"]=thumbnail();
                                 auto sample=evaluate(scenarios::layout);
                                 sample["height"]=height;
                                 if (sample["document_width"].asInt()>width+4) {
@@ -1439,6 +1455,7 @@ public:
             if (slow) throttle(true);
             for (Json::ArrayIndex i = 0; i < controls.size(); ++i) {
                 auto row = controls[i];
+                if (slow) row["bounds"]=evaluate("siteAudit.initialBounds?.get(siteAudit.probes["+std::to_string(i)+"].el) || null");
                 std::vector<double> times;
                 Value memory(Json::arrayValue);
                 bool clipped = false, keyboard = false, touch = false, mouse = false;

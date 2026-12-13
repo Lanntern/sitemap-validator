@@ -455,7 +455,54 @@ void render_lab(std::ostream& out,const Value& page,const string& origin,const R
     }
     const auto& previous=report.baseline["previous_views"];
     if (previous.isObject()) compare_views(out,previous[page["requested_url"].asString()],page["viewport_jpeg"],origin,false,detail["dynamic"]);
+    if (report.baseline["visual_history"].isObject()) {
+        const auto& history=report.baseline["visual_history"][page["requested_url"].asString()];
+        for (auto mode:{"light","dark","mobile"}) if (history[mode].isString() && !history[mode].asString().empty() && !page["views"][mode].asString().empty()) {
+            out<<"<h4>"<<(string(mode)=="mobile"?"375 px layout":string(mode)=="dark"?"Dark scheme":"Light scheme")<<"</h4>";
+            compare_views(out,history[mode],page["views"][mode],origin,false);
+        }
+    }
+    if (page["field_samples"].isObject()) {
+        out<<"<h4>Visitor measurements</h4><div class=metrics>";
+        for (auto [key,label]:{std::pair{"lcp_ms","LCP"},{"inp_ms","INP"},{"cls","CLS"},{"ttfb_ms","TTFB"}}) {
+            const auto& value=page["field_samples"][key];
+            if (!value["p75"].isNumeric()) continue;
+            out<<"<div><span>"<<label<<" P75</span><strong>"<<value["p75"].asDouble()<<(string(key)=="cls"?"":" ms")
+               <<"</strong><small>"<<value["count"].asUInt()<<" observations</small></div>";
+        }
+        out<<"</div>";
+    }
     if (!detail.isObject()) return;
+    const auto& slow=page["deep"]["observations"]["slow-controls"]["controls"];
+    if (slow.isArray()&&!slow.empty()) {
+        out<<"<details><summary>Interaction cost map</summary><p>Median time to open on the throttled profile.</p>";
+        if (page["viewport_jpeg"].isString() && !page["viewport_jpeg"].asString().empty()) {
+            out<<"<div class=heat>";
+            readable_evidence(out,page["viewport_jpeg"],origin,"viewport_jpeg");
+            for (const auto& row:slow) {
+                const auto& bounds=row["bounds"];
+                if (!bounds.isArray() || bounds.size()!=4 || !row["median_open_ms"].isNumeric()) continue;
+                auto percent=[&](unsigned i){return std::clamp(bounds[i].asDouble()*100,-100.,200.);};
+                if (percent(1)<0 || percent(1)+percent(3)>100 || percent(0)<0 || percent(0)>100) continue;
+                const double ms=row["median_open_ms"].asDouble();
+                out<<"<span title=\""<<escape(row["selector"].asString())<<" ("<<ms<<" ms)\" style='left:"<<percent(0)
+                   <<"%;top:"<<percent(1)<<"%;width:"<<percent(2)<<"%;height:"<<percent(3)<<"%;color:var(--"
+                   <<(ms>210?"fail":ms>100?"review":"pass")<<")'></span>";
+            }
+            out<<"</div>";
+        }
+        double maximum=1;
+        for (const auto& row:slow) maximum=std::max(maximum,row["median_open_ms"].asDouble());
+        for (const auto& row:slow) {
+            out<<"<p><code>"<<escape(row["selector"].asString())<<"</code>";
+            if (row["median_open_ms"].isNumeric()) {
+                const double ms=row["median_open_ms"].asDouble();
+                out<<badge(std::to_string(static_cast<unsigned>(std::clamp(ms,0.,1000000.)))+" ms")<<"</p><div class=track><i style='width:"
+                    <<std::clamp(ms/maximum*100,0.,100.)<<"%;background:var(--"<<(ms>210?"fail":ms>100?"review":"pass")<<")'></i></div>";
+            } else out<<badge("Not measured")<<"</p>";
+        }
+        out<<"</details>";
+    }
     const auto& requests=detail["requests"];
     if (requests.isArray()&&!requests.empty()) {
         double end=1;
@@ -499,7 +546,7 @@ void render_lab(std::ostream& out,const Value& page,const string& origin,const R
                <<"</td><td>"<<task["duration"].asDouble()<<" ms</td><td>"<<task["layout"].asDouble()<<" ms</td></tr>";
         out<<"</tbody></table></div></details>";
     }
-    for (const auto& [key,label]:{std::pair{"effects","Visible backgrounds and blur surfaces"},{"shifts","Layout shifts and affected elements"}}) {
+    for (const auto& [key,label]:{std::pair{"near_colors","Similar colors"},{"near_spacing","Spacing one pixel apart"},{"effects","Visible backgrounds and blur surfaces"},{"shifts","Layout shifts and affected elements"}}) {
         if (detail[key].empty()) continue;
         out<<"<details><summary>"<<label<<badge(std::to_string(detail[key].size()))<<"</summary>";
         readable_evidence(out,detail[key],origin);
@@ -811,6 +858,7 @@ a.score-link:hover,a.score-link:focus-visible{text-decoration-color:currentColor
 .scales small{font-variant-numeric:tabular-nums;color:GrayText}
 .scales details>div{padding:.3rem .8rem;background:var(--wash);overflow-wrap:anywhere}
 .swatch{display:inline-block;width:1em;height:1em;border:1px solid var(--line);border-radius:.3em;vertical-align:middle;margin-right:.4em}
+.heat{position:relative;display:table;max-width:100%;overflow:hidden}.heat img{display:block}.heat span{position:absolute;box-shadow:inset 0 0 0 3px currentColor;background:color-mix(in srgb,currentColor 25%,transparent)}
 .trial{border:1px solid var(--line);border-radius:.8rem;margin:.5rem 0;padding:0 1rem}
 .delta{margin-left:auto;font-variant-numeric:tabular-nums}
 .track{min-width:9rem;background:var(--wash);overflow:hidden;border-radius:.3rem}
@@ -1031,7 +1079,16 @@ document.addEventListener('DOMContentLoaded',()=>{
        th.setAttribute('aria-sort',asc?'ascending':'descending');
        const val=r=>r.cells[th.cellIndex]?.textContent.trim()||'';
        const collator=new Intl.Collator(undefined,{numeric:true});
-       for(const row of [...body.rows].sort((a,b)=>(asc?1:-1)*collator.compare(val(a),val(b))))body.append(row);
+       const numeric=text=>{
+         const m=/^([+-]?\d+(?:\.\d+)?)\s*(ms|s|B|KB|MB|GB|KiB|MiB|GiB|%|days?)?$/i.exec(text);
+         if(!m)return NaN;
+         return Number(m[1])*({s:1000,kb:1000,mb:1e6,gb:1e9,kib:1024,mib:1048576,gib:1073741824,day:86400000,days:86400000}[m[2]?.toLowerCase()]||1);
+       };
+       const sorted=[...body.rows].map(row=>({row,label:val(row),number:numeric(val(row))}));
+       sorted.sort((a,b)=>(asc?1:-1)*(Number.isFinite(a.number)&&Number.isFinite(b.number)?a.number-b.number:collator.compare(a.label,b.label)));
+       const rows=document.createDocumentFragment();
+       for(const item of sorted)rows.append(item.row);
+       body.append(rows);
      };
      const grip=document.createElement('span');grip.className='grip';th.append(grip);
      grip.onpointerdown=e=>{
@@ -1056,6 +1113,11 @@ document.addEventListener('DOMContentLoaded',()=>{
 </script>)HTML";
     out << "</header>";
     const auto groups = group_findings(report);
+    if (report.diagnostics["deployment"].isString()) {
+        out<<"<p>Deployment ";
+        if (report.baseline["previous_deployment"].isString()) out<<badge(report.baseline["previous_deployment"].asString())<<" → ";
+        out<<badge(report.diagnostics["deployment"].asString())<<"</p>";
+    }
     audit_overview(out, report, groups, origin);
     std::map<string,std::map<string,std::pair<size_t,unsigned>>> causes;
     for (const auto& group:groups) {

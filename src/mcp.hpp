@@ -66,6 +66,7 @@ inline int serve_audit(const Options& options) {
                     else {
                         if (params["name"]=="audit_site") {
                             auto report=run_audit(options);
+                            if (!options.deployment.empty()) report.diagnostics["deployment"]=options.deployment;
                             if (!previous.isNull()) report.compare(previous);
                             last=agent_findings(report);
                             if (!previous.isNull())

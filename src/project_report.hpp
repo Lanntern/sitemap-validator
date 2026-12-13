@@ -96,6 +96,37 @@ inline void apply(Report& report, const Value& policy) {
     }
 }
 
+// Only retain per-page aggregates. The caller supplies anonymized numeric observations.
+inline void import_field(Report& report,const Value& rows) {
+    if (!rows.isArray() || rows.empty() || rows.size()>100000)
+        throw std::runtime_error("Expected 1 to 100000 field observations");
+    std::map<string,std::map<string,std::vector<double>>> grouped;
+    for (const auto& page:report.browsers) grouped[page["requested_url"].asString()];
+    for (const auto& row:rows) {
+        if (!row.isObject() || !row["url"].isString()) throw std::runtime_error("Expected a field observation URL");
+        auto page=grouped.find(row["url"].asString());
+        if (page==grouped.end()) continue;
+        for (auto key:{"lcp_ms","inp_ms","cls","ttfb_ms"}) {
+            const auto& value=row[key];
+            if (value.isNull()) continue;
+            if (!value.isNumeric() || value.asDouble()<0 || value.asDouble()>86400000)
+                throw std::runtime_error("Invalid field measurement");
+            page->second[key].push_back(value.asDouble());
+        }
+    }
+    bool matched=false;
+    for (auto& page:report.browsers) {
+        for (auto& [metric,values]:grouped.at(page["requested_url"].asString())) {
+            std::ranges::sort(values);
+            auto& out=page["field_samples"][metric];
+            out["count"]=static_cast<unsigned>(values.size());
+            out["p75"]=values[(3*values.size()-1)/4];
+            matched=true;
+        }
+    }
+    if (!matched) throw std::runtime_error("No field measurements matched the saved browser pages");
+}
+
 inline Value sarif(const Report& report, bool changes) {
     Value doc;
     doc["version"]="2.1.0";
