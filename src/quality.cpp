@@ -4,6 +4,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <ctime>
 #include <chrono>
@@ -320,56 +321,157 @@ int timing(const Url& page, const Value& rendered, Value& result, Report& report
     return observed == 4 ? std::min(100, penalty) : -1;
 }
 
-// Anchored, finite English misspelling families. Never infer spelling from
-// dictionary absence or compile patterns supplied by a site or a user.
-string english_typo(const string& key) {
-    struct Rule { std::regex pattern; const char* replacement; };
-    static const Rule rules[] = {
-        {std::regex("acc?omodate(s|d)?|acommodate(s|d)?"), "accommodate$1$2"},
-        {std::regex("becuase|beacuse|becasue"), "because"},
-        {std::regex("definately|definitly|definetely|definatly"), "definitely"},
-        {std::regex("(?:enviroment|enviornment)(s|al|ally)?"), "environment$1"},
-        {std::regex("existance|existense"), "existence"},
-        {std::regex("foriegn(er|ers)?"), "foreign$1"},
-        {std::regex("freind(s|ly|ship|ships)?"), "friend$1"},
-        {std::regex("goverment(s|al)?"), "government$1"},
-        {std::regex("lenght(s)?"), "length$1"},
-        {std::regex("maintainance|maintenence"), "maintenance"},
-        {std::regex("(?:neccess|necesss|neces)ary"), "necessary"},
-        {std::regex("occured|ocurred"), "occurred"},
-        {std::regex("occuring|ocurring"), "occurring"},
-        {std::regex("(?:occurence|ocurrence)(s)?"), "occurrence$1"},
-        {std::regex("reciev(e|ed|es|ing|er|ers)"), "receiv$1"},
-        {std::regex("refrence(s|d)?"), "reference$1"},
-        {std::regex("seperat(e|ed|es|ely|ing|ion|ions)"), "separat$1"},
-        {std::regex("(?:succesful|sucessful|successfull)(ly)?"), "successful$1"},
-        {std::regex("wierd(er|est|ly)?"), "weird$1"},
-        {std::regex("availabel|avaliable|availible"), "available"},
-        {std::regex("compatability|compatibilty"), "compatibility"},
-        {std::regex("dependencys|dependancies"), "dependencies"},
-        {std::regex("descripton(s)?"), "description$1"},
-        {std::regex("documantation|documentaion"), "documentation"},
-        {std::regex("immediatly|imediately"), "immediately"},
-        {std::regex("independant(ly)?"), "independent$1"},
-        {std::regex("infromation|informaiton"), "information"},
-        {std::regex("instalation(s)?"), "installation$1"},
-        {std::regex("managment"), "management"},
-        {std::regex("perfomance(s)?"), "performance$1"},
-        {std::regex("prefered"), "preferred"},
-        {std::regex("priviledge(s|d)?"), "privilege$1"},
-        {std::regex("recomend(s|ed|ing|ation|ations)?"), "recommend$1"},
-        {std::regex("responsability|responsibilty"), "responsibility"},
-        {std::regex("securty|secuirty"), "security"},
-        {std::regex("signficant(ly)?"), "significant$1"},
-        {std::regex("simmilar(ly)?"), "similar$1"},
-        {std::regex("tommorrow|tommorow|tomorow"), "tomorrow"},
-        {std::regex("updatd|udpated"), "updated"},
-        {std::regex("visiblity"), "visibility"}
+// Exact expansion of the finite English typo patterns. Build once at compile
+// time. A hash collision never counts as a spelling match.
+constexpr std::string_view english_typo(std::string_view key) {
+    struct Entry { std::string_view word, suggestion; };
+    constexpr auto slot = [](std::string_view word) {
+        unsigned hash = 0;
+        for (unsigned char c : word) hash = hash * 31 + c;
+        return hash % 512;
     };
+    static constexpr auto table = [slot] {
+        constexpr Entry entries[] = {
+            {"accomodate", "accommodate"},
+            {"accomodated", "accommodated"},
+            {"accomodates", "accommodates"},
+            {"acommodate", "accommodate"},
+            {"acommodated", "accommodated"},
+            {"acommodates", "accommodates"},
+            {"acomodate", "accommodate"},
+            {"acomodated", "accommodated"},
+            {"acomodates", "accommodates"},
+            {"availabel", "available"},
+            {"availible", "available"},
+            {"avaliable", "available"},
+            {"beacuse", "because"},
+            {"becasue", "because"},
+            {"becuase", "because"},
+            {"compatability", "compatibility"},
+            {"compatibilty", "compatibility"},
+            {"definately", "definitely"},
+            {"definatly", "definitely"},
+            {"definetely", "definitely"},
+            {"definitly", "definitely"},
+            {"dependancies", "dependencies"},
+            {"dependencys", "dependencies"},
+            {"descripton", "description"},
+            {"descriptons", "descriptions"},
+            {"documantation", "documentation"},
+            {"documentaion", "documentation"},
+            {"enviornment", "environment"},
+            {"enviornmental", "environmental"},
+            {"enviornmentally", "environmentally"},
+            {"enviornments", "environments"},
+            {"enviroment", "environment"},
+            {"enviromental", "environmental"},
+            {"enviromentally", "environmentally"},
+            {"enviroments", "environments"},
+            {"existance", "existence"},
+            {"existense", "existence"},
+            {"foriegn", "foreign"},
+            {"foriegner", "foreigner"},
+            {"foriegners", "foreigners"},
+            {"freind", "friend"},
+            {"freindly", "friendly"},
+            {"freinds", "friends"},
+            {"freindship", "friendship"},
+            {"freindships", "friendships"},
+            {"goverment", "government"},
+            {"govermental", "governmental"},
+            {"goverments", "governments"},
+            {"imediately", "immediately"},
+            {"immediatly", "immediately"},
+            {"independant", "independent"},
+            {"independantly", "independently"},
+            {"informaiton", "information"},
+            {"infromation", "information"},
+            {"instalation", "installation"},
+            {"instalations", "installations"},
+            {"lenght", "length"},
+            {"lenghts", "lengths"},
+            {"maintainance", "maintenance"},
+            {"maintenence", "maintenance"},
+            {"managment", "management"},
+            {"neccessary", "necessary"},
+            {"necesary", "necessary"},
+            {"necesssary", "necessary"},
+            {"occured", "occurred"},
+            {"occurence", "occurrence"},
+            {"occurences", "occurrences"},
+            {"occuring", "occurring"},
+            {"ocurred", "occurred"},
+            {"ocurrence", "occurrence"},
+            {"ocurrences", "occurrences"},
+            {"ocurring", "occurring"},
+            {"perfomance", "performance"},
+            {"perfomances", "performances"},
+            {"prefered", "preferred"},
+            {"priviledge", "privilege"},
+            {"priviledged", "privileged"},
+            {"priviledges", "privileges"},
+            {"recieve", "receive"},
+            {"recieved", "received"},
+            {"reciever", "receiver"},
+            {"recievers", "receivers"},
+            {"recieves", "receives"},
+            {"recieving", "receiving"},
+            {"recomend", "recommend"},
+            {"recomendation", "recommendation"},
+            {"recomendations", "recommendations"},
+            {"recomended", "recommended"},
+            {"recomending", "recommending"},
+            {"recomends", "recommends"},
+            {"refrence", "reference"},
+            {"refrenced", "referenced"},
+            {"refrences", "references"},
+            {"responsability", "responsibility"},
+            {"responsibilty", "responsibility"},
+            {"secuirty", "security"},
+            {"securty", "security"},
+            {"seperate", "separate"},
+            {"seperated", "separated"},
+            {"seperately", "separately"},
+            {"seperates", "separates"},
+            {"seperating", "separating"},
+            {"seperation", "separation"},
+            {"seperations", "separations"},
+            {"signficant", "significant"},
+            {"signficantly", "significantly"},
+            {"simmilar", "similar"},
+            {"simmilarly", "similarly"},
+            {"succesful", "successful"},
+            {"succesfully", "successfully"},
+            {"successfull", "successful"},
+            {"successfullly", "successfully"},
+            {"sucessful", "successful"},
+            {"sucessfully", "successfully"},
+            {"tommorow", "tomorrow"},
+            {"tommorrow", "tomorrow"},
+            {"tomorow", "tomorrow"},
+            {"udpated", "updated"},
+            {"updatd", "updated"},
+            {"visiblity", "visibility"},
+            {"wierd", "weird"},
+            {"wierder", "weirder"},
+            {"wierdest", "weirdest"},
+            {"wierdly", "weirdly"},
+        };
+        std::array<Entry, 512> index{};
+        static_assert(std::size(entries) < index.size() / 2);
+        for (auto entry : entries) {
+            auto i = slot(entry.word);
+            while (!index[i].word.empty()) {
+                if (index[i].word == entry.word) throw "Duplicate typo";
+                i = (i + 1) % index.size();
+            }
+            index[i] = entry;
+        }
+        return index;
+    }();
     if (key.size() < 5 || key.size() > 20) return {};
-    std::smatch match;
-    for (const auto& rule : rules)
-        if (std::regex_match(key, match, rule.pattern)) return match.format(rule.replacement);
+    for (auto i = slot(key); !table[i].word.empty(); i = (i + 1) % table.size())
+        if (table[i].word == key) return table[i].suggestion;
     return {};
 }
 
@@ -412,7 +514,7 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
     const bool english = language == "en" || language.starts_with("en-");
     if ((english || !options.typo_dictionary.empty()) && !text.empty()) {
         try {
-            auto replacements = dictionary(options);
+            const auto replacements = dictionary(options);
             struct Match { string example, excerpt, suggestion; unsigned count = 0; };
             std::map<string, Match> reported;
             // Keep each whitespace-delimited token intact so URL paths, email,
@@ -432,13 +534,15 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
                     token.substr(1).find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != token.npos) continue;
                 const auto key = lower(string(token));
                 if (ignored.contains(key) || (!reported.contains(key) && reported.size() >= 60)) continue;
-                auto [it, fresh] = replacements.try_emplace(key);
-                if (fresh && english) it->second = english_typo(key);
-                if (it->second.empty() || it->second == key) continue;
+                const auto it = replacements.find(key);
+                std::string_view suggestion;
+                if (it != replacements.end()) suggestion = it->second;
+                else if (english) suggestion = english_typo(key);
+                if (suggestion.empty() || suggestion == key) continue;
                 auto& row = reported[key];
                 if (row.count++ > 0) continue;
                 row.example = token;
-                row.suggestion = it->second;
+                row.suggestion = suggestion;
                 if (token.front() >= 'A' && token.front() <= 'Z' && row.suggestion.front() >= 'a' && row.suggestion.front() <= 'z')
                     row.suggestion.front() -= 'a' - 'A';
                 const auto offset = start + left;
@@ -520,15 +624,34 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
     } catch (const std::exception& error) {
         report.add("warning", "copy.style_unavailable", url.absolute, error.what());
     }
-    static const std::regex date(R"(\b([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/\.][0-9]{1,2}[/\.][0-9]{4})\b)");
     auto& formats = copy["date_formats"];
     formats = Value(Json::objectValue);
+    // Every supported date contains a four-digit year. Search only around
+    // those runs, leaving context for both word boundaries. Merge overlaps
+    // so regex traversal stays linear and no date can be counted twice.
+    using Range = std::pair<size_t, size_t>;
+    std::vector<Range> windows;
+    constexpr size_t margin = 24; // longest date is "September 30, 2000"
+    size_t digits = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        digits = text[i] >= '0' && text[i] <= '9' ? digits + 1 : 0;
+        if (digits < 4) continue;
+        const size_t start = i > margin ? i - margin : 0;
+        const size_t end = std::min(text.size(), i + margin);
+        if (!windows.empty() && windows.back().second >= start) windows.back().second = end;
+        else windows.emplace_back(start, end);
+    }
+    if (windows.empty()) return;
+    auto matches = [&](const Range& window, const std::regex& pattern) {
+        return std::sregex_iterator(text.begin() + window.first, text.begin() + window.second, pattern);
+    };
+    static const std::regex date(R"(\b([0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{1,2}[/\.][0-9]{1,2}[/\.][0-9]{4})\b)");
     auto count = [&](const string& format, const string& example) {
         auto& row = formats[format];
         row["count"] = row["count"].asUInt() + 1;
         if (row["examples"].size() < 5) row["examples"].append(example);
     };
-    for (auto it = std::sregex_iterator(text.begin(), text.end(), date); it != std::sregex_iterator(); ++it) {
+    for (const auto& window : windows) for (auto it = matches(window, date); it != std::sregex_iterator(); ++it) {
         const auto raw = it->str();
         string format;
         if (raw[4] == '-') {
@@ -560,7 +683,7 @@ void copy_checks(const Options& options, const Url& url, const Value& rendered, 
     static const std::regex month_day("\\b" + months + " ([0-9]{1,2}),? ([0-9]{4})\\b", std::regex::icase);
     auto named = [&](const std::regex& pattern, bool day_first) {
         constexpr std::string_view names = "janfebmaraprmayjunjulaugsepoctnovdec";
-        for (auto it = std::sregex_iterator(text.begin(), text.end(), pattern); it != std::sregex_iterator(); ++it) {
+        for (const auto& window : windows) for (auto it = matches(window, pattern); it != std::sregex_iterator(); ++it) {
             const auto month = lower((*it)[day_first ? 2 : 1].str());
             const auto d = std::stoi((*it)[day_first ? 1 : 2].str());
             const auto y = std::stoi((*it)[3].str());
