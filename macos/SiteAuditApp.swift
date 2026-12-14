@@ -792,6 +792,9 @@ private struct ScheduleMenu: View {
             }
             Divider()
             if let schedule {
+                if let complete = schedule.lastComplete {
+                    Text("Last complete scan \(complete.formatted(date: .abbreviated, time: .shortened))")
+                }
                 Text("Next: \(schedule.nextRun.formatted(date: .abbreviated, time: .shortened))")
             }
             Text("Runs while Site Audit is open.")

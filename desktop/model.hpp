@@ -70,7 +70,9 @@ public:
         if (!selection) return nullptr;
         const auto& target = entries[*selection].target;
         for (size_t i = *selection + 1; i < entries.size(); ++i)
-            if (entries[i].target == target) return &entries[i];
+            if (entries[i].target == target &&
+                (entries[i].started < selected()->started ||
+                 (!selected()->started && entries[i].time < selected()->time))) return &entries[i];
         return nullptr;
     }
 };

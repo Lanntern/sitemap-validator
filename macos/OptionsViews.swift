@@ -34,6 +34,13 @@ struct AuditOptionsView: View {
                 Toggle("Browser checks", isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
                             "Pick an installed Chromium browser in Settings.")
+                if options.browser && options.strictQuality != true {
+                    Stepper("Browser workers: \(options.browserWorkers ?? 1)", value: Binding(
+                        get: { options.browserWorkers ?? 1 },
+                        set: { options.browserWorkers = $0 == 1 ? nil : $0 }
+                    ), in: 1...4)
+                    .help("Uses one worker in Low Power Mode or under thermal pressure.")
+                }
                 Toggle("Strict page audit", isOn: Binding(
                     get: { options.strictQuality ?? false },
                     set: { options.strictQuality = $0 ? true : nil }

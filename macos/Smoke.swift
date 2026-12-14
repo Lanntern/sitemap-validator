@@ -126,7 +126,10 @@ struct MacSmoke {
         try check(workspace.selection == .site(site.id), "Scheduled scan changed the sidebar selection")
         try check(workspace.sites[0].schedule.map { $0.nextRun > now && $0.frequency == .weekly } == true,
                   "Weekly schedule did not advance")
+        try check(workspace.sites[0].schedule?.lastAttempt == now, "Scheduled attempt missing")
         let recent = workspace.records[0]
+        try check((workspace.sites[0].schedule?.lastComplete != nil) == recent.snapshot.coverageComplete,
+                  "Scheduled completion disagrees with coverage")
         workspace.selection = .history(recent.siteKey)
         try check(workspace.selectedReport?.id == recent.id, "History site did not show latest scan")
         guard let old = workspace.previous(for: recent).first else { throw SmokeFailure("Previous scan missing") }

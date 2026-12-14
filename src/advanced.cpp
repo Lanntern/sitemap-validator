@@ -11,6 +11,7 @@
 #include <curl/curl.h>
 #include <algorithm>
 #include <deque>
+#include <cmath>
 #include <future>
 #include <stdexcept>
 
@@ -246,9 +247,37 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
                 if (depth.emplace(dest,depth.at(source)+1).second) frontier.push_back(dest);
             }
         }
+        // A fresh, exhausted frontier is required for internal PageRank.
+        // Store adjacency as integers so repeated iterations do not copy URLs.
+        std::map<string,size_t> ids;
+        std::vector<double> rank;
+        if (queue.empty() && !uncertain && depth.size()>1) {
+            for (const auto& entry : depth) ids.emplace(entry.first,ids.size());
+            const size_t count=ids.size();
+            std::vector<std::vector<size_t>> links(count);
+            for (const auto& [source,targets]:edges)
+                if (auto from=ids.find(source);from!=ids.end())
+                    for (const auto& target:targets) links[from->second].push_back(ids.at(target));
+            rank.assign(count,1.0/count);
+            std::vector<double> next(count);
+            for (int step=0;step<40;++step) {
+                double dangling=0;
+                for (size_t i=0;i<count;++i) if (links[i].empty()) dangling+=rank[i];
+                std::fill(next.begin(),next.end(),(.15+.85*dangling)/count);
+                for (size_t i=0;i<count;++i) if (!links[i].empty()) {
+                    const double share=.85*rank[i]/links[i].size();
+                    for (size_t dest:links[i]) next[dest]+=share;
+                }
+                double change=0;
+                for (size_t i=0;i<count;++i) change+=std::abs(next[i]-rank[i]);
+                rank.swap(next);
+                if (change<1e-8) break;
+            }
+        }
         for (auto& page:report.pages) {
             const auto address=page["url"].asString();
             if (!depth.contains(address)) continue;
+            if (!rank.empty()) page["internal_pagerank"]=rank[ids.at(address)];
             page["link_depth"]=depth.at(address);
             page["linking_pages"]=incoming[address];
         }
