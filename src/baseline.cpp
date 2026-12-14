@@ -37,11 +37,11 @@ Value audit_profile(const Options& options) {
     profile["browser"] = !options.browser.empty();
     if (options.quality) {
         profile["quality"] = true;
-        profile["quality_pages"] = options.quality_pages;
+        profile["quality_pages"] = static_cast<int>(options.quality_pages);
         if (options.deep) {
             profile["deep"] = true;
             if (options.test_journeys) profile["journeys"]=true;
-            profile["repeat"] = options.repeat;
+            profile["repeat"] = static_cast<int>(options.repeat);
             profile["crux"] = options.crux;
             profile["webdriver"] = list(options.webdriver);
         }
@@ -52,7 +52,16 @@ Value audit_profile(const Options& options) {
     }
     if (!options.pagespeed.empty()) profile["pagespeed"] = options.pagespeed;
     profile["browser_wait"] = static_cast<int>(options.browser_wait);
-    profile["browser_urls"] = list(options.browser_urls);
+    profile["browser_urls"] = Value(Json::arrayValue);
+    for (const auto& url : options.browser_urls) profile["browser_urls"].append(url);
+    profile["max_pages"] = static_cast<int>(options.max_pages);
+    profile["max_sitemaps"] = static_cast<int>(options.max_sitemaps);
+    profile["max_llms_links"] = static_cast<int>(options.max_llms_links);
+    profile["crawl_limit"] = static_cast<int>(options.crawl_limit);
+    profile["pagespeed_pages"] = static_cast<int>(options.pagespeed_pages);
+    profile["experiments"] = options.experiments;
+    profile["changed_only"] = options.changed_only;
+    profile["changed_routes"] = list(options.changed_routes);
     profile["sitemaps"] = list(options.sitemaps);
     profile["origins"] = list(options.allow_origins);
     profile["preview_origins"] = list(options.preview_origins);
@@ -96,7 +105,10 @@ Identity identity(const Value& value) {
     }
     if (evidence.isObject()) {
         for (const auto* key : {"agent", "alternate_url", "hreflang", "resource_url", "source_url", "selector", "scenario", "destination", "anchor", "preferred", "metric"}) {
-            if (evidence[key].isString()) variant += "\n" + evidence[key].asString();
+            if (evidence[key].isString()) {
+                const auto part = evidence[key].asString();
+                variant += "\n" + string(key) + "=" + std::to_string(part.size()) + ":" + part;
+            }
         }
     }
     return {value["code"].asString(), value["url"].asString(), value["sitemap"].asString(), variant};
@@ -298,7 +310,7 @@ void Report::compare(const Value& previous) {
                 {}, 0, "Publish changed bytes at a new fingerprinted URL and update references.");
         }
     }
-    const bool can_resolve = comparable && complete;
+    const bool can_resolve = comparable && complete && previous["coverage_complete"].asBool();
     baseline["comparable_scope"] = comparable;
     baseline["fixed_eligible"] = can_resolve;
     for (const auto* key : {"new", "recurring", "escalated", "fixed", "unverified"})
@@ -351,7 +363,7 @@ void Report::compare(const Value& previous) {
         for (size_t i = 0; i < list.size(); ++i) {
             const auto& item = list[i];
             string state = "new";
-            if (matched != old.end() && i < matched->second.size())
+            if (comparable && matched != old.end() && i < matched->second.size())
                 state = item.severity > matched->second[i].severity ? "escalated" : "recurring";
             baseline["current_status"][static_cast<Json::ArrayIndex>(item.index)] = state;
             Value reference;
@@ -364,6 +376,18 @@ void Report::compare(const Value& previous) {
     std::set<string> observed_browser, observed_pages;
     for (const auto& page : browsers) observed_browser.insert(page["requested_url"].asString());
     for (const auto& page : pages) observed_pages.insert(page["url"].asString());
+    std::set<string> checked_assets;
+    std::set<std::pair<string,string>> unresolved;
+    for (const auto& page : browsers)
+        for (const auto& asset : page["quality"]["cache"]["assets"])
+            if (asset["third_party"].isBool() && !asset["third_party"].asBool() && asset["url"].isString())
+            {
+                const auto address = asset["url"].asString();
+                checked_assets.insert(address);
+                for (const auto& issue : asset["issues"])
+                    unresolved.emplace(address, issue["rule"].asString());
+                if (asset["finding"].isString()) unresolved.emplace(address,asset["finding"].asString());
+            }
     for (const auto& [key, list] : old) {
         auto found = current.find(key);
         size_t matched = found == current.end() ? 0 : found->second.size();
@@ -373,6 +397,7 @@ void Report::compare(const Value& previous) {
             auto url = item["url"].asString();
             auto sitemap = item["sitemap"].asString();
             bool verified = can_resolve && !incomplete_urls.contains(url) && !incomplete_urls.contains(sitemap);
+            if (is_asset_cache_finding(code)) verified = verified && checked_assets.contains(url) && !unresolved.contains({url,code});
             if (code.starts_with("browser.") || code.starts_with("html.") || code.starts_with("policy.rendered_") ||
                 code.starts_with("a11y.") || code.starts_with("performance.") || code.starts_with("copy.") || code.starts_with("seo."))
                 verified = verified && observed_browser.contains(url);

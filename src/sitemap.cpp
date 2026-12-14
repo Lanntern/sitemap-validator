@@ -351,6 +351,17 @@ public:
             report.source_history["changed_routes"] = Value(Json::arrayValue);
             for (const auto& changed : sources.changed_routes) report.source_history["changed_routes"].append(changed);
         }
+        // Preserve the route mapping separately from evidence, which is part
+        // of the finding identity and grouping key.
+        if (!sources.routes.empty()) {
+            std::set<string> annotated;
+            for (const auto& finding : report.findings) {
+                auto where=sources.routes.find(finding.url);
+                if (where==sources.routes.end() || !annotated.insert(finding.url).second) continue;
+                for (const auto& file:where->second)
+                    report.source_history["affected_sources"][finding.url].append(file);
+            }
+        }
         return std::move(report);
     }
 
@@ -598,6 +609,10 @@ private:
                 continue;
             }
             validate_scope(source, *url, node.line);
+            if (!index && options.retest.starts_with("lastmod.")) {
+                auto& n=report.diagnostics["checked_dates"];
+                n=n.asUInt()+1;
+            }
             check_date(xml, node, source, url->absolute, counts, index);
             if (index) {
                 if (url->absolute == source.absolute) {

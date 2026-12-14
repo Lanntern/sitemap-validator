@@ -69,6 +69,7 @@ struct Options {
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool check_retired = false, test_journeys = false, experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
+    unsigned browser_jobs = 1;
     unsigned quality_pages = 3, repeat = 3, pagespeed_pages = 3;
     string pagespeed, deployment;
     string axe_script, typo_dictionary, date_format, copy_style;
@@ -134,6 +135,7 @@ Xml parse_xml(const string& body);
 
 Value read_json(const std::filesystem::path& path);
 Report report_from_json(Value value);
+void publish_file(const std::filesystem::path& path, const std::function<void(const std::filesystem::path&)>& write);
 void write_json_atomic(const std::filesystem::path& path, const Value& value);
 std::optional<unsigned> error_cache_lifetime(const Value& headers);
 string body_fingerprint(std::string_view input);

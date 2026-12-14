@@ -11,6 +11,27 @@ inline constexpr auto snapshot=R"JS((()=>{
  const list=entries.slice(0,250).map(e=>({url:e.name.split(/[?#]/)[0],kind:e.initiatorType,start:Math.round(e.startTime),
    end:Math.round(e.responseEnd),bytes:e.transferSize,blocking:e.renderBlockingStatus==='blocking',lcp:e.name===v?.lcp_url}));
  const tests=[];
+ const hiddenImages=[], duplicateScripts=[], priorities=[];
+ const scriptsByURL=new Map();
+ for(const script of [...document.scripts].slice(0,500)){
+   if(script.src && !script.noModule && (!script.type || /^(module|text\/javascript|application\/javascript)$/i.test(script.type))){
+     const key=script.src;
+     scriptsByURL.set(key,(scriptsByURL.get(key)||0)+1);
+   }
+ }
+ for(const [src,count] of scriptsByURL)if(count>1&&duplicateScripts.length<12&&entries.some(e=>e.name===src))
+   duplicateScripts.push({url:src.split(/[?#]/)[0],elements:count});
+ for(const img of [...document.images].slice(0,500)){
+   if(!img.currentSrc||!img.complete||!img.naturalWidth)continue;
+   const entry=entries.find(e=>e.name===img.currentSrc&&e.transferSize>=32768);
+   if(!entry)continue;
+   const r=img.getBoundingClientRect();
+   const image={url:img.currentSrc.split(/[?#]/)[0],bytes:entry.transferSize};
+   if((!r.width||!r.height||getComputedStyle(img).visibility==='hidden')&&hiddenImages.length<12)
+      hiddenImages.push(image);
+   if(img.fetchPriority==='high'&&r.top>innerHeight*1.5&&priorities.length<12)
+      priorities.push(image);
+ }
  const add=(name,kind,target='')=>tests.push({name,kind,target});
  const safe=u=>/^https?:/.test(u)&&u.length<2048&&!/[?#]/.test(u)&&!new URL(u).username&&!new URL(u).password;
  const scripts=[...document.scripts].filter(s=>safe(s.src)&&new URL(s.src).origin!==location.origin&&entries.some(e=>e.name===s.src));
@@ -86,7 +107,9 @@ inline constexpr auto snapshot=R"JS((()=>{
  if(document.querySelector('link[rel~=prefetch]'))add('Remove prefetch hints','prefetch');
  if(document.querySelectorAll('main > section, main > article').length>3)add('Skip offscreen rendering','visibility');
 
- return {requests:list,tests,effects,images,tasks,fonts,dynamic,near_colors,near_spacing,obscured,shifts:v?.shifts||[]};
+ if(tests.some(t=>t.kind==='blur')&&tests.some(t=>t.kind==='motion'))
+   add('Disable motion and backdrop blur together','motion_blur');
+ return {requests:list,tests,hiddenImages,duplicateScripts,priorities,effects,images,tasks,fonts,dynamic,near_colors,near_spacing,obscured,shifts:v?.shifts||[]};
 })())JS";
 
 // Runs in an isolated world before parsing. No site storage or network policy changes.
@@ -137,7 +160,7 @@ inline constexpr auto install=R"JS(((kind,target)=>{
      const style=document.createElement('style');
      style.textContent=kind==='system'?'*{font-family:system-ui!important}':
        kind==='visibility'?'main > section,main > article{content-visibility:auto!important;contain-intrinsic-size:auto 480px}':
-       '*,*::before,*::after{'+(kind==='motion'?'animation:none!important;transition:none!important':'backdrop-filter:none!important')+'}';
+       '*,*::before,*::after{'+(kind==='motion_blur'?'animation:none!important;transition:none!important;backdrop-filter:none!important':kind==='motion'?'animation:none!important;transition:none!important':'backdrop-filter:none!important')+'}';
      document.head.append(style);
      observer.disconnect();
      globalThis.__trialApplied=!!style.sheet;
@@ -187,10 +210,19 @@ inline Value summarize(const Value& test,const Value& pairs) {
         m["control"]=controls[pairs.size()/2];m["variant"]=variants[pairs.size()/2];m["paired_saving"]=deltas[pairs.size()/2];
         m["min"]=deltas.front();m["max"]=deltas.back();
     }
+    for (auto key : {"blocking_ms", "ttfb_ms", "transfer_bytes"}) {
+        const auto& metric = std::as_const(result)["metrics"][key];
+        const double floor = string(key) == "transfer_bytes" ? 16384. : 50.;
+        if (metric["paired_saving"].isNumeric() &&
+            -metric["paired_saving"].asDouble() > std::max(floor, metric["control"].asDouble() * .05)) {
+            result["regressions"].append(key);
+            result["risk"] = true;
+        }
+    }
     const auto& lcp=std::as_const(result)["metrics"]["lcp_ms"];
     const auto margin=std::max(50.,lcp["control"].asDouble()*.05);
-    result["status"]=risk?"Check for breakage":!lcp["control"].isNumeric()?"LCP unavailable":
-        lcp["min"].asDouble()>margin?"Faster in all pairs":lcp["max"].asDouble() < -margin?"Slower in all pairs":"No clear LCP change";
+    result["status"]=risk?"Check for breakage":result.isMember("regressions")?"Performance trade-off":!lcp["control"].isNumeric()?"LCP unavailable":
+        lcp["min"].asDouble()>margin?"LCP faster in all pairs":lcp["max"].asDouble() < -margin?"LCP slower in all pairs":"No clear LCP change";
     return result;
 }
 

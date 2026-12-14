@@ -31,6 +31,7 @@ Options
   --max-llms-links N    Maximum live link checks per llms.txt (default 30, 0 to skip).
   --max-sitemaps N      Maximum sitemap audit requests, excluding robots.txt (default 50).
   --max-pages N         Maximum sitemap URLs to HTTP-check (default 100, 0 to skip).
+  --browser-jobs N      Concurrent non-timing Chromium workers (1–4, default 1).
   --jobs N              Parallel listed-page HTTP checks (default 4, maximum 16).
   --timeout N           HTTP request chain or browser phase timeout in seconds (default 15).
   --browser EXECUTABLE  Enable Chrome/Chromium checks using this path or PATH command.
@@ -80,6 +81,7 @@ Options
   --gsc-inspect N        Inspect up to N listed URLs using the indexed-version API.
   --crawler-log PATH     Reconcile normalized server events and Google crawler ranges.
   --csv PATH             Export actionable findings as CSV.
+  --affected-by FILE    Expand changed asset paths to observed same-origin consumers in a saved scan.
   --retest CODE          Keep one rule plus scan errors. Combine with --changed-only for selected URLs.
   --rule CODE            Filter the CSV to one exact finding code.
   --fail-on LEVEL       error (default), warning, or never.
@@ -101,8 +103,23 @@ unsigned integer(const string& raw, unsigned maximum, const string& flag, unsign
     return result;
 }
 
+void distinct_paths(std::vector<std::filesystem::path> used,
+                    std::initializer_list<std::filesystem::path> outputs) {
+    auto same = [](const auto& a, const auto& b) {
+        return !a.empty() && !b.empty() && (std::filesystem::weakly_canonical(std::filesystem::absolute(a)) == std::filesystem::weakly_canonical(std::filesystem::absolute(b)) ||
+            (std::filesystem::exists(a) && std::filesystem::exists(b) && std::filesystem::equivalent(a, b)));
+    };
+
+    for (const auto& file:outputs) {
+        for (const auto& path:used) if (same(path,file))
+            throw std::runtime_error("Report inputs and outputs must identify different files");
+        used.push_back(file);
+    }
+}
+
 Options parse_args(int argc, char** argv) {
     Options options;
+    string affected_by;
     bool show_progress = false;
     bool explicit_page_limit = false, explicit_sitemap_limit = false, explicit_llms_limit = false;
     for (int i = 1; i < argc; ++i) {
@@ -162,6 +179,7 @@ Options parse_args(int argc, char** argv) {
         else if (flag == "--gsc-inspect") options.gsc_inspect = integer(take(), 200, flag);
         else if (flag == "--crawler-log") options.verified_log_file = take();
         else if (flag == "--csv") options.csv_path = take();
+        else if (flag == "--affected-by") affected_by = take();
         else if (flag == "--retest") options.retest = take();
         else if (flag == "--rule") options.only_rule = take();
         else if (flag == "--cache-dir") options.cache_dir = take();
@@ -189,6 +207,7 @@ Options parse_args(int argc, char** argv) {
             options.max_sitemaps = integer(take(), 1000, flag, 1);
             explicit_sitemap_limit = true;
         }
+        else if (flag == "--browser-jobs") options.browser_jobs = integer(take(), 4, flag, 1);
         else if (flag == "--jobs") options.jobs = integer(take(), 16, flag, 1);
         else if (flag == "--timeout") options.timeout = integer(take(), 120, flag, 1);
         else if (flag == "--browser-wait") options.browser_wait = integer(take(), 10'000, flag);
@@ -242,25 +261,49 @@ Options parse_args(int argc, char** argv) {
     if (!options.date_format.empty() && options.date_format != "YYYY-MM-DD" &&
         options.date_format != "DD/MM/YYYY" && options.date_format != "MM/DD/YYYY" && options.date_format != "DD.MM.YYYY")
         throw std::runtime_error("--date-format expects YYYY-MM-DD, DD/MM/YYYY, MM/DD/YYYY, or DD.MM.YYYY");
+    if (options.browser_jobs > 1 && (options.browser.empty() || options.quality)) throw std::runtime_error("--browser-jobs above one requires a browser without timing checks");
     if (!options.browser_urls.empty() && options.browser.empty()) throw std::runtime_error("--browser-url requires --browser");
     if (options.fail_on != "error" && options.fail_on != "warning" && options.fail_on != "never")
         throw std::runtime_error("--fail-on expects error, warning or never");
-    if (!options.json_path.empty() && !options.html_path.empty() && options.json_path != "-" &&
-        (std::filesystem::weakly_canonical(utf8_path(options.json_path)) == std::filesystem::weakly_canonical(utf8_path(options.html_path)) ||
-         (std::filesystem::exists(utf8_path(options.json_path)) && std::filesystem::exists(utf8_path(options.html_path)) &&
-          std::filesystem::equivalent(utf8_path(options.json_path), utf8_path(options.html_path))))) {
-        throw std::runtime_error("JSON and HTML paths must identify different files");
-    }
-    if (!options.agent_path.empty()) {
-        const auto agent = std::filesystem::weakly_canonical(utf8_path(options.agent_path));
-        for (const auto& other : {options.json_path, options.html_path, options.csv_path, options.baseline_path}) {
-            if (other.empty() || other == "-") continue;
-            const auto path = utf8_path(other);
-            if (agent == std::filesystem::weakly_canonical(path) ||
-                (std::filesystem::exists(agent) && std::filesystem::exists(path) && std::filesystem::equivalent(agent, path)))
-                throw std::runtime_error("--agent requires a distinct output file");
+    std::vector<std::filesystem::path> inputs;
+    if (!affected_by.empty()) {
+        if (options.changed_routes.empty() || !options.changed_only || options.browser.empty() ||
+            !options.browser_urls.empty() || !options.changed_since.empty())
+            throw std::runtime_error("--affected-by requires --changed-only, --changed and --browser without explicit browser targets or Git selection");
+        inputs.push_back(utf8_path(affected_by));
+        const auto snapshot = read_json(inputs.back());
+        const auto root = parse_url(options.target);
+        if (!root || snapshot["target"] != root->absolute || !snapshot["browser_pages"].isArray())
+            throw std::runtime_error("Expected a dependency report for the same target");
+        std::set<string> changes, consumers, matched;
+        for (const auto& path : options.changed_routes) {
+            const auto url = parse_url(path, root->origin + "/");
+            if (!url || url->origin != root->origin || url->fragment) throw std::runtime_error("Invalid changed asset");
+            changes.insert(url->absolute);
         }
+        for (const auto& page : snapshot["browser_pages"]) {
+            const auto url = parse_url(page["requested_url"].asString());
+            if (!url || url->origin != root->origin || url->fragment) continue;
+            for (const auto& asset : page["quality"]["cache"]["assets"]) {
+                const auto resource = parse_url(asset["url"].asString());
+                if (resource && changes.contains(resource->absolute)) {
+                    matched.insert(resource->absolute);
+                    consumers.insert(url->absolute);
+                }
+            }
+        }
+        if (matched != changes || consumers.empty() || consumers.size() > 20 || consumers.size() > options.max_pages)
+            throw std::runtime_error("No observed consumers or too many for a focused scan. Run a full scan.");
+        options.changed_routes.assign(consumers.begin(), consumers.end());
+        options.browser_urls = options.changed_routes;
     }
+    for (const auto& file : {options.baseline_path, options.source_map, options.axe_script, options.typo_dictionary,
+                             options.copy_style, options.gsc_file, options.verified_log_file, options.crawl_manifest,
+                             options.browser})
+        if (!file.empty()) inputs.push_back(utf8_path(file));
+    for (const auto& file : options.redirect_maps) inputs.push_back(utf8_path(file));
+    distinct_paths(std::move(inputs), {utf8_path(options.json_path == "-" ? "" : options.json_path),
+        utf8_path(options.html_path), utf8_path(options.csv_path), utf8_path(options.agent_path), utf8_path(options.crawl_state)});
     if (show_progress) {
         options.progress = [stage = string(), last = std::chrono::steady_clock::time_point{}]
             (std::string_view name, std::string_view item, size_t completed, size_t total) mutable {
@@ -306,16 +349,7 @@ int render_saved_report(int argc, char** argv) {
     if (fail!="never" && fail!="warning" && fail!="error") throw std::runtime_error("Invalid failure threshold");
     if (html.empty() && csv.empty() && agent.empty() && sarif.empty())
         throw std::runtime_error("report requires --html, --csv, --sarif or --agent");
-    auto same = [](const auto& a, const auto& b) {
-        return !a.empty() && !b.empty() && (std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b) ||
-            (std::filesystem::exists(a) && std::filesystem::exists(b) && std::filesystem::equivalent(a, b)));
-    };
-    std::vector<std::filesystem::path> used{input,baseline,policy,samples};
-    for (const auto& file:{html,csv,agent,sarif}) {
-        for (const auto& path:used) if (same(path,file))
-            throw std::runtime_error("Report inputs and outputs must identify different files");
-        used.push_back(file);
-    }
+    distinct_paths({input,baseline,policy,samples},{html,csv,agent,sarif});
     auto report = report_from_json(read_json(input));
     if (!samples.empty()) {
         if (html.empty()) throw std::runtime_error("--field-samples requires --html");
@@ -334,9 +368,9 @@ int render_saved_report(int argc, char** argv) {
         report.compare(previous);
     }
     if (!sarif.empty()) write_json_atomic(sarif,project::sarif(report,changes));
-    if (!html.empty()) write_html(html, report);
-    if (!csv.empty()) write_csv(csv, report, {});
-    if (!agent.empty()) write_agent_findings(agent, report);
+    if (!html.empty()) publish_file(html, [&](const auto& file) { write_html(file, report); });
+    if (!csv.empty()) publish_file(csv, [&](const auto& file) { write_csv(file, report, {}); });
+    if (!agent.empty()) publish_file(agent, [&](const auto& file) { write_agent_findings(file, report); });
     return report.failed(fail,changes) ? 1 : 0;
 }
 
@@ -389,6 +423,34 @@ int run_cli(int argc, char** argv) {
         if (!options.retest.empty()) {
             report.profile["retest"]=options.retest;
             report.diagnostics["retest"]=options.retest;
+            const bool found = std::ranges::any_of(report.findings, [&](const Finding& f) {
+                return f.code == options.retest;
+            });
+            bool observed = false;
+            if (options.retest == "lastmod.missing" || options.retest == "lastmod.invalid")
+                observed = report.diagnostics["checked_dates"].asUInt() > 0;
+            if (options.retest.starts_with("performance.") && !report.browsers.empty()) {
+                const auto key=options.retest.substr(12);
+                if (key=="lcp_ms" || key=="blocking_ms" || key=="ttfb_ms" || key=="cls") {
+                    observed=true;
+                    for (const auto& page : report.browsers)
+                        observed &= page["measurements"]["cold"]["metrics"][key]["samples"].asUInt()>=3 &&
+                                    page["quality"]["lab"][key].isNumeric();
+                }
+            }
+            if (options.retest == "performance.scroll_stalls" && !report.browsers.empty()) {
+                observed = true;
+                for (const auto& page : report.browsers)
+                    observed &= page["deep"]["observations"]["scroll"]["frames"]["samples"].asUInt() >= 12;
+            }
+            const bool uncertain = !found && (!observed || !report.complete || !report.incomplete_urls.empty());
+            report.diagnostics["retest_status"] = found ? "reproduced" : uncertain ? "inconclusive" : "passed";
+            if (uncertain) {
+                report.complete = false;
+                report.add("error","retest.inconclusive",report.target,
+                    "No verified result for " + options.retest + ".",{},0,
+                    "Check the selected URLs, audit mode and measurement coverage before closing this issue.");
+            }
             std::erase_if(report.findings,[&](const Finding& f){
                 return f.code!=options.retest && !(f.severity=="error" && !report.complete) &&
                        f.code!="scenario.incomplete" && f.code!="browser.unavailable" && f.code!="browser.scan_failed";
@@ -398,9 +460,9 @@ int run_cli(int argc, char** argv) {
         options.step("writing");
         if (options.check_retired) check_retired_assets(options,previous,report);
         if (!options.baseline_path.empty()) report.compare(previous);
-        if (!options.html_path.empty()) write_html(utf8_path(options.html_path), report);
-        if (!options.agent_path.empty()) write_agent_findings(utf8_path(options.agent_path), report);
-        if (!options.csv_path.empty()) write_csv(utf8_path(options.csv_path), report, options.only_rule);
+        if (!options.html_path.empty()) publish_file(utf8_path(options.html_path), [&](const auto& file) { write_html(file, report); });
+        if (!options.agent_path.empty()) publish_file(utf8_path(options.agent_path), [&](const auto& file) { write_agent_findings(file, report); });
+        if (!options.csv_path.empty()) publish_file(utf8_path(options.csv_path), [&](const auto& file) { write_csv(file, report, options.only_rule); });
         if (!options.json_path.empty()) {
             Json::StreamWriterBuilder writer;
             writer["indentation"] = "  ";
@@ -408,14 +470,17 @@ int run_cli(int argc, char** argv) {
             if (options.json_path == "-") {
                 std::cout << data << '\n' << std::flush;
             } else {
-                std::ofstream output(utf8_path(options.json_path));
-                output.exceptions(std::ios::failbit | std::ios::badbit);
-                output << data << '\n';
-                output.close();
+                publish_file(utf8_path(options.json_path), [&](const auto& file) {
+                    std::ofstream output(file);
+                    output.exceptions(std::ios::failbit | std::ios::badbit);
+                    output << data << '\n';
+                    output.close();
+                });
             }
         }
         if (options.json_path != "-") print_text(report);
         if (!std::cout) throw std::runtime_error("Cannot write stdout");
+        if (!options.retest.empty() && report.diagnostics["retest_status"] == "inconclusive") return 3;
         return report.failed(options.fail_on, options.new_only) ? 1 : 0;
     } catch (const std::exception& error) {
         std::cerr << "site-audit: " << error.what() << '\n';

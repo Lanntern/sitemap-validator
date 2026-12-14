@@ -165,7 +165,7 @@ final class Engine {
             }
         }
         try Task.checkCancellation()
-        if status != 0 && !(findingsAreSuccess && status == 1) {
+        if status != 0 && !(findingsAreSuccess && (status == 1 || status == 3)) {
             let input = try? FileHandle(forReadingFrom: log)
             defer { try? input?.close() }
             if let end = try? input?.seekToEnd() {
@@ -458,11 +458,12 @@ final class Workspace: ObservableObject {
         guard let index = due.min(by: { (sites[$0].schedule?.nextRun ?? .distantFuture) <
                                         (sites[$1].schedule?.nextRun ?? .distantFuture) }),
               var schedule = sites[index].schedule else { return }
+        schedule.lastAttempt = now
         schedule.nextRun = schedule.frequency.advance(due: schedule.nextRun, past: now)
         sites[index].schedule = schedule
         persistSites()
         let site = sites[index]
-        start(site.target.absoluteString, options: site.options, title: site.name, scheduled: true)
+        start(site.target.absoluteString, options: site.options, title: site.name, scheduledSite: site.id, attempt: now)
     }
 
     func previous(for record: ReportRecord) -> [ReportRecord] {
@@ -505,7 +506,8 @@ final class Workspace: ObservableObject {
         start(record.snapshot.target, options: record.metadata.options ?? defaultOptions, title: record.metadata.title)
     }
 
-    private func start(_ text: String, options: ScanOptions, title: String?, scheduled: Bool = false) {
+    private func start(_ text: String, options: ScanOptions, title: String?, scheduledSite: UUID? = nil, attempt: Date? = nil) {
+        let scheduled = scheduledSite != nil
         guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             let target = try ScanTarget.parse(text)
@@ -570,6 +572,12 @@ final class Workspace: ObservableObject {
                     } else {
                         completedInBackground = record.id
                     }
+                }
+                if let scheduledSite, let attempt, record.snapshot.coverageComplete,
+                   let index = sites.firstIndex(where: { $0.id == scheduledSite }),
+                   sites[index].schedule?.lastAttempt == attempt {
+                    sites[index].schedule?.lastComplete = Date()
+                    persistSites()
                 }
                 notify(record, scheduled: scheduled)
             }
@@ -704,6 +712,7 @@ final class Workspace: ObservableObject {
             try Task.checkCancellation()
             try? FileManager.default.removeItem(at: json)
             try? FileManager.default.removeItem(at: baseline)
+            guard selectedReport?.id == record.id, previous(for: record).contains(where: { $0.id == other.id }) else { return }
             comparisonWork.append(stage)
             comparison = Comparison(currentID: record.id, previousID: other.id, html: html)
             retained = true
@@ -819,7 +828,11 @@ final class Workspace: ObservableObject {
         return try? displayedReport?.content.get()
     }
 
+    private var renderID = UUID()
+
     func display(_ record: ReportRecord) async {
+        renderID = UUID()
+        let request = renderID
         if availableHTML(record) != nil { return }
         var stage: URL?
         var retained = false
@@ -850,17 +863,17 @@ final class Workspace: ObservableObject {
             }
             try FileManager.default.removeItem(at: json)
             try Task.checkCancellation()
-            guard selectedReport?.id == record.id else { return }
+            guard renderID == request, selectedReport?.id == record.id else { return }
             comparisonWork.append(folder)
             retained = true
-            if let automatic, comparison?.currentID != record.id,
+            if let automatic, !dismissedAutomaticComparison.contains(record.id), comparison?.currentID != record.id,
                records.contains(where: { $0.id == automatic.previousID }) {
                 comparison = automatic
             }
             displayedReport = DisplayedReport(id: record.id, content: .success(html))
         } catch is CancellationError {
         } catch {
-            if selectedReport?.id == record.id { displayedReport = DisplayedReport(id: record.id, content: .failure(error)) }
+            if !Task.isCancelled, renderID == request, selectedReport?.id == record.id { displayedReport = DisplayedReport(id: record.id, content: .failure(error)) }
         }
     }
 

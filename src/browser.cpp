@@ -19,6 +19,7 @@
 #include <memory>
 #include <stdexcept>
 #include <thread>
+#include <future>
 #include "win_process.hpp"
 #ifndef _WIN32
 #include <fcntl.h>
@@ -477,7 +478,7 @@ class PageAudit {
     std::set<std::pair<string, string>> seen;
     std::map<string, string> requests;
     unsigned emitted = 0;
-    bool limited = false, started = false, loaded = false;
+    bool limited = false, started = false;
     bool xml = false, inline_csp = false;
     string frame_id;
     bool inspect_quality = false;
@@ -517,7 +518,7 @@ public:
             painted_area+=params["clip"]["width"].asDouble()*params["clip"]["height"].asDouble();
         }
         if (!started) return;
-        if (!blocked_api.empty() && name!="Page.loadEventFired") return;
+        if (!blocked_api.empty()) return;
         const auto request_id = field(params, "requestId");
         auto transfer = transfers.find(request_id);
         if (name == "Page.backForwardCacheNotUsed") {
@@ -533,8 +534,6 @@ public:
             const auto& bytes = params["encodedDataLength"];
             if (bytes.isNumeric() && bytes.asDouble() >= 0 && bytes.asDouble() < 1e15)
                 transfer->second.bytes = static_cast<Json::UInt64>(bytes.asDouble());
-        } else if (name == "Page.loadEventFired") {
-            loaded = true;
         } else if (name == "Network.requestWillBeSent") {
             const auto address = field(params["request"], "url");
             if (inspect_quality && endpoints.size()<12 && (params["type"]=="XHR" || params["type"]=="Fetch") &&
@@ -692,8 +691,16 @@ public:
         Clock::time_point resume=Clock::time_point::max();
         inspect_quality = options.quality && !testing;
         auto deadline = Clock::now() + std::chrono::seconds(options.timeout);
+        // Events can precede the Page.navigate response. Keep only the
+        // bounded set seen during this navigation and match both IDs.
+        std::set<std::pair<string,string>> loads;
         auto handle = [&](const Value& message) {
             if (field(message, "sessionId") != session) return;
+            if (message["method"] == "Page.lifecycleEvent" && message["params"]["name"] == "load") {
+                if (loads.size() < 512)
+                    loads.emplace(field(message["params"],"frameId"), field(message["params"],"loaderId"));
+                return;
+            }
             if (field(message, "method") == "Fetch.requestPaused") {
                 const auto& params = message["params"];
                 const auto address = field(params["request"], "url");
@@ -777,14 +784,18 @@ public:
                 handle(*message);
             }
         };
+        Value lifecycle;
+        lifecycle["enabled"] = true;
+        call("Page.setLifecycleEventsEnabled", lifecycle);
         auto navigate = [&](const string& address) {
-            loaded = false;
+            loads.clear();
             Value input;
             input["url"] = address;
             auto nav = call("Page.navigate", input);
             if (nav.isMember("errorText")) throw std::runtime_error(nav["errorText"].asString());
-            if (!nav.isMember("loaderId") && address != url.absolute) return nav; // Same-document history changes.
-            while (!loaded) {
+            if (!nav.isMember("loaderId")) return nav; // Same-document navigation.
+            const auto expected = std::pair{field(nav,"frameId"),field(nav,"loaderId")};
+            while (!loads.contains(expected)) {
                 if (resume<=Clock::now()) {
                     cdp.send("Fetch.continueRequest",deferred,session,deadline);
                     resume=Clock::time_point::max();
@@ -995,6 +1006,16 @@ public:
                         metadata["performance_detail"]=evaluate(experiments::snapshot);
                         if (!metadata["performance_detail"].isObject()) metadata["detail_unavailable"]=true;
                         auto& detail=metadata["performance_detail"];
+                        auto opportunity=[&](const char* key,const char* rule,const char* message,const char* fix) {
+                            if (detail.isObject() && detail[key].isArray() && !detail[key].empty())
+                                report.add("info",rule,url.absolute,message,{},0,fix,detail[key]);
+                        };
+                        opportunity("hiddenImages","performance.hidden_download","Downloaded images were hidden at the sampled viewport.",
+                            "Check responsive alternatives and inactive panels. Load the selected source when needed.");
+                        opportunity("duplicateScripts","performance.repeated_script_tag","Multiple script elements reference the same resource.",
+                            "Check whether initialization runs twice. Keep one loader unless repeated execution is intentional.");
+                        opportunity("priorities","performance.offscreen_priority","High-priority images were far below the initial viewport.",
+                            "Reserve high priority for critical visible images. Verify the effect on LCP before changing.");
                         if (detail.isObject() && !detail["obscured"].empty())
                             report.add("info","layout.control_overlap",url.absolute,
                                 "Another control covers the center of a visible target.",{},0,
@@ -1343,6 +1364,7 @@ public:
                                 screen["deviceScaleFactor"] = dpr; screen["mobile"] = false;
                                 call("Emulation.setDeviceMetricsOverride", screen);
                             };
+                            std::map<int,bool> widths;
                             for (const auto& [width,height] : {std::pair{1280,900}, {640,450}, {780,375}, {375,780}}) {
                                 apply(width,height,1);
                                 evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
@@ -1360,6 +1382,8 @@ public:
                                 }
                                 auto sample=evaluate(scenarios::layout);
                                 sample["height"]=height;
+                                if (height == 900 && sample["viewport_width"].asInt() == width)
+                                    widths[width] = sample["document_width"].asInt() > width+4;
                                 if (sample["document_width"].asInt()>width+4) {
                                     Value issue;
                                     issue["viewport_width"]=width;
@@ -1369,6 +1393,41 @@ public:
                                         "Inspect fixed widths and long text. Keep intentional horizontal scrolling inside its component.",issue);
                                 }
                                 result["viewports"].append(sample);
+                            }
+                            // Hold height fixed while narrowing transitions. Do not
+                            // infer untested ranges or compare different orientations.
+                            auto overflow = [&](int width) -> std::optional<bool> {
+                                apply(width,900,1);
+                                evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))",true);
+                                const auto view = evaluate(scenarios::layout);
+                                if (view["viewport_width"].asInt()!=width || !view["document_width"].isNumeric()) return {};
+                                return view["document_width"].asInt()>width+4;
+                            };
+                            if (!widths.empty()) {
+                                for (int w : {360,480,640,768,900,1024})
+                                    if (auto state=overflow(w)) widths[w]=*state;
+                                int budget=22;
+                                for (auto it=widths.begin();std::next(it)!=widths.end() && budget>0;++it) {
+                                    const auto next=std::next(it);
+                                    if (it->second==next->second) continue;
+                                    int lo=it->first,hi=next->first;
+                                    while (lo+1<hi && budget>0) {
+                                        --budget;
+                                        const int mid=lo+(hi-lo)/2;
+                                        const auto state=overflow(mid);
+                                        if (!state) break;
+                                        if (*state==it->second) lo=mid; else hi=mid;
+                                    }
+                                    if (lo+1!=hi) continue;
+                                    Value boundary;
+                                    boundary["overflow_width_px"]=it->second?lo:hi;
+                                    boundary["fitting_width_px"]=it->second?hi:lo;
+                                    boundary["height_px"]=900;
+                                    result["boundaries"].append(boundary);
+                                    report.add("info","layout.overflow_boundary",url.absolute,
+                                        "Horizontal overflow changes at adjacent viewport widths.",{},0,
+                                        "Resize between the two recorded widths and inspect fixed widths, grid tracks and unwrapped text.",boundary);
+                                }
                             }
                             apply(320, 780, 1);
                             evaluate("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))", true);
@@ -2098,7 +2157,12 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
             if (!input.read(axe_source.data(), size)) throw std::runtime_error("Cannot read the local axe-core script.");
         }
         options.step("browser-start");
-        DevTools browser(options.browser);
+        // Start processes serially. Each worker exclusively owns one pipe
+        // and one disposable profile. Timing and cross-page checks stay serial.
+        const size_t width = options.quality ? 1 : std::min<size_t>(options.browser_jobs, urls.size());
+        std::vector<std::unique_ptr<DevTools>> workers;
+        for (size_t i = 0; i < width; ++i) workers.push_back(std::make_unique<DevTools>(options.browser));
+        auto scan = [&](DevTools& browser, const Options& options, const std::vector<Url>& urls, Report& report) {
         auto ignore = [](const Value&) {};
         auto call = [&](const string& method, Value params = Value(Json::objectValue)) {
             return browser.command(method, std::move(params), {}, Clock::now() + std::chrono::seconds(options.timeout), ignore);
@@ -2276,6 +2340,38 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                 break;
             }
             options.step("browser", {}, ++completed, urls.size());
+        }
+        };
+        if (width == 1) scan(*workers.front(), options, urls, report);
+        else if (width > 1) {
+            Options quiet = options;
+            quiet.progress = {};
+            for (size_t first = 0; first < urls.size(); first += width) {
+                std::vector<std::future<Report>> batch;
+                const auto n = std::min(width, urls.size() - first);
+                options.step("browser", urls[first].absolute, first, urls.size());
+                for (size_t i = 0; i < n; ++i) {
+                    batch.emplace_back(std::async(std::launch::async, [&, i, first] {
+                        Report local;
+                        local.target = urls[first+i].absolute;
+                        scan(*workers[i], quiet, {urls[first+i]}, local);
+                        return local;
+                    }));
+                }
+                bool stop = false;
+                for (auto& job : batch) {
+                    auto local = job.get();
+                    report.complete &= local.complete;
+                    for (auto& issue : local.findings) {
+                        stop |= issue.code == "browser.cleanup_failed" || issue.code == "browser.unavailable";
+                        report.findings.push_back(std::move(issue));
+                    }
+                    report.incomplete_urls.insert(local.incomplete_urls.begin(), local.incomplete_urls.end());
+                    for (auto& page : local.browsers) report.browsers.append(std::move(page));
+                }
+                options.step("browser", {}, first+n, urls.size());
+                if (stop) break;
+            }
         }
         for (auto& page:report.browsers) page.removeMember("content_sketch");
         for (const string key:{"title","description_text"}) {

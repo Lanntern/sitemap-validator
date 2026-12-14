@@ -131,6 +131,9 @@ while packet := incoming.read(1):
                 event("Network.loadingFinished", {"requestId": resource, "encodedDataLength":
                       0 if revisit and "0123abcd" in resource else 200})
         event("Page.loadEventFired", {})
+        event("Page.lifecycleEvent", {"name":"load","frameId":"frame","loaderId":"previous"})
+        if not address.endswith("/stale-load"):
+            event("Page.lifecycleEvent", {"name":"load","frameId":"frame","loaderId":"loader"})
     if method == "Runtime.evaluate":
         result = {"result": {"value": {
             "url": address, "html": not xml, "title": "Fixture", "description": True,

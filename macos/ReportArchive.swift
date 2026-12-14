@@ -9,6 +9,7 @@ struct ReportArchive: Codable {
     let size: Int
     let chunks: [String]
     var version = 1
+    var contentDigest: String? = nil
 
     static func open(_ folder: URL) throws -> Self {
         let manifest = folder.appendingPathComponent("archive.json")
@@ -42,6 +43,7 @@ struct ReportArchive: Codable {
             return bits ^ (bits >> 31)
         }
         try data.withUnsafeBytes { bytes in
+            var cuts = 0
             var start = 0
             var hash: UInt64 = 0
             for index in 0..<bytes.count {
@@ -51,7 +53,12 @@ struct ReportArchive: Codable {
                 let property = byte == 10 && end + 2 < bytes.count &&
                     bytes[end] == 32 && bytes[end + 1] == 32 && bytes[end + 2] == 34
                 let length = end - start
-                if property || length == 64 * 1024 || (length >= 2048 && (hash & 8191) == 0) {
+                // Keep ordinary chunk boundaries stable. After 32k cuts a
+                // 4 KiB floor bounds even a 256 MiB report to 98,305 entries.
+                let dense = cuts >= 32768
+                if length == 64 * 1024 || ((!dense || length >= 4096) &&
+                    (property || (length >= 2048 && (hash & 8191) == 0))) {
+                    cuts += 1
                     try body(start..<end)
                     start = end
                     hash = 0
@@ -81,11 +88,16 @@ struct ReportArchive: Codable {
             let destination = store.appendingPathComponent(key)
             for candidate in candidates {
                 let source = candidate.appendingPathComponent(key)
-                if Darwin.link(source.path, destination.path) == 0 { return }
+                if Darwin.link(source.path, destination.path) == 0 {
+                    let info = try destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                    if info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == part.count,
+                       let stored = try? Data(contentsOf: destination), stored == part { return }
+                    try fm.removeItem(at: destination)
+                }
             }
             try part.write(to: destination, options: .withoutOverwriting)
         }
-        let archive = Self(snapshot: snapshot, size: bytes.count, chunks: chunks)
+        let archive = Self(snapshot: snapshot, size: bytes.count, chunks: chunks, contentDigest: digest(bytes))
         let manifest = try JSONEncoder().encode(archive)
         guard manifest.count <= 8 * 1024 * 1024 else { throw AppError.invalidReport }
         try manifest.write(to: folder.appendingPathComponent("archive.json"), options: .atomic)
@@ -97,6 +109,7 @@ struct ReportArchive: Codable {
         guard FileManager.default.createFile(atPath: output.path, contents: nil) else { throw AppError.invalidReport }
         let handle = try FileHandle(forWritingTo: output)
         defer { try? handle.close() }
+        var hash = SHA256()
         var written = 0
         var buffer = Data()
         buffer.reserveCapacity(256 * 1024)
@@ -111,12 +124,17 @@ struct ReportArchive: Codable {
             else { throw AppError.invalidReport }
             let bytes = try Data(contentsOf: url)
             guard bytes.count == length, Self.digest(bytes) == key else { throw AppError.invalidReport }
+            if contentDigest != nil { hash.update(data: bytes) }
             buffer.append(bytes)
             if buffer.count >= 256 * 1024 {
                 try handle.write(contentsOf: buffer)
                 buffer.removeAll(keepingCapacity: true)
             }
             written += bytes.count
+        }
+        if let contentDigest {
+            let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            guard actual == contentDigest else { throw AppError.invalidReport }
         }
         guard written == size else { throw AppError.invalidReport }
         if !buffer.isEmpty { try handle.write(contentsOf: buffer) }
