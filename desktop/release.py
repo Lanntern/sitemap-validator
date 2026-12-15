@@ -12,7 +12,7 @@ import zipfile
 def package(source, output, version):
     if not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):
         raise ValueError("Invalid version")
-    names = ("site-audit.exe", "site-audit-desktop.exe", "axe.min.js", "axe-LICENSE", "axe-SOURCE.txt", "Microsoft.WindowsAppRuntime.Bootstrap.dll")
+    names = ("site-audit.exe", "site-audit-desktop.exe", "axe.min.js", "axe-LICENSE", "axe-SOURCE.txt", "Microsoft.WindowsAppRuntime.Bootstrap.dll","resources.pri")
     lines = ["site-audit-windows-x64-v1 " + version]
     with zipfile.ZipFile(output / "Site-Audit-Windows-x64.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         archive.write(source / "Site Audit.exe", "Site Audit.exe")

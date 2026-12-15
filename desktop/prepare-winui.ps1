@@ -18,3 +18,14 @@ if (!$tool) { throw 'Install Windows SDK C++/WinRT tools' }
 Get-ChildItem $meta -Name
 & $tool.FullName -input $meta -input sdk -output "$root/include"
 if ($LASTEXITCODE -or !(Test-Path "$root/include/winrt/Microsoft.UI.Xaml.h")) { throw 'Cannot generate WinUI projections' }
+# The unpackaged native host has no XAML compiler to merge the WinUI theme index.
+$pri = Get-ChildItem "$root/packages" -Recurse -Filter "*.pri" |
+    Where-Object { $_.FullName -match 'Microsoft.WindowsAppSDK.WinUI' -and $_.FullName -notmatch '[/\\](arm64|x86|win-x86|win-arm64)[/\\]' } |
+    Sort-Object @{Expression={ $_.Name -eq "Microsoft.UI.Xaml.pri" };Descending=$true}, @{Expression={ $_.Length };Descending=$true} |
+    Select-Object -First 1
+if (!$pri) {
+    Get-ChildItem "$root/packages" -Recurse -Filter "*.pri" | Select-Object -ExpandProperty FullName
+    throw "WinUI resource index missing"
+}
+Write-Host "WinUI resources: $($pri.FullName)"
+Copy-Item $pri.FullName "$root/resources.pri" -Force
