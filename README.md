@@ -128,11 +128,30 @@ Paths are relative to the Git worktree root. The checker compares an XML sitemap
 
 ## Windows desktop
 
-Download the `site-audit-windows-x64` artifact from a successful GitHub Actions run. Extract both executables to the same folder and open `site-audit-desktop.exe`. The app uses native Windows controls and needs no browser framework or runtime service. Optional browser checks use an installed Chrome or Edge.
+Download the Windows x64 ZIP from Releases or use the `site-audit-windows-x64` build artifact. Extract the entire folder to a writable location and open **Site Audit.exe**. The launcher starts the current version immediately and checks for updates in the background. It verifies an Ed25519 signature and the SHA-256 hash of every payload file. Only changed files are downloaded. The next launch verifies that the staged desktop can open its window. If startup fails, the launcher records the failure and tries an earlier installed version. A failed package is skipped on future launches. The launcher itself requires manual replacement. Put an empty file named `disable-updates` beside it to stop downloads. Running `site-audit-desktop.exe` directly bypasses the launcher. Local builds without a configured public key do not download updates.
 
-Enter a URL and select **Scan**. The report stays local in `%LOCALAPPDATA%\Site Audit\reports`. **Open report** displays the selected scan in your default browser. **Compare previous** appears enabled when the selected site has an earlier scan. The CLI in the same folder exposes advanced checks and automation flags.
+The WinUI 3 workspace requires the x64 [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads). Without it the app opens the classic controls. Set `SITE_AUDIT_CLASSIC=1` to force the classic window.
 
-To build with Visual Studio and vcpkg on Windows x64, run:
+Select a scan to see measured scores and grouped findings. Search by URL or rule, filter by category and severity, and use **Copy for agent** to copy the complete task. **Full report** opens detailed evidence. Choose **Quality** for scoring or **Deep** for interaction tests. Select **Save for site** to remember a preset and schedule. Browser checks use installed Chrome or Edge. Saved scans in `%LOCALAPPDATA%\Site Audit\reports` share unchanged chunks with the previous scan of the same URL on filesystems supporting hard links. Each scan can be deleted independently. **Open report** renders HTML on demand. **Compare previous** opens the HTML comparison. Use **Comparison baseline** in WinUI to select an earlier full scan of the same target and filter by new, worsened, fixed, unverified, or recurring findings. Use **Retest finding** on an expanded finding to rerun its rule. Page and browser retests use up to five same-origin URLs and the report records whether the issue reproduced, passed, or remained inconclusive. Focused reports are excluded from baseline selection. Legacy JSON reports remain readable.
+
+For advanced settings create `%LOCALAPPDATA%\Site Audit\settings.json`. Use the exact target including the trailing slash. Site values override a named profile, which overrides defaults.
+
+```json
+{
+  "defaults": {"max_pages": 100},
+  "profiles": {
+    "quick": {"browser": true, "browser_jobs": 2},
+    "detailed": {"deep": true, "quality_pages": 3, "repeat": 3}
+  },
+  "sites": {
+    "https://example.org/": {"profile": "detailed", "schedule": "weekly", "crawl": 100}
+  }
+}
+```
+
+Saving a daily or weekly schedule in WinUI registers a Windows Task Scheduler task for the signed-in user. It checks every 15 minutes while Windows is running, including when Site Audit is closed. Keep the portable app in the location where the task was registered, or save the schedule again after moving it. The app also checks for due scans while open. After a successful scan, the next is due in 24 hours (`daily`) or seven days (`weekly`). Failed or incomplete runs retry after an hour. The workspace shows the latest scheduled result and next due time. Windows notifications report findings or failed scans while the app is open. Save with **Schedule off** to stop a site’s schedule. For a schedule created in settings.json, save it in WinUI to register background checks. Use `quality` for strict checks, `deep` for interaction tests, or `experiments` to opt into extra optimization trials. Timing runs always use one worker. Additional flags remain available in the CLI.
+
+Build with Visual Studio, Windows SDK, NuGet CLI, PowerShell 7 and vcpkg on Windows x64. The first configure generates Windows App SDK projections. Use `-DSITE_AUDIT_WINUI=OFF` for a classic-only build.
 
 ```powershell
 cmake -S . -B build-windows -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static

@@ -1,4 +1,4 @@
-name: Publish macOS release
+name: Publish Site Audit
 
 on:
   push:
@@ -85,8 +85,11 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  windows:
+    if: github.ref == 'refs/heads/release/macos'
+    uses: ./.github/workflows/windows.yml
   publish:
-    needs: package
+    needs: [package, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -104,10 +107,15 @@ jobs:
         with:
           name: macos-package
           path: dist
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: site-audit-windows-x64
+          path: windows
       - name: Sign, checksum, and publish
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.package.outputs.version }}
+          SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -117,8 +125,9 @@ jobs:
           shopt -s nullglob
           patches=(dist/Site-Audit-arm64-*.delta)
           python3 macos/release.py appcast "$archive" dist/appcast-arm64.xml "$VERSION" "${patches[@]}"
-          (cd dist && sha256sum Site-Audit-macOS-arm64.zip *.delta appcast-arm64.xml > SHA256SUMS)
-          assets=("$archive" dist/SHA256SUMS dist/appcast-arm64.xml "${patches[@]}")
+          python3 desktop/release.py
+          (cd dist && sha256sum * > SHA256SUMS)
+          assets=(dist/*)
           if gh release view "$tag" --json isDraft --jq '.isDraft' >/dev/null 2>&1; then
             echo "Release $tag already exists. Inspect it before publishing again." >&2
             exit 1

@@ -1,10 +1,8 @@
-Site Audit for Apple silicon requires macOS 15 or later.
+Site Audit 0.4.5 introduces the portable Windows x64 build alongside the Apple silicon build.
 
-- Retests distinguish verified fixes from inconclusive results. Comparisons keep errors visible when scan settings change.
-- Run up to four browser workers for checks without timing measurements. Performance tests stay serial.
-- Pin findings, choose table columns and see internal link rankings on complete crawls.
-- Optimization trials flag trade-offs in blocking time, response time and download size.
-- Scheduled scans track completed runs separately from attempts. Saved reports verify their contents on restore.
-- Agents can inspect regressions, explain findings and verify fixes through MCP. CLI retests exit with code 3 when inconclusive.
+- On Windows, extract the full ZIP and open **Site Audit.exe**. WinUI requires the x64 Windows App Runtime 1.8. The classic interface is available without the runtime.
+- Choose an earlier scan as a baseline, filter new, worsened, fixed, unverified, or recurring findings, and run focused retests.
+- Save daily or weekly scans to run through Windows Task Scheduler while the app is closed and you are signed in.
+- The Windows launcher verifies signed updates and falls back to an earlier version if an update fails to start.
 
-Accessibility checks bundle [axe-core 4.12.1 source](https://github.com/dequelabs/axe-core/tree/v4.12.1) under the Mozilla Public License 2.0.
+The Apple silicon build requires macOS 15 or later. Accessibility checks bundle [axe-core 4.12.1 source](https://github.com/dequelabs/axe-core/tree/v4.12.1) under the Mozilla Public License 2.0.

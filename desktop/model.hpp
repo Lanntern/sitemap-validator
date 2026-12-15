@@ -38,6 +38,7 @@ struct StoredScan {
     std::wstring time;
     std::wstring findings;
     std::uint64_t started = 0;
+    bool focused = false;
 };
 
 // A selected scan can reference only an existing row. A comparison can only
@@ -67,10 +68,10 @@ public:
         return selection ? &entries[*selection] : nullptr;
     }
     const StoredScan* previous() const {
-        if (!selection) return nullptr;
+        if (!selection || selected()->focused) return nullptr;
         const auto& target = entries[*selection].target;
         for (size_t i = *selection + 1; i < entries.size(); ++i)
-            if (entries[i].target == target &&
+            if (!entries[i].focused && entries[i].target == target &&
                 (entries[i].started < selected()->started ||
                  (!selected()->started && entries[i].time < selected()->time))) return &entries[i];
         return nullptr;
