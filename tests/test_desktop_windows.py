@@ -150,10 +150,16 @@ def desktop_test(executable):
                 env["SITE_AUDIT_WINUI_TEST"]="1"
                 process=launch()
                 try:
-                    hwnd=until(lambda: find_window(None, "Site Audit report ready"), "WinUI could not render the saved report")
+                    def ready():
+                        if process.poll() is not None:
+                            raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
+                        return find_window(None, "Site Audit report ready")
+                    hwnd=until(ready, "WinUI could not render the saved report", seconds=25)
                     post(hwnd, 0x0010, 0, 0)
                     assert process.wait(timeout=10)==0
                 finally:
+                    log = Path(temporary)/"winui.log"
+                    print("WinUI stages:", log.read_text(errors="replace") if log.exists() else "no startup log")
                     if process.poll() is None:
                         process.kill()
                         process.wait()

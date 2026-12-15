@@ -58,6 +58,12 @@ x::Media::SolidColorBrush color(int score) {
     using Color=winrt::Windows::UI::Color;
     return x::Media::SolidColorBrush(score>=90?Color{255,17,161,124}:score>=50?Color{255,219,146,25}:Color{255,223,74,89});
 }
+void trace(const std::string& stage) {
+    if (!GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) return;
+    wchar_t path[32768];
+    auto length=GetEnvironmentVariableW(L"SITE_AUDIT_DATA_DIR",path,32768);
+    if (length && length<32768) std::ofstream(fs::path(path)/"winui.log",std::ios::app)<<stage<<'\n';
+}
 struct Workspace {
     Shell& engine;
     x::Window window{nullptr};
@@ -86,10 +92,11 @@ struct Workspace {
     template<typename F> void guard(F action) noexcept {
         try { action(); }
         catch (winrt::hresult_error const& e) {
+            trace(std::to_string(e.code().value)+" "+to_string(e.message()));
             if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) fwprintf(stderr,L"UI error: %08X %ls\n",static_cast<unsigned>(e.code().value),e.message().c_str());
             notice(e.message());
         }
-        catch (const std::exception& e) { notice(to_hstring(e.what())); }
+        catch (const std::exception& e) { trace(e.what()); notice(to_hstring(e.what())); }
     }
     template<typename F> void click(const wchar_t* name,F action) {
         button(name).Click([this,action](auto&&,auto&&){ guard(action); });
@@ -288,6 +295,7 @@ struct Workspace {
         get<c::TextBlock>(L"Heading").Text(title);
     }
     void render() {
+        trace("render");
         auto row=engine.historyModel().selected();
         if (!row || row->id!=requested || !report) return;
         get<c::TextBlock>(L"Site").Text(label(siteName(row->target)));
@@ -301,6 +309,7 @@ struct Workspace {
         display(L"Details",true);
         notice(L"");
         if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit rendering");
+        trace("cards");
         columns=0;
         cards();
         std::set<string> kinds;
@@ -316,8 +325,9 @@ struct Workspace {
         combo(L"Severity").SelectedIndex(0);
         limit=24;
         issues();
-        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit report ready");
+
         get<c::ScrollViewer>(L"Details").ChangeView(nullptr,winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
+        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) { trace("rendered"); window.Title(L"Site Audit report ready"); }
     }
     void busy(bool active) {
         running=active;
@@ -387,10 +397,13 @@ struct Workspace {
         cards();
     }
     void open() {
+        trace("window");
         window=x::Window();
         window.Title(L"Site Audit");
         window.SystemBackdrop(x::Media::MicaBackdrop());
+        trace("XAML");
         root=x::Markup::XamlReader::Load(workspace_xaml).as<x::FrameworkElement>();
+        trace("content");
         window.Content(root);
         window.AppWindow().Resize({1180,820});
         click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
@@ -436,17 +449,20 @@ struct Workspace {
         timer.Interval(200ms);
         timer.Tick([this](auto&&,auto&&){guard([this]{tick();});});
         window.Closed([this](auto&&,auto&&){timer.Stop();});
+        trace("history");
         historyList();
         select();
         timer.Start();
+        trace("activate");
         window.Activate();
-        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit WinUI ready");
+        trace("activated");
     }
 };
 struct App : x::ApplicationT<App,x::Markup::IXamlMetadataProvider> {
     x::XamlTypeInfo::XamlControlsXamlMetaDataProvider metadata;
     Workspace& shell;
     explicit App(Workspace& workspace):shell(workspace) {
+        trace("resources");
         Resources().MergedDictionaries().Append(c::XamlControlsResources());
     }
     template<typename T> x::Markup::IXamlType GetXamlType(T const& type) { return metadata.GetXamlType(type); }
@@ -454,9 +470,10 @@ struct App : x::ApplicationT<App,x::Markup::IXamlMetadataProvider> {
     void OnLaunched(x::LaunchActivatedEventArgs const&) {
         try { shell.open(); }
         catch (winrt::hresult_error const& e) {
+            trace(std::to_string(e.code().value)+" "+to_string(e.message()));
             fwprintf(stderr,L"WinUI initialization failed: %08X %ls\n",static_cast<unsigned>(e.code().value),e.message().c_str());
             Exit();
-        } catch (const std::exception& e) {
+        } catch (const std::exception& e) { trace(e.what());
             fprintf(stderr,"WinUI initialization failed: %s\n",e.what());
             Exit();
         }
@@ -464,19 +481,26 @@ struct App : x::ApplicationT<App,x::Markup::IXamlMetadataProvider> {
 };
 }
 bool runFluent(Shell& controller) {
-    wchar_t file[32768];
+    trace("bootstrap");
+        wchar_t file[32768];
     auto length=GetModuleFileNameW(nullptr,file,32768);
     if (!length || length>=32768) return false;
     auto path=fs::path(file).parent_path()/"Microsoft.WindowsAppRuntime.Bootstrap.dll";
     auto dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dll) { fprintf(stderr,"Bootstrap DLL unavailable %lu\n",GetLastError()); return false; }
+    if (!dll) { trace("DLL error "+std::to_string(GetLastError())); fprintf(stderr,"Bootstrap DLL unavailable %lu\n",GetLastError()); return false; }
     using Bootstrap=HRESULT(WINAPI*)(UINT32,PCWSTR,UINT64);
     auto init=reinterpret_cast<Bootstrap>(GetProcAddress(dll,"MddBootstrapInitialize"));
     auto result=init?init(0x00010008,nullptr,0):E_NOINTERFACE;
-    if (FAILED(result)) { fprintf(stderr,"Runtime unavailable %08lX\n",result); return false; }
-    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    if (FAILED(result)) { trace("bootstrap error "+std::to_string(result)); fprintf(stderr,"Runtime unavailable %08lX\n",result); return false; }
+    trace("apartment");
+        winrt::init_apartment(winrt::apartment_type::single_threaded);
     Workspace workspace(controller);
-    x::Application::Start([&](auto&&){winrt::make<App>(workspace);});
+    trace("start");
+        x::Application app{nullptr};
+    x::Application::Start([&](auto&&){
+        try { app=winrt::make<App>(workspace); }
+        catch (winrt::hresult_error const& e) { trace(to_string(e.message())); throw; }
+    });
     return true;
 }
 }
