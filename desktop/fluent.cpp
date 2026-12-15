@@ -440,7 +440,11 @@ struct Workspace {
         display(L"ReportStatus",*status!=L'\0');
     }
     void resetReport() {
-        report.reset();
+        if (report) {
+            std::error_code ec;
+            fs::remove(report->file,ec);
+            report.reset();
+        }
         reportUri.clear();
         reportReady=false;
         if (browser) browser.Visibility(hidden);
@@ -533,7 +537,7 @@ struct Workspace {
                 throw std::runtime_error("Cannot configure the report viewer profile");
             browser=c::WebView2();
             browser.DefaultBackgroundColor(Color{0,0,0,0});
-            get<c::Grid>(L"ReportSurface").Children().Append(browser);
+            get<c::Grid>(L"ReportSurface").Children().InsertAt(0,browser);
             initializing=browser.EnsureCoreWebView2Async();
         } catch (const std::exception& e) { trace(e.what()); unavailable(); }
         catch (const winrt::hresult_error& e) { trace(to_string(e.message())); unavailable(); }
@@ -596,10 +600,12 @@ struct Workspace {
             try {
                 auto result=pending.get();
                 if (wanted) {
-                    auto old=std::exchange(report,std::move(result));
-                    if (old) { std::error_code ec; fs::remove(old->file,ec); }
+                    report=std::move(result);
                     button(L"Open").IsEnabled(true);
                     prepareBrowser();
+                } else {
+                    std::error_code ec;
+                    fs::remove(result.file,ec);
                 }
             } catch (...) {
                 if (wanted) throw;

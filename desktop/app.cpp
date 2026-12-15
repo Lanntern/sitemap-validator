@@ -682,7 +682,7 @@ public:
     void reportFor(const std::wstring& key) override {
         if (!idle()) return;
         load_history(key);
-        if (key.empty() || (scans.selected() && scans.selected()->id==key)) show_report(false);
+        if (!modern && (key.empty() || (scans.selected() && scans.selected()->id==key))) show_report(false);
     }
 
     void attachShell(HWND handle) override {
