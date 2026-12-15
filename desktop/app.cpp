@@ -157,6 +157,7 @@ class Window final : public desktop::Shell {
     bool exitRequested=false;
     bool trayAvailable=false;
     bool wasMinimized=false;
+    HWND explorerTray=nullptr;
     std::array<HWND, count> controls{};
     HFONT font = nullptr;
     fs::path data, reports, pending;
@@ -314,11 +315,11 @@ class Window final : public desktop::Shell {
         Shell_NotifyIconW(NIM_DELETE,&icon);
     }
 
-    void due(const string& only={},bool forced=false) {
+    void due(const string& only={},bool forced=false,bool manual=false) {
         if (!idle()) return;
         const auto config=profiles::settings(data);
         if (!config["sites"].isObject() ||
-            (!forced && config["desktop"].get("schedules_paused",false).asBool())) return;
+            (!forced && !manual && config["desktop"].get("schedules_paused",false).asBool())) return;
         for (auto& site:config["sites"].getMemberNames()) {
             if (!only.empty() && site!=only) continue;
             auto frequency=config["sites"][site]["schedule"].asString();
@@ -416,7 +417,6 @@ class Window final : public desktop::Shell {
         }
         auto input_stream = win::file(L"NUL", GENERIC_READ, OPEN_EXISTING);
         auto output_stream = win::file(path / L"execution.log", GENERIC_WRITE, CREATE_NEW);
-        auto worker = win::Process::launch(args, input_stream, output_stream, output_stream);
         const bool recoverable=scheduled.empty() && !headless;
         if (recoverable) {
             Value checkpoint;
@@ -427,6 +427,7 @@ class Window final : public desktop::Shell {
             for (const auto& route:routes) checkpoint["routes"].append(route);
             write_json_atomic(data/"interrupted-scan.json",checkpoint);
         }
+        auto worker=win::Process::launch(args,input_stream,output_stream,output_stream);
         auto job = Running{std::move(directory),std::move(worker),now_utc(),std::move(scheduled),std::move(lock),
                            !rule.empty(),recoverable};
         if (!headless && !SetTimer(window, poll_scan, 100, nullptr)) win::fail("Cannot monitor the scan");
@@ -686,6 +687,7 @@ public:
 
     void attachShell(HWND handle) override {
         visibleWindow=handle;
+        explorerTray=FindWindowW(L"Shell_TrayWnd",nullptr);
         if (!taskbar && SUCCEEDED(CoCreateInstance(CLSID_TaskbarList,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&taskbar)))) {
             if (FAILED(taskbar->HrInit())) { taskbar->Release(); taskbar=nullptr; }
         }
@@ -705,6 +707,13 @@ public:
 
     void updateShell() override {
         if (!visibleWindow) return;
+        const auto explorer=FindWindowW(L"Shell_TrayWnd",nullptr);
+        if (explorer!=explorerTray) {
+            explorerTray=explorer;
+            tray.explorer_restarted();
+            refreshTray();
+            if (!trayAvailable && wasMinimized) showWindow();
+        }
         if (trayAvailable && IsIconic(visibleWindow) && !wasMinimized) {
             ShowWindow(visibleWindow,SW_HIDE);
             wasMinimized=true;
@@ -748,7 +757,7 @@ public:
                 auto updated=config;
                 updated["desktop"]["schedules_paused"]=!paused;
                 write_json_atomic(data/"settings.json",updated);
-            } else if (choice==3) due();
+            } else if (choice==3) due({},false,true);
             else if (choice==4) {
                 if (modern) exitRequested=true;
                 else PostMessageW(window,WM_CLOSE,0,0);
@@ -905,7 +914,10 @@ public:
                         self->finish();
                         if (!self->modern) self->updateShell();
                     }
-                    else if (wparam==2) self->due();
+                    else if (wparam==2) {
+                        self->due();
+                        if (!self->modern) self->updateShell();
+                    }
                     else if (wparam==3) self->clear_notification();
                     return 0;
                 case WM_CLOSE:
@@ -966,7 +978,11 @@ public:
         const auto actionForWindow=takeAction();
         using Kind=system_ui::Action::Kind;
         if (actionForWindow.kind==Kind::open_url) SetWindowTextW(control(url),actionForWindow.value.c_str());
-        else if (actionForWindow.kind==Kind::recover) recoverScan();
+        else if (actionForWindow.kind==Kind::settings) {
+            auto path=data/"settings.json";
+            if (!fs::exists(path)) write_json_atomic(path,Value(Json::objectValue));
+            ShellExecuteW(window,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+        } else if (actionForWindow.kind==Kind::recover) recoverScan();
         else if (actionForWindow.kind==Kind::report || actionForWindow.kind==Kind::last) reportFor(actionForWindow.value);
         MSG message;
         int result;

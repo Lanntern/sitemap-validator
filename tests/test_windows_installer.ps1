@@ -43,6 +43,11 @@ try {
     if ($entryProperties.DisplayVersion -ne $Version) { throw 'Incorrect all-users install version.' }
     Assert-Shortcut $StartLink
     Assert-Shortcut $DesktopLink
+    foreach ($class in @('.siteaudit','site-audit\shell\open\command')) {
+        if (!(Test-Path -LiteralPath "HKLM:\SOFTWARE\Classes\$class")) {
+            throw "Missing Explorer or browser registration for $class."
+        }
+    }
     Assert-EmbeddedIcon $Launch
     Assert-EmbeddedIcon (Join-Path $Directory 'site-audit-desktop.exe')
     foreach ($file in @('Site Audit.exe','site-audit-desktop.exe','site-audit.exe',
@@ -65,6 +70,7 @@ finally {
         if ($result.ExitCode -ne 0) { throw "Uninstall exited with code $($result.ExitCode)." }
     }
 }
-foreach ($path in @($Entry, $Launch, $StartLink, $DesktopLink)) {
+foreach ($path in @($Entry, $Launch, $StartLink, $DesktopLink,
+                      'HKLM:\SOFTWARE\Classes\.siteaudit','HKLM:\SOFTWARE\Classes\site-audit')) {
     if (Test-Path -LiteralPath $path) { throw "Uninstall left $path." }
 }

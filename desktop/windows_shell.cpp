@@ -99,7 +99,7 @@ Action parse_action(std::wstring_view argument) {
     using Kind=Action::Kind;
     if (argument==L"--new") return {Kind::new_scan,{}};
     if (argument==L"--settings") return {Kind::settings,{}};
-    if (argument==L"--last" || argument==L"site-audit://history") return {Kind::last,{}};
+    if (argument==L"--last") return {Kind::last,{}};
     if (argument==L"--recover") return {Kind::recover,{}};
     constexpr std::wstring_view report=L"site-audit://report/";
     constexpr std::wstring_view url=L"site-audit://scan?url=";
