@@ -4,6 +4,7 @@
   <ScrollViewer Margin="0,0,0,8" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled"
                 VerticalScrollBarVisibility="Disabled" VerticalScrollMode="Disabled">
     <StackPanel Orientation="Horizontal" Spacing="8">
+      <StackPanel x:Name="ReportBadge" VerticalAlignment="Center"/>
       <ComboBox x:Name="Baseline" AutomationProperties.AutomationId="Baseline" AutomationProperties.Name="Comparison baseline" Visibility="Collapsed"/>
       <Button x:Name="Open" Content="Open in browser" Style="{ThemeResource SubtleButtonStyle}"/>
     </StackPanel>

@@ -5,6 +5,9 @@
 #include "archive.hpp"
 #include "profiles.hpp"
 #include "win_process.hpp"
+#include "update_client.hpp"
+#include "update_paths.hpp"
+#include "task_dialog.hpp"
 
 #include <commctrl.h>
 #include <curl/curl.h>
@@ -769,19 +772,32 @@ public:
         if (readyEvent) SetEvent(readyEvent.get());
     }
 
-    void checkForUpdates() override {
+    std::future<bool> checkForUpdates(std::stop_token cancel) override {
         auto directory=executable_directory();
         auto launcher=system_ui::launch_path(directory);
         if (launcher.filename()!=L"Site Audit.exe") throw std::runtime_error("This build has no update launcher.");
-        std::wstring argument=L"--check-updates";
-        const auto parent=directory.parent_path().filename();
-        if (parent==L"updates" || parent==L"installed-updates") {
-            auto version=directory.filename().wstring();
-            if (version.starts_with(L'v')) argument+=L"="+version.substr(1);
-        }
-        if (reinterpret_cast<INT_PTR>(ShellExecuteW(visibleWindow,L"open",launcher.c_str(),
+        if (!*SITE_AUDIT_KEY) throw std::runtime_error("This build has no signed update channel.");
+        auto root=launcher.parent_path();
+        const bool sharedInstallation=fs::exists(root/"installed-mode.txt");
+        if (sharedInstallation && !updates::may_use_installed_overlay())
+            throw std::runtime_error("Open Site Audit without administrator elevation to check for updates.");
+        auto cache=sharedInstallation?updates::user_data()/"installed-updates":root/"updates";
+        return std::async(std::launch::async,[directory,cache,sharedInstallation,cancel] {
+            fs::create_directories(cache);
+            return updates::stage(cache,directory,updates::number(SITE_AUDIT_VERSION),sharedInstallation,cancel);
+        });
+    }
+
+    void restartAfterUpdate() override {
+        if (!idle()) return;
+        auto launcher=system_ui::launch_path(executable_directory());
+        auto report=scans.selected();
+        auto argument=report?L"site-audit://report/"+report->id:std::wstring(L"--new");
+        if (launcher.filename()!=L"Site Audit.exe" ||
+            reinterpret_cast<INT_PTR>(ShellExecuteW(visibleWindow,L"open",launcher.c_str(),
                          argument.c_str(),launcher.parent_path().c_str(),SW_SHOWNORMAL))<=32)
-            throw std::runtime_error("Cannot open the update launcher.");
+            throw std::runtime_error("Could not restart Site Audit. Use Check for updates to try again.");
+        exitRequested=true;
     }
 
     void configureSchedules(bool enabled) override {
@@ -1038,7 +1054,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arguments,int) {
         return scheduled?window.runScheduled():window.run(instance,std::move(action));
     } catch (const std::exception& error) {
         if (scheduled || !command.empty()) OutputDebugStringA(error.what());
-        else MessageBoxA(nullptr,error.what(),"Site Audit",MB_OK|MB_ICONERROR);
+        else task_dialog(nullptr,L"Unable to start Site Audit",win::wide(error.what()).c_str(),TD_ERROR_ICON);
         return 2;
     }
 }

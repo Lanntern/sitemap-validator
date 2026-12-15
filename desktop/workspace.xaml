@@ -26,8 +26,21 @@
       <ListView Grid.Row="3" x:Name="History" SelectionMode="Single" AutomationProperties.Name="Recent scans"/>
     </Grid>
     <Grid Grid.Column="1" x:Name="Main" Padding="18,12,22,18">
-      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-      <Border x:Name="ScanControls" CornerRadius="12" Padding="12" Margin="0,0,0,12"
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+      <Border x:Name="UpdateBanner" Visibility="Collapsed" CornerRadius="8" Padding="12,8" Margin="0,0,0,8"
+              BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+              Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+        <Grid ColumnSpacing="10">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <FontIcon Glyph="&#xE895;" FontSize="16" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="1" Spacing="6" VerticalAlignment="Center">
+            <TextBlock x:Name="UpdateStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <ProgressBar x:Name="UpdateProgress" IsIndeterminate="True"/>
+          </StackPanel>
+          <Button Grid.Column="2" x:Name="CancelUpdate" Content="Cancel" Style="{ThemeResource SubtleButtonStyle}"/>
+        </Grid>
+      </Border>
+      <Border Grid.Row="1" x:Name="ScanControls" CornerRadius="12" Padding="12" Margin="0,0,0,12"
               BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
         <StackPanel Spacing="8">
@@ -67,7 +80,7 @@
           </StackPanel>
         </StackPanel>
       </Border>
-      <Grid Grid.Row="1" x:Name="ScanBody">
+      <Grid Grid.Row="2" x:Name="ScanBody">
         <StackPanel x:Name="Start" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6,32,12,0" Spacing="9" MaxWidth="440">
           <FontIcon Glyph="&#xE721;" FontSize="23" HorizontalAlignment="Left" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
           <TextBlock Text="Scan a website" FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap"/>
@@ -75,7 +88,7 @@
         </StackPanel>
         <Grid x:Name="ReportHost" Visibility="Collapsed"/>
       </Grid>
-      <Grid Grid.RowSpan="2" x:Name="SettingsHost" Visibility="Collapsed"/>
+      <Grid Grid.Row="1" Grid.RowSpan="2" x:Name="SettingsHost" Visibility="Collapsed"/>
     </Grid>
   </Grid>
 </Grid>

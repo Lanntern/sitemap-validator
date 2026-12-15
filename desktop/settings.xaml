@@ -63,6 +63,8 @@
         <TextBlock Text="Updates" Style="{StaticResource SettingsHeading}"/>
         <ToggleSwitch x:Name="AutoUpdate" Header="Download updates automatically"/>
         <Button x:Name="ReleasePage" Content="Check for updates"/>
+        <TextBlock Text="Manual checks install available updates and restart Site Audit when your scan finishes."
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap"/>
       </StackPanel>
     </Border>
     <Button x:Name="SaveSettings" Content="Save settings" Style="{ThemeResource AccentButtonStyle}"/>

@@ -3,6 +3,8 @@
 #include "windows_shell.hpp"
 #include "audit.hpp"
 #include <set>
+#include <future>
+#include <stop_token>
 
 namespace desktop {
 // UI thread only. Win32 continues to host timers, the job object and notifications.
@@ -26,7 +28,8 @@ struct Shell {
     virtual void runSchedule(const string& target) = 0;
     virtual system_ui::Action takeAction() = 0;
     virtual void reportFor(const std::wstring& key) = 0;
-    virtual void checkForUpdates() = 0;
+    virtual std::future<bool> checkForUpdates(std::stop_token) = 0;
+    virtual void restartAfterUpdate() = 0;
     virtual void configureSchedules(bool enabled) = 0;
     virtual std::wstring scheduleStatus(const string& target) = 0;
     virtual void retest(const string& rule, const std::set<string>& urls) = 0;

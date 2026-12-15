@@ -16,6 +16,12 @@
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
+#include <winrt/Windows.Storage.Streams.h>
+#include <robuffer.h>
+#include <deque>
+#include <thread>
+#include "site_icon.hpp"
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <windows.h>
@@ -87,6 +93,12 @@ struct Workspace {
     std::vector<size_t> visible;
     std::vector<std::wstring> baselines;
     std::vector<string> scheduledSites;
+    struct PendingIcon { string origin; std::future<IconPixels> result; std::jthread worker; };
+    std::map<string,x::Media::Imaging::WriteableBitmap> icons;
+    std::set<string> requestedIcons;
+    std::map<string,std::vector<winrt::weak_ref<c::Image>>> iconViews;
+    std::deque<std::pair<string,bool>> iconQueue;
+    std::vector<PendingIcon> activeIcons;
 
     struct ReportView {
         fs::path file;
@@ -94,6 +106,9 @@ struct Workspace {
     };
     std::optional<ReportView> report;
     std::future<ReportView> pending;
+    std::future<bool> updateCheck;
+    std::stop_source updateCancel;
+    bool updateReady=false;
     c::WebView2 browser{nullptr};
     winrt::Windows::Foundation::IAsyncAction initializing{nullptr};
     fs::path reportDirectory, webRuntimeDirectory;
@@ -113,6 +128,9 @@ struct Workspace {
     std::chrono::steady_clock::time_point started;
     explicit Workspace(Shell& controller):engine(controller){}
     ~Workspace() {
+        updateCancel.request_stop();
+        for (auto& pendingIcon:activeIcons) pendingIcon.worker.request_stop();
+        if (updateCheck.valid()) updateCheck.wait();
         if (pending.valid()) pending.wait();
         closeBrowser();
         if (webCore) FreeLibrary(webCore);
@@ -390,6 +408,64 @@ struct Workspace {
         scheduleStatus(url);
         notice(frequency>0?L"Saved. Scans can run while Site Audit is closed and you are signed in.":L"Site settings saved.");
     }
+    c::Grid favicon(const string& target,bool refresh=true) {
+        c::Grid badge;
+        badge.Width(icon_size);
+        badge.Height(icon_size);
+        c::FontIcon fallback;
+        fallback.Glyph(L"\xE774");
+        fallback.FontSize(16);
+        badge.Children().Append(fallback);
+        auto site=parse_url(target);
+        if (!site) return badge;
+        c::Image image;
+        image.Stretch(x::Media::Stretch::Uniform);
+        badge.Children().Append(image);
+        if (auto match=icons.find(site->origin);match!=icons.end()) {
+            image.Source(match->second);
+            fallback.Visibility(hidden);
+        } else {
+            auto& views=iconViews[site->origin];
+            std::erase_if(views,[](const auto& view){return !view.get();});
+            views.push_back(winrt::make_weak(image));
+            if (requestedIcons.insert(site->origin).second) iconQueue.emplace_back(site->origin,refresh);
+        }
+        return badge;
+    }
+    void advanceIcons() {
+        for (auto work=activeIcons.begin();work!=activeIcons.end();) {
+            if (work->result.wait_for(0ms)!=std::future_status::ready) { ++work; continue; }
+            IconPixels pixels;
+            try { pixels=work->result.get(); } catch (const std::exception&) {}
+            auto views=iconViews.extract(work->origin);
+            auto origin=work->origin;
+            work=activeIcons.erase(work);
+            if (pixels.empty()) continue;
+            x::Media::Imaging::WriteableBitmap bitmap(icon_size,icon_size);
+            auto buffer=bitmap.PixelBuffer();
+            auto access=buffer.as<::Windows::Storage::Streams::IBufferByteAccess>();
+            BYTE* bytes=nullptr;
+            winrt::check_hresult(access->Buffer(&bytes));
+            std::copy(pixels.begin(),pixels.end(),bytes);
+            bitmap.Invalidate();
+            icons.emplace(origin,bitmap);
+            if (!views.empty()) for (auto& weak:views.mapped()) if (auto image=weak.get()) {
+                image.Source(bitmap);
+                auto badge=x::Media::VisualTreeHelper::GetParent(image).try_as<c::Grid>();
+                if (badge) badge.Children().GetAt(0).as<c::FontIcon>().Visibility(hidden);
+            }
+        }
+        while (activeIcons.size()<3 && !iconQueue.empty()) {
+            auto [origin,refresh]=std::move(iconQueue.front());
+            iconQueue.pop_front();
+            auto cache=engine.storage()/L"favicons";
+            std::packaged_task<IconPixels(std::stop_token)> work(
+                [cache,origin,refresh](std::stop_token cancel){return site_icon(origin,cache,refresh,cancel);});
+            auto result=work.get_future();
+            std::jthread thread([work=std::move(work)](std::stop_token cancel) mutable {work(cancel);});
+            activeIcons.push_back({std::move(origin),std::move(result),std::move(thread)});
+        }
+    }
     void historyList() {
         auto list=get<c::ListView>(L"History");
         auto query=lower(to_string(get<c::TextBox>(L"Search").Text()));
@@ -413,7 +489,12 @@ struct Workspace {
             auto metadata=row.time+L" UTC";
             if (!row.findings.empty()) metadata+=L"  ·  "+row.findings+(row.findings==L"1"?L" finding":L" findings");
             entry.Children().Append(text(hstring(metadata),11,.72));
-            list.Items().Append(entry);
+            c::StackPanel item;
+            item.Orientation(c::Orientation::Horizontal);
+            item.Spacing(8);
+            item.Children().Append(favicon(row.target));
+            item.Children().Append(entry);
+            list.Items().Append(item);
             if (model.selected_index()==i) list.SelectedIndex(static_cast<int>(visible.size()));
             visible.push_back(i);
         }
@@ -442,6 +523,9 @@ struct Workspace {
         resetReport();
         display(L"Start",!row);
         display(L"ReportHost",row!=nullptr);
+        auto badge=get<c::StackPanel>(L"ReportBadge");
+        badge.Children().Clear();
+        if (row) badge.Children().Append(favicon(row->target));
         address().Text(row?label(row->target):hstring{});
         resetOptions();
         notice(row?L"Opening scan…":L"");
@@ -612,9 +696,52 @@ struct Workspace {
             } else notice(hstring(engine.statusText()));
         }
     }
+    void updateStatus(const hstring& message,bool active=false,bool cancellable=false) {
+        get<c::TextBlock>(L"UpdateStatus").Text(message);
+        display(L"UpdateBanner",!message.empty());
+        display(L"UpdateProgress",active);
+        display(L"CancelUpdate",cancellable);
+        button(L"ReleasePage").IsEnabled(!active);
+    }
+    void checkForUpdates() {
+        if (updateCheck.valid() || updateReady) return;
+        try {
+            updateCancel=std::stop_source{};
+            updateCheck=engine.checkForUpdates(updateCancel.get_token());
+            updateStatus(L"Checking for updates and downloading signed changes…",true,true);
+        } catch (const std::exception& e) {
+            updateStatus(label(e.what()));
+        }
+    }
+    void advanceUpdate() {
+        if (updateCheck.valid() && updateCheck.wait_for(0ms)==std::future_status::ready) {
+            try {
+                updateReady=updateCheck.get() && !updateCancel.stop_requested();
+                if (!updateReady)
+                    updateStatus(updateCancel.stop_requested()?L"Update check cancelled.":L"Site Audit is up to date.");
+            } catch (const std::exception& e) {
+                updateStatus(updateCancel.stop_requested()?hstring(L"Update check cancelled."):label(e.what()));
+            }
+        }
+        if (!updateReady) return;
+        if (engine.busy()) {
+            updateStatus(L"Update ready. Waiting for the current scan to finish…",true,true);
+            return;
+        }
+        updateReady=false;
+        try {
+            updateStatus(L"Restarting Site Audit…",true);
+            engine.restartAfterUpdate();
+        } catch (const std::exception& e) {
+            updateStatus(label(e.what()));
+        }
+    }
     void tick() {
         if (engine.wantsExit()) { window.Close(); return; }
         engine.updateShell();
+        advanceUpdate();
+        if (engine.wantsExit()) { window.Close(); return; }
+        advanceIcons();
         if (engine.busy()!=running) {
             busy(engine.busy());
             if (settingsOpen) showScheduleStatus();
@@ -800,7 +927,17 @@ struct Workspace {
         combo(L"ScheduledSites").SelectionChanged([this](auto&&,auto&&){ guard([this]{showScheduleStatus();}); });
         click(L"BrowseBrowser",[this]{ browseBrowser(); });
         click(L"ReportsFolder",[this]{ openLocation((engine.storage()/L"reports").c_str()); });
-        click(L"ReleasePage",[this]{ engine.checkForUpdates(); });
+        click(L"ReleasePage",[this]{ checkForUpdates(); });
+        click(L"CancelUpdate",[this]{
+            updateCancel.request_stop();
+            updateReady=false;
+            updateStatus(updateCheck.valid()?L"Cancelling update check…":L"Restart cancelled.",updateCheck.valid());
+        });
+        auto check=x::Input::KeyboardAccelerator();
+        check.Key(winrt::Windows::System::VirtualKey::U);
+        check.Modifiers(winrt::Windows::System::VirtualKeyModifiers::Control);
+        check.Invoked([this](auto&&,auto const& event) { event.Handled(true); checkForUpdates(); });
+        root.KeyboardAccelerators().Append(check);
         click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
         click(L"New",[this]{ engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });
@@ -838,7 +975,7 @@ struct Workspace {
         timer=x::DispatcherTimer();
         timer.Interval(200ms);
         timer.Tick([this](auto&&,auto&&){guard([this]{tick();});});
-        window.Closed([this](auto&&,auto&&){timer.Stop();closeBrowser();});
+        window.Closed([this](auto&&,auto&&){timer.Stop();updateCancel.request_stop();closeBrowser();});
         trace("history");
         historyList();
         select();
