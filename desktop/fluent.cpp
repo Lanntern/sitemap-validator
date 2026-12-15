@@ -25,6 +25,7 @@
 #include <cmath>
 #include <memory>
 #include "resource.h"
+#include "update_paths.hpp"
 #include <future>
 #include <chrono>
 #include <iomanip>
@@ -95,7 +96,8 @@ struct Workspace {
     std::future<ReportView> pending;
     c::WebView2 browser{nullptr};
     winrt::Windows::Foundation::IAsyncAction initializing{nullptr};
-    fs::path reportDirectory;
+    fs::path reportDirectory, webRuntimeDirectory;
+    HMODULE webLoader=nullptr, webCore=nullptr;
     std::wstring reportUri;
     std::wstring requested,loading,requestedBaseline,loadingBaseline;
     uint64_t navigationId=0;
@@ -114,6 +116,14 @@ struct Workspace {
         if (pending.valid()) pending.wait();
         if (browser) {
             try { browser.Close(); } catch (...) {}
+            browser=nullptr;
+        }
+        initializing=nullptr;
+        if (webCore) FreeLibrary(webCore);
+        if (webLoader) FreeLibrary(webLoader);
+        if (!webRuntimeDirectory.empty()) {
+            std::error_code ec;
+            fs::remove_all(webRuntimeDirectory,ec);
         }
         if (!reportDirectory.empty()) {
             std::error_code ec;
@@ -527,11 +537,42 @@ struct Workspace {
         reportTheme();
         navigateReport();
     }
+    void loadWebRuntime() {
+#ifndef SITE_AUDIT_UI_SMOKE
+        if (!updates::may_use_installed_overlay())
+            throw std::runtime_error("Run Site Audit without administrator privileges to use the embedded viewer.");
+#endif
+        auto parent=engine.storage()/L"webview-components";
+        fs::create_directories(parent);
+        webRuntimeDirectory=win::temporary_directory(parent);
+        auto write=[&](int resource,const wchar_t* name) {
+            auto module=GetModuleHandleW(nullptr);
+            auto entry=FindResourceW(module,MAKEINTRESOURCEW(resource),MAKEINTRESOURCEW(10));
+            auto bytes=entry?LoadResource(module,entry):nullptr;
+            auto size=entry?SizeofResource(module,entry):0;
+            auto data=bytes?static_cast<const char*>(LockResource(bytes)):nullptr;
+            if (!data || !size) throw std::runtime_error("A bundled WebView2 component is missing");
+            std::ofstream out(webRuntimeDirectory/name,std::ios::binary);
+            out.exceptions(std::ios::badbit|std::ios::failbit);
+            out.write(data,size);
+        };
+        write(IDR_WEBVIEW2_LOADER,L"WebView2Loader.dll");
+        write(IDR_WEBVIEW2_CORE,L"Microsoft.Web.WebView2.Core.dll");
+        auto load=[&](const wchar_t* name) {
+            auto module=LoadLibraryExW((webRuntimeDirectory/name).c_str(),nullptr,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if (!module) win::fail("Cannot load bundled WebView2 component");
+            return module;
+        };
+        webLoader=load(L"WebView2Loader.dll");
+        webCore=load(L"Microsoft.Web.WebView2.Core.dll");
+    }
     void prepareBrowser() {
         if (browserReady) { navigateReport(); return; }
         if (browserFailed) { unavailable(); return; }
         if (initializing) return;
         try {
+            loadWebRuntime();
             auto profile=engine.storage()/L"report-browser";
             if (!SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER",profile.c_str()))
                 throw std::runtime_error("Cannot configure the report viewer profile");
