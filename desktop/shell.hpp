@@ -16,7 +16,7 @@ struct Shell {
     virtual std::wstring statusText() const = 0;
     virtual Value progress() = 0;
     virtual std::filesystem::path storage() const = 0;
-    virtual void begin(string,int) = 0;
+    virtual void begin(string,int,Value options={}) = 0;
     virtual void stop() = 0;
     virtual void view(bool) = 0;
     virtual void startupReady() = 0;

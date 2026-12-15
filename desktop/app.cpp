@@ -8,6 +8,7 @@
 #include "update_client.hpp"
 #include "update_paths.hpp"
 #include "task_dialog.hpp"
+#include "credentials.hpp"
 
 #include <commctrl.h>
 #include <curl/curl.h>
@@ -133,6 +134,7 @@ struct Running {
     win::Handle lock;
     bool focused;
     bool recoverable;
+    Value options;
 };
 struct Stopping {
     Running scan;
@@ -149,6 +151,7 @@ class Window final : public desktop::Shell {
     win::Handle readyEvent;
     std::wstring address;
     int mode = 0;
+    Value interactiveOptions;
     std::uintmax_t offset = 0;
     Value lastProgress;
     HWND window = nullptr;
@@ -389,7 +392,9 @@ class Window final : public desktop::Shell {
             }
         }
         const auto config=profiles::settings(data);
-        auto opts=profiles::options(config,target->absolute);
+        auto opts=scheduled.empty() && modern && interactiveOptions.isObject()
+            ? std::exchange(interactiveOptions,Value{}) : profiles::options(config,target->absolute);
+        if (!rule.empty()) opts.removeMember("focused_rule");
         if (!headless) {
             args.push_back(L"--progress");
             offset=0;
@@ -401,8 +406,9 @@ class Window final : public desktop::Shell {
                 opts["experiments"]=mode==5;
             }
         }
-        const bool useBrowser=opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool() ||
-            opts["browser"].asBool() || (!modern && scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
+        const bool useBrowser=profiles::wants_browser(opts) ||
+            (!profiles::policy_only(opts) && !modern && scheduled.empty() &&
+             SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
         auto selectedBrowser=chromium;
         if (useBrowser) {
             const auto browserPath=config["desktop"].get("browser_path","").asString();
@@ -428,12 +434,30 @@ class Window final : public desktop::Shell {
             checkpoint["preset"]=modern?mode:
                 (SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED?2:0);
             checkpoint["rule"]=rule;
+            checkpoint["options"]=opts;
             for (const auto& route:routes) checkpoint["routes"].append(route);
             write_json_atomic(data/"interrupted-scan.json",checkpoint);
         }
-        auto worker=win::Process::launch(args,input_stream,output_stream,output_stream);
+        struct ScanSecrets {
+            std::vector<std::pair<std::wstring,std::wstring>> values;
+            ~ScanSecrets() {
+                for (auto& entry:values) SecureZeroMemory(entry.second.data(),entry.second.size()*sizeof(wchar_t));
+            }
+        } secrets;
+        auto credential=[&](const credentials::Secret& secret,bool required) {
+            auto value=credentials::read(secret);
+            if (!value.empty()) secrets.values.emplace_back(secret.environment,std::move(value));
+            else if (required) throw std::runtime_error("Add the Search Console token in Settings before running this scan.");
+        };
+        if (!profiles::policy_only(opts)) {
+            if (!opts.get("gsc_property","").asString().empty()) credential(credentials::search_console,true);
+            if (!opts.get("pagespeed","").asString().empty()) credential(credentials::page_speed,false);
+            if (useBrowser && opts.get("deep",false).asBool() && opts.get("crux",false).asBool())
+                credential(credentials::crux,false);
+        }
+        auto worker=win::Process::launch(args,input_stream,output_stream,output_stream,{},secrets.values);
         auto job = Running{std::move(directory),std::move(worker),now_utc(),std::move(scheduled),std::move(lock),
-                           !rule.empty(),recoverable};
+                           !rule.empty() || !opts.get("focused_rule","").asString().empty(),recoverable,std::move(opts)};
         if (!headless && !SetTimer(window, poll_scan, 100, nullptr)) win::fail("Cannot monitor the scan");
         state.emplace<Running>(std::move(job));
         if (!headless) refresh_controls();
@@ -478,6 +502,7 @@ class Window final : public desktop::Shell {
                 metadata["started_ticks"] = static_cast<Json::UInt64>(current.started.ticks);
                 metadata["target"] = report["target"];
                 metadata["findings"] = report["findings"].size();
+                metadata["options"]=current.options;
                 if (current.focused) metadata["retest"]=report["diagnostics"]["retest_status"];
                 fs::path prior;
                 for (auto& row:scans.rows()) if (row.target==metadata["target"].asString()) {
@@ -605,9 +630,10 @@ public:
     bool busy() const override { return !idle(); }
     std::wstring statusText() const override { return notice; }
     fs::path storage() const override { return data; }
-    void begin(string text,int preset) override {
+    void begin(string text,int preset,Value options={}) override {
         address=win::wide(text);
         mode=preset;
+        interactiveOptions=std::move(options);
         notice.clear();
         start();
     }
@@ -663,6 +689,7 @@ public:
             throw std::runtime_error("The interrupted scan has an invalid target.");
         address=win::wide(parsed->absolute);
         mode=std::clamp(checkpoint["preset"].asInt(),0,5);
+        if (modern && checkpoint["options"].isObject()) interactiveOptions=checkpoint["options"];
         if (!modern) {
             SetWindowTextW(control(url),address.c_str());
             SendMessageW(control(browser),BM_SETCHECK,mode>=2?BST_CHECKED:BST_UNCHECKED,0);

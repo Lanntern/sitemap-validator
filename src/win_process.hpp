@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <algorithm>
 #include <filesystem>
 #include <cstddef>
 #include <string_view>
@@ -95,7 +96,8 @@ public:
     Process(Process&&) = default;
     Process& operator=(Process&&) = default;
     static Process launch(const std::vector<std::wstring>& args, const Handle& input, const Handle& output,
-                          const Handle& error, std::initializer_list<HANDLE> extra = {}) {
+                          const Handle& error, std::initializer_list<HANDLE> extra = {},
+                          const std::vector<std::pair<std::wstring,std::wstring>>& secrets = {}) {
         std::vector<HANDLE> inherited{input.get()};
         if (output.get() != input.get()) inherited.push_back(output.get());
         if (error.get() != input.get() && error.get() != output.get()) inherited.push_back(error.get());
@@ -151,6 +153,25 @@ public:
                 environment.insert(environment.end(), entry, entry + value.size() + 1);
             entry += value.size() + 1;
         }
+        if (!secrets.empty()) {
+            std::vector<std::wstring> entries;
+            for (size_t i=0;i<environment.size();) {
+                entries.emplace_back(environment.data()+i);
+                i+=entries.back().size()+1;
+            }
+            for (const auto& [key,value]:secrets) entries.push_back(key+L"="+value);
+            std::ranges::sort(entries,[](const auto& a,const auto& b){return _wcsicmp(a.c_str(),b.c_str())<0;});
+            environment.clear();
+            for (auto& entry:entries) {
+                environment.insert(environment.end(),entry.begin(),entry.end());
+                environment.push_back(L'\0');
+                SecureZeroMemory(entry.data(),entry.size()*sizeof(wchar_t));
+            }
+        }
+        struct WipeEnvironment {
+            std::vector<wchar_t>& block;
+            ~WipeEnvironment() { SecureZeroMemory(block.data(),block.size()*sizeof(wchar_t)); }
+        } wipe{environment};
         if (environment.empty()) environment.push_back(L'\0');
         environment.push_back(L'\0');
         PROCESS_INFORMATION info{};

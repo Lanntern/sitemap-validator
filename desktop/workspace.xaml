@@ -21,7 +21,10 @@
         </StackPanel>
       </Button>
       <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search history" AutomationProperties.Name="Search history"/>
-      <Grid Grid.Row="2" Margin="6,0,0,0">
+      <StackPanel Grid.Row="2" Spacing="8">
+       <ComboBox x:Name="SavedSites" Visibility="Collapsed" HorizontalAlignment="Stretch"
+                 PlaceholderText="Saved sites" AutomationProperties.Name="Saved sites"/>
+       <Grid Margin="6,0,0,0">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBlock Text="Recent scans" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -29,7 +32,8 @@
                 AutomationProperties.Name="Import report" Style="{ThemeResource SubtleButtonStyle}">
           <FontIcon Glyph="&#xE838;" FontSize="14"/>
         </Button>
-      </Grid>
+       </Grid>
+      </StackPanel>
       <ListView Grid.Row="3" x:Name="History" SelectionMode="Single" AutomationProperties.Name="Recent scans"/>
     </Grid>
     <Grid Grid.Column="1" x:Name="Main" Padding="18,12,22,18">
@@ -73,8 +77,12 @@
               <ComboBox x:Name="Frequency" SelectedIndex="0" MinWidth="118" AutomationProperties.Name="Schedule">
                 <ComboBoxItem Content="Schedule off"/><ComboBoxItem Content="Daily"/><ComboBoxItem Content="Weekly"/>
               </ComboBox>
-              <Button x:Name="Save" Content="Save for site" Style="{ThemeResource SubtleButtonStyle}"
-                      ToolTipService.ToolTip="Save this profile and schedule for the entered URL"/>
+              <Button x:Name="EditScanOptions" Content="Scan options" Style="{ThemeResource SubtleButtonStyle}"/>
+              <Button x:Name="Save" Content="Save site" Style="{ThemeResource SubtleButtonStyle}"/>
+              <Button x:Name="RemoveSavedSite" ToolTipService.ToolTip="Remove saved site"
+                      AutomationProperties.Name="Remove saved site" Style="{ThemeResource SubtleButtonStyle}">
+                <FontIcon Glyph="&#xE74D;" FontSize="14"/>
+              </Button>
             </StackPanel>
           </ScrollViewer>
           <TextBlock x:Name="ScheduleStatus" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>

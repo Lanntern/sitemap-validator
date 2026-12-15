@@ -18,14 +18,16 @@
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.Storage.Streams.h>
-#include <robuffer.h>
 #include <deque>
 #include <thread>
 #include "site_icon.hpp"
 #include "report_files.hpp"
+#include "credentials.hpp"
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <windows.h>
+#include <robuffer.h>
+#include <winrt/Windows.Storage.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -94,6 +96,9 @@ struct Workspace {
     std::vector<size_t> visible;
     std::vector<std::wstring> baselines;
     std::vector<string> scheduledSites;
+    std::vector<string> savedSites;
+    Value draftOptions;
+    bool syncingSites=false;
     struct PendingIcon { string origin; std::future<IconPixels> result; std::jthread worker; };
     std::map<string,x::Media::Imaging::WriteableBitmap> icons;
     std::set<string> requestedIcons;
@@ -112,6 +117,8 @@ struct Workspace {
     winrt::Windows::Foundation::IAsyncOperation<c::ContentDialogResult> dialog{nullptr};
     std::function<void()> confirmDialog;
     int reportZoom=100;
+    winrt::Windows::Foundation::IAsyncOperation<winrt::Windows::Foundation::Collections::IVectorView<winrt::Windows::Storage::IStorageItem>> droppedFiles{nullptr};
+    winrt::Windows::Foundation::IAsyncOperation<winrt::Windows::Foundation::Uri> droppedUri{nullptr};
     std::future<bool> updateCheck;
     std::stop_source updateCancel;
     bool updateReady=false;
@@ -202,6 +209,9 @@ struct Workspace {
     }
     void zoom(int delta) {
         reportZoom=delta?std::clamp(reportZoom+delta,75,175):100;
+        auto settingsValue=profiles::settings(engine.storage());
+        settingsValue["desktop"]["report_zoom"]=reportZoom;
+        write_json_atomic(engine.storage()/"settings.json",settingsValue);
         if (reportReady)
             browser.CoreWebView2().ExecuteScriptAsync(to_hstring("document.documentElement.style.zoom='"+std::to_string(reportZoom)+"%'"));
     }
@@ -353,6 +363,7 @@ struct Workspace {
             case Kind::settings: openSettings(); break;
             case Kind::last: case Kind::report: engine.reportFor(request.value); historyList(); select(); break;
             case Kind::recover: engine.recoverScan(); break;
+            case Kind::import_report: importReport(fs::path(request.value)); break;
             case Kind::open_url: engine.choose(SIZE_MAX); historyList(); select(); address().Text(hstring(request.value)); break;
             default: break;
         }
@@ -386,6 +397,7 @@ struct Workspace {
         return parsed && !parsed->fragment?parsed->absolute:string{};
     }
     void resetOptions() {
+        draftOptions=Value{};
         combo(L"Mode").SelectedIndex(0);
         auto url=target();
 
@@ -401,13 +413,21 @@ struct Workspace {
         get<c::TextBlock>(L"ScheduleStatus").Text(hstring(status));
         display(L"ScheduleStatus",!status.empty());
     }
-    void save() {
+    void save(string name={}) {
         auto url=target();
         if (url.empty()) { notice(L"Enter a website URL first."); return; }
         auto data=engine.storage();
         auto config=profiles::settings(data);
         auto& site=config["sites"][url];
         const bool hadSchedule=site.isMember("schedule");
+        if (draftOptions.isObject()) {
+            auto schedule=site["schedule"];
+            auto previousName=site["name"];
+            site=draftOptions;
+            if (schedule.isString()) site["schedule"]=schedule;
+            if (previousName.isString()) site["name"]=previousName;
+        }
+        if (!name.empty()) site["name"]=name;
         auto mode=combo(L"Mode").SelectedIndex();
         if (mode>0) {
             site["browser"]=mode>=2;
@@ -428,6 +448,7 @@ struct Workspace {
         write_json_atomic(data/"settings.json",config);
         if (!enabled && hadSchedule) engine.configureSchedules(false);
         scheduleStatus(url);
+        savedSiteList();
         notice(frequency>0?L"Saved. Scans can run while Site Audit is closed and you are signed in.":L"Site settings saved.");
     }
     c::Grid favicon(const string& target,bool refresh=true) {
@@ -600,6 +621,23 @@ struct Workspace {
             auto action=std::exchange(confirmDialog,{});
             if (closed.GetResults()==c::ContentDialogResult::Primary && action) action();
         }
+        if (droppedFiles && droppedFiles.Status()!=winrt::Windows::Foundation::AsyncStatus::Started) {
+            auto files=std::exchange(droppedFiles,nullptr).GetResults();
+            if (files.Size() && !engine.busy()) importReport(fs::path(files.GetAt(0).Path().c_str()));
+        }
+        if (droppedUri && droppedUri.Status()!=winrt::Windows::Foundation::AsyncStatus::Started) {
+            auto uri=std::exchange(droppedUri,nullptr).GetResults();
+            if (!engine.busy()) {
+                auto parsed=parse_url(to_string(uri.AbsoluteUri()));
+                if (parsed && !parsed->fragment) {
+                    if (settingsOpen) showSettings(false);
+                    engine.choose(SIZE_MAX);
+                    historyList();
+                    select();
+                    address().Text(label(parsed->absolute));
+                }
+            }
+        }
         if (!reportFile.valid() || reportFile.wait_for(0ms)!=std::future_status::ready) return;
         auto result=reportFile.get();
         if (!result.imported.empty()) {
@@ -650,37 +688,383 @@ struct Workspace {
             activeIcons.push_back({std::move(origin),std::move(result),std::move(thread)});
         }
     }
+    Value currentScanOptions() {
+        if (draftOptions.isObject()) return draftOptions;
+        auto url=target();
+        const auto row=engine.historyModel().selected();
+        if (row && row->target==url) {
+            const auto meta=read_json(engine.storage()/"reports"/row->id/"scan.json");
+            if (meta["options"].isObject()) return meta["options"];
+        }
+        return profiles::options(profiles::settings(engine.storage()),url);
+    }
+    void editCredentials() {
+        c::StackPanel form;
+        form.Spacing(10);
+        std::vector<std::tuple<credentials::Secret,c::PasswordBox,c::CheckBox>> fields;
+        for (const auto& secret:credentials::all) {
+            c::PasswordBox input;
+            input.Header(winrt::box_value(secret.label));
+            auto current=credentials::read(secret);
+            input.PlaceholderText(current.empty()?L"No credential saved":L"Saved. Leave empty to keep it.");
+            if (!current.empty()) SecureZeroMemory(current.data(),current.size()*sizeof(wchar_t));
+            input.MaxLength(CRED_MAX_CREDENTIAL_BLOB_SIZE/sizeof(wchar_t));
+            c::CheckBox remove;
+            remove.Content(winrt::box_value(L"Remove this credential"));
+            form.Children().Append(input);
+            form.Children().Append(remove);
+            fields.emplace_back(secret,input,remove);
+        }
+        showDialog(L"Service credentials",form,L"Save",[this,fields]{
+            for (const auto& [secret,input,remove]:fields) {
+                auto selected=remove.IsChecked();
+                auto value=std::wstring(input.Password().c_str());
+                if (selected && selected.Value()) credentials::remove(secret);
+                else if (!value.empty()) credentials::save(secret,value);
+                if (!value.empty()) SecureZeroMemory(value.data(),value.size()*sizeof(wchar_t));
+                input.Password(L"");
+            }
+            notice(L"Credentials updated.");
+        });
+    }
+    void editScanOptions(bool defaults) {
+        if (dialog || engine.busy()) return;
+        const auto config=profiles::settings(engine.storage());
+        Value initial=defaults?config.get("defaults",Value(Json::objectValue)):currentScanOptions();
+        c::StackPanel form;
+        form.Spacing(10);
+        form.MinWidth(390);
+        auto selectField=[](const wchar_t* name,std::initializer_list<const wchar_t*> choices) {
+            c::ComboBox p;
+            p.Header(winrt::box_value(name));
+            for (auto value:choices) p.Items().Append(winrt::box_value(value));
+            p.SelectedIndex(0);
+            return p;
+        };
+        auto scanKind=selectField(L"Scan scope",{L"Standard",L"Full audit",L"Sitemap only",L"Robots.txt only",L"llms.txt only"});
+        form.Children().Append(scanKind);
+        auto speed=selectField(L"Google PageSpeed",{L"Off",L"Mobile",L"Desktop",L"Mobile and desktop"});
+        form.Children().Append(speed);
+        c::TextBox focusedRule;
+        focusedRule.Header(winrt::box_value(L"Rule to retest"));
+        focusedRule.PlaceholderText(L"Optional. Add Changed routes below.");
+        focusedRule.MaxLength(150);
+        form.Children().Append(focusedRule);
+        using Field=profiles::Field;
+        using Kind=profiles::FieldKind;
+        using Inputs=std::vector<std::pair<Field,c::Control>>;
+        auto inputs=std::make_shared<Inputs>();
+        auto group=[&](const wchar_t* title,auto const& fields) {
+            c::Expander section;
+            section.Header(winrt::box_value(title));
+            section.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+            c::StackPanel controls;
+            controls.Spacing(8);
+            for (auto field:fields) {
+                if (field.kind==Kind::toggle) {
+                    c::CheckBox check;
+                    check.Content(winrt::box_value(field.label));
+                    controls.Children().Append(check);
+                    inputs->emplace_back(field,check);
+                } else if (field.kind==Kind::whole) {
+                    c::NumberBox number;
+                    number.Header(winrt::box_value(field.label));
+                    number.PlaceholderText(L"Default");
+                    number.Minimum(field.low);
+                    number.Maximum(field.high);
+                    number.SpinButtonPlacementMode(c::NumberBoxSpinButtonPlacementMode::Inline);
+                    number.Width(140);
+                    number.HorizontalAlignment(x::HorizontalAlignment::Left);
+                    controls.Children().Append(number);
+                    inputs->emplace_back(field,number);
+                } else {
+                    c::TextBox edit;
+                    edit.Header(winrt::box_value(field.label));
+                    edit.MaxLength(field.kind==Kind::lines?12000:2048);
+                    if (field.kind==Kind::lines) {
+                        edit.AcceptsReturn(true);
+                        edit.TextWrapping(x::TextWrapping::Wrap);
+                        edit.PlaceholderText(L"One entry per line");
+                    }
+                    if (field.kind==Kind::file || field.kind==Kind::folder) {
+                        c::StackPanel row;
+                        row.Orientation(c::Orientation::Horizontal);
+                        row.Spacing(6);
+                        edit.MinWidth(285);
+                        c::Button choose;
+                        choose.Content(winrt::box_value(L"Browse…"));
+                        choose.VerticalAlignment(x::VerticalAlignment::Bottom);
+                        choose.Click([this,edit,field](auto&&,auto&&) {guard([&]{
+                            winrt::com_ptr<IFileOpenDialog> picker;
+                            winrt::check_hresult(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,
+                                __uuidof(IFileOpenDialog),picker.put_void()));
+                            if (field.kind==Kind::folder)
+                                winrt::check_hresult(picker->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM));
+                            auto result=picker->Show(hwnd());
+                            if (result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+                            winrt::check_hresult(result);
+                            winrt::com_ptr<IShellItem> item;
+                            winrt::check_hresult(picker->GetResult(item.put()));
+                            PWSTR raw=nullptr;
+                            winrt::check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&raw));
+                            std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> path(raw,CoTaskMemFree);
+                            edit.Text(raw);
+                        });});
+                        row.Children().Append(edit);
+                        row.Children().Append(choose);
+                        controls.Children().Append(row);
+                    } else controls.Children().Append(edit);
+                    inputs->emplace_back(field,edit);
+                }
+            }
+            section.Content(controls);
+            form.Children().Append(section);
+        };
+        group(L"Checks and scope",profiles::checks);
+        group(L"Browser, quality and accessibility",profiles::browserFields);
+        group(L"Routes, search evidence and integrations",profiles::reporting);
+        static constexpr std::array kinds{"","full","sitemap","robots","llms"};
+        static constexpr std::array speeds{"","mobile","desktop","both"};
+        auto apply=[inputs,scanKind,speed,focusedRule](const Value& value) {
+            for (size_t i=0;i<kinds.size();++i)
+                if (value.get("kind","").asString()==kinds[i]) scanKind.SelectedIndex(static_cast<int>(i));
+            for (size_t i=0;i<speeds.size();++i)
+                if (value.get("pagespeed","").asString()==speeds[i]) speed.SelectedIndex(static_cast<int>(i));
+            focusedRule.Text(label(value.get("focused_rule","").asString()));
+            for (const auto& [field,control]:*inputs) {
+                const auto& item=value[field.key];
+                if (field.kind==Kind::toggle) control.as<c::CheckBox>().IsChecked(winrt::box_value(item.asBool()).as<winrt::Windows::Foundation::IReference<bool>>());
+                else if (field.kind==Kind::whole) control.as<c::NumberBox>().Value(item.isNumeric()?item.asDouble():NAN);
+                else control.as<c::TextBox>().Text(label(item.asString()));
+            }
+        };
+        auto collect=[inputs,scanKind,speed,focusedRule] {
+            Value value(Json::objectValue);
+            value["kind"]=kinds[static_cast<size_t>(std::max(0,scanKind.SelectedIndex()))];
+            value["pagespeed"]=speeds[static_cast<size_t>(std::max(0,speed.SelectedIndex()))];
+            value["focused_rule"]=trim(to_string(focusedRule.Text()));
+            for (const auto& [field,control]:*inputs) {
+                if (field.kind==Kind::toggle) {
+                    auto checked=control.as<c::CheckBox>().IsChecked();
+                    value[field.key]=checked && checked.Value();
+                } else if (field.kind==Kind::whole) {
+                    const auto n=control.as<c::NumberBox>().Value();
+                    if (std::isnan(n)) continue;
+                    if (!(n>=field.low && n<=field.high) || std::floor(n)!=n)
+                        throw std::runtime_error("Enter whole numbers within the displayed scan limits.");
+                    value[field.key]=static_cast<unsigned>(n);
+                } else {
+                    auto raw=trim(to_string(control.as<c::TextBox>().Text()));
+                    if (!raw.empty()) value[field.key]=std::move(raw);
+                }
+            }
+            return value;
+        };
+        apply(initial);
+        auto presetNames=std::make_shared<std::vector<string>>();
+        c::ComboBox presets;
+        presets.Header(winrt::box_value(L"Saved presets"));
+        presets.PlaceholderText(L"Choose a preset");
+        c::TextBox name;
+        name.PlaceholderText(L"Preset name");
+        name.MaxLength(80);
+        c::TextBlock feedback;
+        feedback.TextWrapping(x::TextWrapping::Wrap);
+        auto refreshPresets=[this,presets,presetNames]{
+            presets.Items().Clear();
+            presetNames->clear();
+            const auto config=profiles::settings(engine.storage());
+            const auto& saved=config["profiles"];
+            if (saved.isObject()) for (const auto& labelText:saved.getMemberNames()) {
+                presetNames->push_back(labelText);
+                presets.Items().Append(winrt::box_value(label(labelText)));
+            }
+        };
+        refreshPresets();
+        presets.SelectionChanged([this,presetNames,name,apply](auto const& sender,auto&&) {guard([&]{
+            auto i=sender.as<c::ComboBox>().SelectedIndex();
+            if (i<0 || static_cast<size_t>(i)>=presetNames->size()) return;
+            const auto& key=(*presetNames)[i];
+            const auto config=profiles::settings(engine.storage());
+            apply(config["profiles"][key]);
+            name.Text(label(key));
+        });});
+        c::StackPanel presetActions;
+        presetActions.Orientation(c::Orientation::Horizontal);
+        presetActions.Spacing(6);
+        for (auto title:{L"Save preset",L"Remove preset"}) {
+            c::Button action;
+            action.Content(winrt::box_value(title));
+            action.Click([this,name,feedback,collect,refreshPresets,isSave=std::wstring_view(title)==L"Save preset"](auto&&,auto&&) {guard([&]{
+                auto key=trim(to_string(name.Text()));
+                if (key.empty()) {feedback.Text(L"Enter a preset name.");return;}
+                auto config=profiles::settings(engine.storage());
+                if (isSave) config["profiles"][key]=collect();
+                else {
+                    // Older Windows installations can still reference named profiles in settings.json.
+                    const auto& sites=static_cast<const Value&>(config)["sites"];
+                    for (const auto& site:sites) if (site.get("profile","").asString()==key) {
+                        feedback.Text(L"This preset is used by a saved site.");
+                        return;
+                    }
+                    config["profiles"].removeMember(key);
+                }
+                write_json_atomic(engine.storage()/"settings.json",config);
+                refreshPresets();
+                feedback.Text(isSave?L"Preset saved.":L"Preset removed.");
+            });});
+            presetActions.Children().Append(action);
+        }
+        form.Children().InsertAt(0,presetActions);
+        form.Children().InsertAt(0,name);
+        form.Children().InsertAt(0,presets);
+        form.Children().Append(feedback);
+        c::ScrollViewer body;
+        body.MaxHeight(480);
+        body.VerticalScrollBarVisibility(c::ScrollBarVisibility::Auto);
+        body.Content(form);
+        showDialog(defaults?L"Default scan options":L"Scan options",body,L"Apply",[this,collect,defaults]{
+            auto value=collect();
+            if (defaults) {
+                auto config=profiles::settings(engine.storage());
+                config["defaults"]=value;
+                write_json_atomic(engine.storage()/"settings.json",config);
+                get<c::ToggleSwitch>(L"DefaultBrowser").IsOn(value.get("browser",false).asBool());
+                get<c::NumberBox>(L"DefaultMaxPages").Value(value.get("max_pages",100).asDouble());
+                get<c::NumberBox>(L"DefaultBrowserJobs").Value(value.get("browser_jobs",1).asDouble());
+                get<c::NumberBox>(L"DefaultQualityPages").Value(value.get("quality_pages",3).asDouble());
+            } else {
+                draftOptions=std::move(value);
+                combo(L"Mode").SelectedIndex(0);
+            }
+            notice(defaults?L"Scan defaults saved.":L"Scan options applied.");
+        });
+    }
+    void savedSiteList() {
+        auto list=combo(L"SavedSites");
+        syncingSites=true;
+        list.Items().Clear();
+        savedSites.clear();
+        const auto config=profiles::settings(engine.storage());
+        const auto& sites=config["sites"];
+        const auto query=lower(to_string(get<c::TextBox>(L"Search").Text()));
+        if (sites.isObject()) for (const auto& address:sites.getMemberNames()) {
+            const auto name=sites[address].get("name",siteName(address)).asString();
+            if (!query.empty() && !lower(name+" "+address).contains(query)) continue;
+            const auto parsed=parse_url(address);
+            if (!parsed) continue;
+            c::StackPanel item;
+            item.Spacing(6);
+            item.Orientation(c::Orientation::Horizontal);
+            item.Children().Append(favicon(address));
+            auto title=text(label(name));
+            title.TextTrimming(x::TextTrimming::CharacterEllipsis);
+            title.TextWrapping(x::TextWrapping::NoWrap);
+            title.MaxWidth(135);
+            item.Children().Append(title);
+            list.Items().Append(item);
+            savedSites.push_back(address);
+        }
+        list.SelectedIndex(-1);
+        list.Visibility(savedSites.empty()?hidden:shown);
+        syncingSites=false;
+    }
+    void nameSavedSite() {
+        auto url=target();
+        if (url.empty()) {notice(L"Enter a website URL first.");return;}
+        c::TextBox name;
+        name.Header(winrt::box_value(L"Site name"));
+        const auto config=profiles::settings(engine.storage());
+        name.Text(label(config["sites"][url].get("name",siteName(url)).asString()));
+        name.MaxLength(100);
+        showDialog(L"Save site",name,L"Save",[this,name]{
+            auto title=trim(to_string(name.Text()));
+            if (title.empty()) throw std::runtime_error("Enter a name for the saved site.");
+            save(title);
+        });
+    }
+    void removeSavedSite() {
+        const auto url=target();
+        auto config=profiles::settings(engine.storage());
+        if (!config["sites"].isObject() || !config["sites"].isMember(url)) {
+            notice(L"This site is not saved.");
+            return;
+        }
+        showDialog(L"Remove saved site?",text(label(url)),L"Remove",[this,url]{
+            auto updated=profiles::settings(engine.storage());
+            updated["sites"].removeMember(url);
+            write_json_atomic(engine.storage()/"settings.json",updated);
+            const auto& sites=static_cast<const Value&>(updated)["sites"];
+            bool hasSchedules=false;
+            for (const auto& site:sites) hasSchedules|=site["schedule"].isString();
+            if (!hasSchedules) engine.configureSchedules(false);
+            savedSiteList();
+            resetOptions();
+            notice(L"Saved site removed.");
+        });
+    }
     void historyList() {
         auto list=get<c::ListView>(L"History");
         auto query=lower(to_string(get<c::TextBox>(L"Search").Text()));
         syncing=true;
-        struct End { bool& flag; ~End(){flag=false;} } end{syncing};
+        struct Reset { bool& value; ~Reset(){ value=false; } } reset{syncing};
         list.Items().Clear();
         visible.clear();
         const auto& model=engine.historyModel();
+        std::vector<string> origins;
+        std::map<string,std::vector<size_t>> groups;
         for (size_t i=0;i<model.rows().size();++i) {
             const auto& row=model.rows()[i];
-            if (!query.empty() && !lower(row.target).contains(query)) continue;
-            c::StackPanel entry;
-            entry.Padding({2,7,2,7});
-            entry.Spacing(3);
-            auto title=text(label(siteName(row.target)));
-            title.TextWrapping(x::TextWrapping::NoWrap);
-            title.TextTrimming(x::TextTrimming::CharacterEllipsis);
-            title.MaxWidth(170);
-            title.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
-            entry.Children().Append(title);
-            auto metadata=row.time+L" UTC";
-            if (!row.findings.empty()) metadata+=L"  ·  "+row.findings+(row.findings==L"1"?L" finding":L" findings");
-            entry.Children().Append(text(hstring(metadata),11,.72));
-            c::StackPanel item;
-            item.Orientation(c::Orientation::Horizontal);
-            item.Spacing(8);
-            item.Children().Append(favicon(row.target,!row.imported));
-            item.Children().Append(entry);
-            list.Items().Append(item);
-            if (model.selected_index()==i) list.SelectedIndex(static_cast<int>(visible.size()));
-            visible.push_back(i);
+            if (!query.empty() && !lower(row.target+" "+row.note).contains(query)) continue;
+            const auto site=parse_url(row.target);
+            const auto origin=site?site->origin:row.target;
+            if (!groups.contains(origin)) origins.push_back(origin);
+            groups[origin].push_back(i);
+        }
+        for (const auto& origin:origins) {
+            const auto& scans=groups.at(origin);
+            c::StackPanel heading;
+            heading.Orientation(c::Orientation::Horizontal);
+            heading.Spacing(6);
+            heading.Children().Append(favicon(origin,!model.rows()[scans.front()].imported));
+            auto site=text(label(siteName(origin)),13);
+            site.TextWrapping(x::TextWrapping::NoWrap);
+            site.TextTrimming(x::TextTrimming::CharacterEllipsis);
+            site.MaxWidth(125);
+            site.VerticalAlignment(x::VerticalAlignment::Center);
+            site.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+            heading.Children().Append(site);
+            auto count=text(to_hstring(scans.size()),11,.72);
+            count.VerticalAlignment(x::VerticalAlignment::Center);
+            heading.Children().Append(count);
+            c::ListViewItem header;
+            header.Content(heading);
+            header.IsEnabled(false);
+            header.IsTabStop(false);
+            list.Items().Append(header);
+            visible.push_back(SIZE_MAX);
+            for (auto index:scans) {
+                const auto& row=model.rows()[index];
+                c::StackPanel entry;
+                entry.Padding({26,4,0,4});
+                entry.Spacing(2);
+                auto route=row.target.starts_with(origin)?row.target.substr(origin.size()):row.target;
+                auto title=text(hstring(row.time+L" UTC"),12);
+                title.TextTrimming(x::TextTrimming::CharacterEllipsis);
+                title.TextWrapping(x::TextWrapping::NoWrap);
+                entry.Children().Append(title);
+                auto detail=row.findings+(row.findings==L"1"?L" finding":L" findings");
+                if (!route.empty() && route!="/") detail=L" · "+std::wstring(label(route).c_str())+L"  ·  "+detail;
+                if (!row.note.empty()) detail+=L"  ·  "+std::wstring(label(row.note).c_str());
+                auto metadata=text(hstring(detail),11,.72);
+                metadata.TextTrimming(x::TextTrimming::CharacterEllipsis);
+                metadata.TextWrapping(x::TextWrapping::NoWrap);
+                metadata.MaxWidth(140);
+                entry.Children().Append(metadata);
+                list.Items().Append(entry);
+                if (model.selected_index()==index) list.SelectedIndex(static_cast<int>(visible.size()));
+                visible.push_back(index);
+            }
         }
     }
     void select() {
@@ -768,8 +1152,16 @@ struct Workspace {
         auto [end,error]=std::from_chars(value.data(),value.data()+value.size(),index);
         if (error!=std::errc{} || end!=value.data()+value.size() || index>=report->retests.size()) return;
         const auto& [code,urls]=report->retests[index];
-        engine.retest(code,urls);
-        tick();
+        c::StackPanel details;
+        details.Spacing(7);
+        details.Children().Append(text(label(code),15));
+        details.Children().Append(text(label(std::to_string(urls.size())+(urls.size()==1?" affected URL":" affected URLs"))));
+        const auto selected=requested;
+        showDialog(L"Retest this finding?",details,L"Run retest",[this,selected,code,urls]{
+            if (requested!=selected || engine.busy()) return;
+            engine.retest(code,urls);
+            tick();
+        });
     }
     void configureBrowser() {
         auto core=browser.CoreWebView2();
@@ -869,7 +1261,7 @@ struct Workspace {
     void busy(bool active) {
         running=active;
         display(L"Activity",active);
-        for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Baseline"})
+        for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Baseline",L"SavedSites",L"EditScanOptions",L"RemoveSavedSite",L"ImportReport"})
             get<c::Control>(name).IsEnabled(!active && !settingsOpen);
         button(L"OpenSettings").IsEnabled(!active);
         if (active) {
@@ -1055,7 +1447,7 @@ struct Workspace {
     void run() {
         if (engine.busy()) engine.stop();
         else {
-            engine.begin(to_string(address().Text()),combo(L"Mode").SelectedIndex());
+            engine.begin(to_string(address().Text()),combo(L"Mode").SelectedIndex(),currentScanOptions());
             if (!engine.busy()) notice(hstring(engine.statusText()));
         }
         tick();
@@ -1091,6 +1483,20 @@ struct Workspace {
         get<c::Grid>(L"SettingsHost").Children().Append(settings);
         get<c::Grid>(L"ReportHost").Children().Append(reportView);
         window.Content(root);
+        using namespace winrt::Windows::ApplicationModel::DataTransfer;
+        root.AllowDrop(true);
+        root.DragOver([this](auto&&,x::DragEventArgs const& event) {
+            const auto data=event.DataView();
+            if (!engine.busy() && !reportFile.valid() &&
+                (data.Contains(StandardDataFormats::StorageItems()) || data.Contains(StandardDataFormats::WebLink())))
+                event.AcceptedOperation(DataPackageOperation::Copy);
+        });
+        root.Drop([this](auto&&,x::DragEventArgs const& event) {
+            const auto data=event.DataView();
+            if (engine.busy() || reportFile.valid() || droppedFiles || droppedUri) return;
+            if (data.Contains(StandardDataFormats::StorageItems())) droppedFiles=data.GetStorageItemsAsync();
+            else if (data.Contains(StandardDataFormats::WebLink())) droppedUri=data.GetWebLinkAsync();
+        });
         customCaption=winrt::Microsoft::UI::Windowing::AppWindowTitleBar::IsCustomizationSupported();
         display(L"TitleBar",customCaption);
         if (customCaption) {
@@ -1104,6 +1510,7 @@ struct Workspace {
         guard([this]{
             const auto config=profiles::settings(engine.storage());
             applyTheme(config["desktop"].get("theme","system").asString());
+            reportZoom=std::clamp(config["desktop"].get("report_zoom",100).asInt(),75,175);
         });
         window.AppWindow().Resize({1180,820});
         click(L"OpenSettings",[this]{ openSettings(); });
@@ -1135,7 +1542,24 @@ struct Workspace {
         click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
         click(L"New",[this]{ if (settingsOpen) showSettings(false); engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });
-        click(L"Save",[this]{ save(); });
+        click(L"Save",[this]{ nameSavedSite(); });
+        click(L"EditScanOptions",[this]{ editScanOptions(false); });
+        click(L"EditDefaults",[this]{ editScanOptions(true); });
+        click(L"EditCredentials",[this]{ editCredentials(); });
+        click(L"RemoveSavedSite",[this]{ removeSavedSite(); });
+        combo(L"SavedSites").SelectionChanged([this](auto&&,auto&&) {
+            if (syncingSites || engine.busy()) return;
+            guard([this]{
+                auto index=combo(L"SavedSites").SelectedIndex();
+                if (index<0 || static_cast<size_t>(index)>=savedSites.size()) return;
+                const auto url=savedSites[index];
+                if (settingsOpen) showSettings(false);
+                engine.choose(SIZE_MAX);
+                historyList();
+                select();
+                address().Text(label(url));
+            });
+        });
         click(L"Open",[this]{ openReportInBrowser(); });
         click(L"ImportReport",[this]{ if (!engine.busy() && !reportFile.valid()) if (auto file=reportPicker()) importReport(*file); });
         click(L"FindIssues",[this]{findIssues();});
@@ -1167,12 +1591,12 @@ struct Workspace {
                 guard([this]{run();});
             }
         });
-        get<c::TextBox>(L"Search").TextChanged([this](auto&&,auto&&){guard([this]{historyList();});});
+        get<c::TextBox>(L"Search").TextChanged([this](auto&&,auto&&){guard([this]{savedSiteList();historyList();});});
         get<c::ListView>(L"History").SelectionChanged([this](auto&&,auto&&){
             if (syncing || engine.busy()) return;
             guard([this]{
                 int index=get<c::ListView>(L"History").SelectedIndex();
-                if (index<0 || static_cast<size_t>(index)>=visible.size()) return;
+                if (index<0 || static_cast<size_t>(index)>=visible.size() || visible[index]==SIZE_MAX) return;
                 if (settingsOpen) showSettings(false);
                 engine.choose(visible[index]);
                 select();
@@ -1195,6 +1619,7 @@ struct Workspace {
         timer.Tick([this](auto&&,auto&&){guard([this]{tick();});});
         window.Closed([this](auto&&,auto&&){timer.Stop();updateCancel.request_stop();closeBrowser();});
         trace("history");
+        savedSiteList();
         historyList();
         select();
         timer.Start();

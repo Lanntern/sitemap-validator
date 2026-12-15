@@ -50,6 +50,8 @@
         <NumberBox x:Name="DefaultMaxPages" Header="Maximum URL checks" Minimum="0" Maximum="100000" Style="{StaticResource LimitField}"/>
         <NumberBox x:Name="DefaultBrowserJobs" Header="Browser workers" Minimum="1" Maximum="4" Style="{StaticResource LimitField}"/>
         <NumberBox x:Name="DefaultQualityPages" Header="Pages for strict checks" Minimum="1" Maximum="20" Style="{StaticResource LimitField}"/>
+        <Button x:Name="EditDefaults" Content="Advanced scan defaults…" Style="{ThemeResource SubtleButtonStyle}"/>
+        <Button x:Name="EditCredentials" Content="Service credentials…" Style="{ThemeResource SubtleButtonStyle}"/>
       </StackPanel>
     </Border>
     <Border Style="{StaticResource SettingsCard}">
