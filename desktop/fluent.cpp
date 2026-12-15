@@ -78,6 +78,7 @@ struct Workspace {
     std::vector<size_t> visible;
     std::vector<string> topics;
     std::vector<std::wstring> baselines;
+    std::vector<string> scheduledSites;
 
     std::optional<Summary> report;
     std::future<Summary> pending;
@@ -142,6 +143,21 @@ struct Workspace {
         combo(L"Theme").SelectedIndex(theme=="light"?1:theme=="dark"?2:0);
         get<c::TextBox>(L"BrowserPath").Text(label(prefs.get("browser_path","").asString()));
         get<c::ToggleSwitch>(L"ScheduledAlerts").IsOn(prefs.get("notifications",true).asBool());
+        get<c::ToggleSwitch>(L"TrayOption").IsOn(prefs.get("tray",false).asBool());
+        get<c::ToggleSwitch>(L"PauseSchedules").IsOn(prefs.get("schedules_paused",false).asBool());
+        auto picker=combo(L"ScheduledSites");
+        picker.Items().Clear();
+        scheduledSites.clear();
+        const auto& sites=config["sites"];
+        if (sites.isObject()) for (const auto& site:sites.getMemberNames()) {
+            const auto frequency=sites[site]["schedule"].asString();
+            if (frequency!="daily" && frequency!="weekly") continue;
+            scheduledSites.push_back(site);
+            picker.Items().Append(winrt::box_value(label(site)));
+        }
+        picker.SelectedIndex(scheduledSites.empty()?-1:0);
+        showScheduleStatus();
+        button(L"RecoverScan").IsEnabled(engine.hasRecovery() && !engine.busy());
         get<c::ToggleSwitch>(L"DefaultBrowser").IsOn(defaults.get("browser",false).asBool());
         get<c::NumberBox>(L"DefaultMaxPages").Value(defaults.get("max_pages",100).asDouble());
         get<c::NumberBox>(L"DefaultBrowserJobs").Value(defaults.get("browser_jobs",1).asDouble());
@@ -171,12 +187,73 @@ struct Workspace {
         defaults["quality_pages"]=number(L"DefaultQualityPages",1,20);
         defaults["browser"]=get<c::ToggleSwitch>(L"DefaultBrowser").IsOn();
         prefs["notifications"]=get<c::ToggleSwitch>(L"ScheduledAlerts").IsOn();
+        prefs["tray"]=get<c::ToggleSwitch>(L"TrayOption").IsOn();
+        prefs["schedules_paused"]=get<c::ToggleSwitch>(L"PauseSchedules").IsOn();
         prefs["browser_path"]=browser;
         auto theme=combo(L"Theme").SelectedIndex();
         prefs["theme"]=theme==1?"light":theme==2?"dark":"system";
         write_json_atomic(data/"settings.json",config);
         applyTheme(prefs["theme"].asString());
+        engine.refreshTray();
         notice(L"Settings saved.");
+    }
+    string selectedSchedule() const {
+        auto index=combo(L"ScheduledSites").SelectedIndex();
+        return index>=0 && static_cast<size_t>(index)<scheduledSites.size()?scheduledSites[index]:string{};
+    }
+    void showScheduleStatus() {
+        auto site=selectedSchedule();
+        get<c::TextBlock>(L"SelectedScheduleStatus").Text(site.empty()?hstring(L"No scheduled sites"):
+            hstring(engine.scheduleStatus(site)));
+        button(L"RunScheduleNow").IsEnabled(!site.empty() && !engine.busy());
+    }
+    void saveProject() {
+        auto url=target();
+        if (url.empty()) throw std::runtime_error("Enter a website URL before saving a project.");
+        winrt::com_ptr<IFileSaveDialog> picker;
+        winrt::check_hresult(CoCreateInstance(CLSID_FileSaveDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(picker.put())));
+        const COMDLG_FILTERSPEC format{L"Site Audit projects",L"*.siteaudit"};
+        winrt::check_hresult(picker->SetFileTypes(1,&format));
+        winrt::check_hresult(picker->SetDefaultExtension(L"siteaudit"));
+        winrt::check_hresult(picker->SetFileName(L"Site Audit.siteaudit"));
+        auto hwnd=winrt::Microsoft::UI::GetWindowFromWindowId(window.AppWindow().Id());
+        const auto result=picker->Show(hwnd);
+        if (result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+        winrt::check_hresult(result);
+        winrt::com_ptr<IShellItem> selection;
+        winrt::check_hresult(picker->GetResult(selection.put()));
+        PWSTR path=nullptr;
+        winrt::check_hresult(selection->GetDisplayName(SIGDN_FILESYSPATH,&path));
+        std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> owned(path,CoTaskMemFree);
+        Value project;
+        project["url"]=url;
+        write_json_atomic(fs::path(path),project);
+        notice(L"Site Audit project saved.");
+    }
+    void copyHandoff() {
+        auto url=target();
+        if (url.empty()) throw std::runtime_error("Enter a website URL before copying a handoff link.");
+        string link="site-audit://scan?url=";
+        for (unsigned char ch:url) {
+            if ((ch>='a' && ch<='z') || (ch>='A' && ch<='Z') || (ch>='0' && ch<='9') ||
+                ch=='-' || ch=='_' || ch=='.' || ch=='~') link+=static_cast<char>(ch);
+            else { link+='%'; link+="0123456789ABCDEF"[ch>>4]; link+="0123456789ABCDEF"[ch&15]; }
+        }
+        winrt::Windows::ApplicationModel::DataTransfer::DataPackage data;
+        data.SetText(label(link));
+        winrt::Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(data);
+        notice(L"Browser handoff link copied.");
+    }
+    void act(system_ui::Action request) {
+        using Kind=system_ui::Action::Kind;
+        switch (request.kind) {
+            case Kind::new_scan: engine.choose(SIZE_MAX); historyList(); select(); break;
+            case Kind::settings: openSettings(); break;
+            case Kind::last: case Kind::report: engine.reportFor(request.value); historyList(); select(); break;
+            case Kind::recover: engine.recoverScan(); break;
+            case Kind::open_url: engine.choose(SIZE_MAX); historyList(); select(); address().Text(hstring(request.value)); break;
+            default: break;
+        }
     }
     void browseBrowser() {
         winrt::com_ptr<IFileOpenDialog> picker;
@@ -508,7 +585,12 @@ struct Workspace {
         }
     }
     void tick() {
-        if (engine.busy()!=running) busy(engine.busy());
+        if (engine.wantsExit()) { window.Close(); return; }
+        engine.updateShell();
+        if (engine.busy()!=running) {
+            busy(engine.busy());
+            if (settingsOpen) showScheduleStatus();
+        }
         if (running) {
             auto event=engine.progress();
             auto stage=event.get("stage","preparing").asString();
@@ -639,6 +721,11 @@ struct Workspace {
         click(L"OpenSettings",[this]{ openSettings(); });
         click(L"CloseSettings",[this]{ showSettings(false); });
         click(L"SaveSettings",[this]{ saveSettings(); });
+        click(L"RunScheduleNow",[this]{ engine.runSchedule(selectedSchedule()); showScheduleStatus(); });
+        click(L"RecoverScan",[this]{ showSettings(false); engine.recoverScan(); });
+        click(L"SaveProject",[this]{ saveProject(); });
+        click(L"CopyHandoff",[this]{ copyHandoff(); });
+        combo(L"ScheduledSites").SelectionChanged([this](auto&&,auto&&){ guard([this]{showScheduleStatus();}); });
         click(L"BrowseBrowser",[this]{ browseBrowser(); });
         click(L"ReportsFolder",[this]{ openLocation((engine.storage()/L"reports").c_str()); });
         click(L"ReleasePage",[this]{ openLocation(L"https://github.com/Lanntern/sitemap-validator/releases/latest"); });
@@ -704,7 +791,9 @@ struct Workspace {
         trace("activate");
         window.Activate();
         opened=true;
+        engine.attachShell(winrt::Microsoft::UI::GetWindowFromWindowId(window.AppWindow().Id()));
         engine.startupReady();
+        guard([this]{ act(engine.takeAction()); });
         trace("activated");
     }
 };

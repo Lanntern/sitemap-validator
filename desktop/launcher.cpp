@@ -45,10 +45,11 @@ void save(const fs::path& path,const string& data) {
     out.write(data.data(),static_cast<std::streamsize>(data.size()));
     out.close();
 }
-win::Handle launch(const fs::path& dir, std::wstring_view argument = {}) {
+win::Handle launch(const fs::path& dir, std::wstring_view arguments = {}, std::wstring_view startup = {}) {
     auto file=dir/L"site-audit-desktop.exe";
     auto cmd=win::quote(file.wstring());
-    if (!argument.empty()) cmd+=L" "+win::quote(argument);
+    if (!arguments.empty()) cmd+=L" "+std::wstring(arguments);
+    if (!startup.empty()) cmd+=L" "+win::quote(startup);
     STARTUPINFOW si{};
     si.cb=sizeof si;
     PROCESS_INFORMATION process{};
@@ -58,13 +59,13 @@ win::Handle launch(const fs::path& dir, std::wstring_view argument = {}) {
     return win::Handle(process.hProcess);
 }
 
-bool launch_update(const fs::path& dir) {
+bool launch_update(const fs::path& dir,std::wstring_view arguments) {
     auto eventName=L"Local\\SiteAuditReady-"+std::to_wstring(GetCurrentProcessId())+L"-"+
                    std::to_wstring(GetTickCount64());
     win::Handle ready(CreateEventW(nullptr,TRUE,FALSE,eventName.c_str()));
     if (!ready) win::fail("Cannot monitor update startup");
     win::Handle process;
-    try { process=launch(dir,L"--startup-event="+eventName); }
+    try { process=launch(dir,arguments,L"--startup-event="+eventName); }
     catch (const std::exception&) { return false; }
     HANDLE handles[]{ready.get(),process.get()};
     if (WaitForMultipleObjects(2,handles,FALSE,30000)==WAIT_OBJECT_0) return true;
@@ -135,7 +136,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int) {
         }
         for (const auto& candidate:candidates) {
             const auto& dir=candidate.second;
-            if (launch_update(dir)) {
+            if (launch_update(dir,args)) {
                 active=dir;
                 try { save(dir/"startup-ok","ok"); }
                 catch (const std::exception& e) { OutputDebugStringA(e.what()); }
@@ -144,7 +145,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int) {
             try { save(dir/"startup-failed","failed"); }
             catch (const std::exception& e) { OutputDebugStringA(e.what()); }
         }
-        if (active==base) launch(base);
+        if (active==base) launch(base,args);
         if (!*SITE_AUDIT_KEY || fs::exists(base/"disable-updates") || curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK) return 0;
         try {
             fs::create_directories(versions);

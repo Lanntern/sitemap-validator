@@ -22,6 +22,7 @@ MinVersion=10.0.17763
 OutputBaseFilename=Site-Audit-Windows-x64-Setup
 SetupIconFile=site-audit.ico
 UninstallDisplayIcon={app}\Site Audit.exe
+ChangesAssociations=yes
 Compression=lzma2
 SolidCompression=yes
 
@@ -34,8 +35,17 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion
 Source: "installed-mode.txt"; DestDir: "{app}"; DestName: "disable-updates"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Site Audit"; Filename: "{app}\Site Audit.exe"; WorkingDir: "{app}"; Tasks: startmenuicon
-Name: "{autodesktop}\Site Audit"; Filename: "{app}\Site Audit.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\Site Audit"; Filename: "{app}\Site Audit.exe"; WorkingDir: "{app}"; AppUserModelID: "Lanntern.SiteAudit"; Tasks: startmenuicon
+Name: "{autodesktop}\Site Audit"; Filename: "{app}\Site Audit.exe"; WorkingDir: "{app}"; AppUserModelID: "Lanntern.SiteAudit"; Tasks: desktopicon
+
+[Registry]
+Root: HKLM; Subkey: "Software\Classes\site-audit"; ValueType: string; ValueData: "URL:Site Audit"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\site-audit"; ValueType: string; ValueName: "URL Protocol"
+Root: HKLM; Subkey: "Software\Classes\site-audit\shell\open\command"; ValueType: string; ValueData: """{app}\Site Audit.exe"" --open ""%1"""
+Root: HKLM; Subkey: "Software\Classes\.siteaudit"; ValueType: string; ValueData: "Lanntern.SiteAudit.Project"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\Lanntern.SiteAudit.Project"; ValueType: string; ValueData: "Site Audit Project"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\Lanntern.SiteAudit.Project\DefaultIcon"; ValueType: string; ValueData: """{app}\Site Audit.exe"",0"
+Root: HKLM; Subkey: "Software\Classes\Lanntern.SiteAudit.Project\shell\open\command"; ValueType: string; ValueData: """{app}\Site Audit.exe"" --open ""%1"""
 
 [InstallDelete]
 Type: files; Name: "{autoprograms}\Site Audit.lnk"; Check: not WizardIsTaskSelected('startmenuicon')

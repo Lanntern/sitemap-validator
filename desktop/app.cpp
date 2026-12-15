@@ -1,6 +1,7 @@
 #include "audit.hpp"
 #include "shell.hpp"
 #include "resource.h"
+#include "windows_shell.hpp"
 #include "archive.hpp"
 #include "profiles.hpp"
 #include "win_process.hpp"
@@ -128,6 +129,7 @@ struct Running {
     string scheduled;
     win::Handle lock;
     bool focused;
+    bool recoverable;
 };
 struct Stopping {
     Running scan;
@@ -147,6 +149,14 @@ class Window final : public desktop::Shell {
     std::uintmax_t offset = 0;
     Value lastProgress;
     HWND window = nullptr;
+    HWND visibleWindow=nullptr;
+    UINT taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
+    system_ui::Tray tray;
+    ITaskbarList3* taskbar=nullptr;
+    system_ui::Action pendingAction;
+    bool exitRequested=false;
+    bool trayAvailable=false;
+    bool wasMinimized=false;
     std::array<HWND, count> controls{};
     HFONT font = nullptr;
     fs::path data, reports, pending;
@@ -272,8 +282,7 @@ class Window final : public desktop::Shell {
         }
     }
 
-    void notify(const std::wstring& text) {
-        if (headless) return;
+    void notify(const std::wstring& text, const std::wstring& reportKey={}) {
         try {
             const auto config=profiles::settings(data);
             if (!config["desktop"].get("notifications",true).asBool()) return;
@@ -284,6 +293,7 @@ class Window final : public desktop::Shell {
         icon.cbSize=sizeof icon;
         icon.hWnd=window;
         icon.uID=1;
+        if (system_ui::toast(text,reportKey) || headless) return;
         icon.uFlags=NIF_ICON;
         icon.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_SITE_AUDIT));
         Shell_NotifyIconW(NIM_ADD,&icon);
@@ -304,11 +314,13 @@ class Window final : public desktop::Shell {
         Shell_NotifyIconW(NIM_DELETE,&icon);
     }
 
-    void due() {
+    void due(const string& only={},bool forced=false) {
         if (!idle()) return;
         const auto config=profiles::settings(data);
-        if (!config["sites"].isObject()) return;
+        if (!config["sites"].isObject() ||
+            (!forced && config["desktop"].get("schedules_paused",false).asBool())) return;
         for (auto& site:config["sites"].getMemberNames()) {
+            if (!only.empty() && site!=only) continue;
             auto frequency=config["sites"][site]["schedule"].asString();
             if (frequency!="daily" && frequency!="weekly") continue;
             auto parsed=parse_url(site);
@@ -321,7 +333,7 @@ class Window final : public desktop::Shell {
             auto info=fs::exists(file)?read_json(file):Value();
             const auto now=now_utc().ticks;
             const auto interval=(frequency=="daily"?24:168)*ticks_per_hour;
-            if (info["attempt"].asUInt64()+ticks_per_hour>now || info["complete"].asUInt64()+interval>now) continue;
+            if (!forced && (info["attempt"].asUInt64()+ticks_per_hour>now || info["complete"].asUInt64()+interval>now)) continue;
             info["attempt"]=static_cast<Json::UInt64>(now);
             info["result"]="Started";
             write_json_atomic(file,info);
@@ -354,6 +366,11 @@ class Window final : public desktop::Shell {
             if (!modern) SetFocus(control(url));
             return;
         }
+        if (scheduled.empty() && !headless && !lock) {
+            lock=win::Handle(CreateFileW((data/"interactive-scan.lock").c_str(),GENERIC_WRITE,0,nullptr,
+                                        OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
+            if (!lock) throw std::runtime_error("Another Site Audit window is already scanning.");
+        }
         auto directory = PendingDirectory(pending);
         const auto& path = directory.get();
         std::vector<std::wstring> args{(executable_directory() / L"site-audit.exe").wstring(),
@@ -368,11 +385,11 @@ class Window final : public desktop::Shell {
         }
         const auto config=profiles::settings(data);
         auto opts=profiles::options(config,target->absolute);
-        if (modern && !headless) {
+        if (!headless) {
             args.push_back(L"--progress");
             offset=0;
             lastProgress=Value();
-            if (scheduled.empty() && mode>0) {
+            if (modern && scheduled.empty() && mode>0) {
                 opts["browser"]=mode>=2;
                 opts["quality"]=mode>=3;
                 opts["deep"]=mode>=4;
@@ -400,7 +417,18 @@ class Window final : public desktop::Shell {
         auto input_stream = win::file(L"NUL", GENERIC_READ, OPEN_EXISTING);
         auto output_stream = win::file(path / L"execution.log", GENERIC_WRITE, CREATE_NEW);
         auto worker = win::Process::launch(args, input_stream, output_stream, output_stream);
-        auto job = Running{std::move(directory), std::move(worker), now_utc(),std::move(scheduled),std::move(lock),!rule.empty()};
+        const bool recoverable=scheduled.empty() && !headless;
+        if (recoverable) {
+            Value checkpoint;
+            checkpoint["target"]=target->absolute;
+            checkpoint["preset"]=modern?mode:
+                (SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED?2:0);
+            checkpoint["rule"]=rule;
+            for (const auto& route:routes) checkpoint["routes"].append(route);
+            write_json_atomic(data/"interrupted-scan.json",checkpoint);
+        }
+        auto job = Running{std::move(directory),std::move(worker),now_utc(),std::move(scheduled),std::move(lock),
+                           !rule.empty(),recoverable};
         if (!headless && !SetTimer(window, poll_scan, 100, nullptr)) win::fail("Cannot monitor the scan");
         state.emplace<Running>(std::move(job));
         if (!headless) refresh_controls();
@@ -427,6 +455,7 @@ class Window final : public desktop::Shell {
         if (!current.worker.finished()) return;
         if (!headless) KillTimer(window,poll_scan);
         bool successful=false;
+        std::wstring reportKey;
         try {
             DWORD result = current.worker.wait();
             if (stopped) notice = L"Scan cancelled.";
@@ -455,6 +484,7 @@ class Window final : public desktop::Shell {
                 json_file(directory / L"scan.json", metadata);
                 auto id = directory.filename().wstring();
                 current.files.publish(reports / id);
+                reportKey=id;
                 auto selected=scans.selected();
                 auto selection=current.scheduled.empty() || !selected ? id : selected->id;
                 load_history(selection);
@@ -464,6 +494,10 @@ class Window final : public desktop::Shell {
             }
         } catch (const std::exception& error) {
             notice = win::wide(error.what());
+        }
+        if (current.recoverable && (!reportKey.empty() || (stopped && !stopped->close_window))) {
+            std::error_code ec;
+            fs::remove(data/"interrupted-scan.json",ec);
         }
         if (!current.scheduled.empty()) {
             try {
@@ -477,12 +511,19 @@ class Window final : public desktop::Shell {
                 successful=false;
             }
             scheduledError|=!successful;
-            if (!stopped && notice!=L"0 findings") notify(notice+L" — "+win::wide(current.scheduled));
+            if (!stopped) {
+                auto site=parse_url(current.scheduled);
+                notify(notice+(site?L" — "+win::wide(site->origin):std::wstring{}),reportKey);
+            }
         }
         const bool close_window = stopped && stopped->close_window;
         state.emplace<Idle>();
         if (close_window) DestroyWindow(window);
-        else if (!headless) refresh_controls();
+        else if (!headless) {
+            refresh_controls();
+            updateShell();
+            system_ui::jump_list(system_ui::launch_path(executable_directory()),hasRecovery());
+        }
     }
 
     void show_report(bool compare_previous) {
@@ -597,7 +638,123 @@ public:
         fs::create_directories(reports);
         fs::create_directories(pending);
     }
-    ~Window() { if (font) DeleteObject(font); }
+    ~Window() {
+        tray.hide();
+        if (taskbar) taskbar->Release();
+        if (font) DeleteObject(font);
+    }
+
+    bool hasRecovery() const override {
+        std::error_code ec;
+        return fs::is_regular_file(data/"interrupted-scan.json",ec);
+    }
+
+    void recoverScan() override {
+        if (!idle() || !hasRecovery()) return;
+        auto checkpoint=read_json(data/"interrupted-scan.json");
+        auto parsed=parse_url(checkpoint["target"].asString());
+        if (!parsed || parsed->fragment || parsed->absolute.size()>2047)
+            throw std::runtime_error("The interrupted scan has an invalid target.");
+        address=win::wide(parsed->absolute);
+        mode=std::clamp(checkpoint["preset"].asInt(),0,5);
+        if (!modern) {
+            SetWindowTextW(control(url),address.c_str());
+            SendMessageW(control(browser),BM_SETCHECK,mode>=2?BST_CHECKED:BST_UNCHECKED,0);
+        }
+        std::vector<string> routes;
+        for (const auto& route:checkpoint["routes"]) {
+            auto candidate=parse_url(route.asString());
+            if (!candidate || candidate->origin!=parsed->origin || candidate->fragment ||
+                routes.size()==5 || candidate->absolute.size()>2047)
+                throw std::runtime_error("The interrupted scan has invalid retest routes.");
+            routes.push_back(candidate->absolute);
+        }
+        start({}, {}, checkpoint["rule"].asString(),routes);
+    }
+
+    void runSchedule(const string& target) override { if (!target.empty()) due(target,true); }
+
+    system_ui::Action takeAction() override { return std::exchange(pendingAction,{}); }
+
+    bool wantsExit() const override { return exitRequested; }
+
+    void reportFor(const std::wstring& key) override {
+        if (!idle()) return;
+        load_history(key);
+        if (key.empty() || (scans.selected() && scans.selected()->id==key)) show_report(false);
+    }
+
+    void attachShell(HWND handle) override {
+        visibleWindow=handle;
+        if (!taskbar && SUCCEEDED(CoCreateInstance(CLSID_TaskbarList,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&taskbar)))) {
+            if (FAILED(taskbar->HrInit())) { taskbar->Release(); taskbar=nullptr; }
+        }
+        refreshTray();
+        system_ui::jump_list(system_ui::launch_path(executable_directory()),hasRecovery());
+    }
+
+    void refreshTray() override {
+        bool enabled=false;
+        try {
+            const auto config=profiles::settings(data);
+            enabled=config["desktop"].get("tray",false).asBool();
+        } catch (const std::exception&) {}
+        trayAvailable=enabled && window && tray.show(window);
+        if (!enabled) tray.hide();
+    }
+
+    void updateShell() override {
+        if (!visibleWindow) return;
+        if (trayAvailable && IsIconic(visibleWindow) && !wasMinimized) {
+            ShowWindow(visibleWindow,SW_HIDE);
+            wasMinimized=true;
+        }
+        if (taskbar) {
+            const Value event=progress();
+            const auto total=event["total"].asUInt64();
+            if (idle()) taskbar->SetProgressState(visibleWindow,TBPF_NOPROGRESS);
+            else if (!total) taskbar->SetProgressState(visibleWindow,TBPF_INDETERMINATE);
+            else taskbar->SetProgressValue(visibleWindow,std::min(event["completed"].asUInt64(),total),total);
+        }
+    }
+
+    void showWindow() {
+        if (!visibleWindow) return;
+        ShowWindow(visibleWindow,SW_RESTORE);
+        SetForegroundWindow(visibleWindow);
+        wasMinimized=false;
+    }
+
+    void trayAction(LPARAM message) {
+        const auto kind=LOWORD(message);
+        if (kind==WM_LBUTTONUP || kind==NIN_KEYSELECT || kind==NIN_SELECT) {
+            showWindow();
+        } else if (kind==WM_CONTEXTMENU || kind==WM_RBUTTONUP) {
+            auto menu=CreatePopupMenu();
+            if (!menu) return;
+            AppendMenuW(menu,MF_STRING,1,L"Open Site Audit");
+            const auto config=profiles::settings(data);
+            const bool paused=config["desktop"].get("schedules_paused",false).asBool();
+            AppendMenuW(menu,MF_STRING,2,paused?L"Resume scheduled scans":L"Pause scheduled scans");
+            AppendMenuW(menu,MF_STRING|(idle()?0:MF_GRAYED),3,L"Run due scans");
+            AppendMenuW(menu,MF_STRING,4,L"Exit Site Audit");
+            POINT cursor{};
+            GetCursorPos(&cursor);
+            SetForegroundWindow(visibleWindow);
+            auto choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,cursor.x,cursor.y,0,visibleWindow,nullptr);
+            DestroyMenu(menu);
+            if (choice==1) showWindow();
+            else if (choice==2) {
+                auto updated=config;
+                updated["desktop"]["schedules_paused"]=!paused;
+                write_json_atomic(data/"settings.json",updated);
+            } else if (choice==3) due();
+            else if (choice==4) {
+                if (modern) exitRequested=true;
+                else PostMessageW(window,WM_CLOSE,0,0);
+            }
+        }
+    }
 
     void startupReady() override {
         if (readyEvent) SetEvent(readyEvent.get());
@@ -687,9 +844,23 @@ public:
         }
         if (!self) return DefWindowProcW(hwnd, message, wparam, lparam);
         try {
+            if (message==self->taskbarCreated) {
+                self->tray.explorer_restarted();
+                self->refreshTray();
+                return 0;
+            }
+            if (message==system_ui::tray_message) {
+                self->trayAction(lparam);
+                return 0;
+            }
             switch (message) {
                 case WM_CREATE: self->setup(); return 0;
-                case WM_SIZE: if (!self->modern) self->arrange(); return 0;
+                case WM_SIZE:
+                    if (!self->modern) {
+                        if (wparam==SIZE_MINIMIZED) self->updateShell();
+                        else self->arrange();
+                    }
+                    return 0;
                 case WM_DPICHANGED: {
                     auto& box = *reinterpret_cast<RECT*>(lparam);
                     SetWindowPos(hwnd, nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
@@ -730,7 +901,10 @@ public:
                     return 0;
                 }
                 case WM_TIMER:
-                    if (wparam==poll_scan) self->finish();
+                    if (wparam==poll_scan) {
+                        self->finish();
+                        if (!self->modern) self->updateShell();
+                    }
                     else if (wparam==2) self->due();
                     else if (wparam==3) self->clear_notification();
                     return 0;
@@ -749,7 +923,9 @@ public:
         return DefWindowProcW(hwnd, message, wparam, lparam);
     }
 
-    int run(HINSTANCE instance) {
+    int run(HINSTANCE instance,system_ui::Action action) {
+        pendingAction=std::move(action);
+        SetCurrentProcessExplicitAppUserModelID(system_ui::app_id);
         INITCOMMONCONTROLSEX init{sizeof(init), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
         if (!InitCommonControlsEx(&init)) win::fail("Cannot initialize native controls");
         WNDCLASSEXW type{};
@@ -770,6 +946,8 @@ public:
                 win::fail("Cannot start scan controller");
             const bool ran=runFluent(*this);
             if (!idle()) cancel();
+            tray.hide();
+            visibleWindow=nullptr;
             DestroyWindow(window);
             window=nullptr;
             if (ran) return 0;
@@ -783,7 +961,13 @@ public:
                              frame.right - frame.left, frame.bottom - frame.top, nullptr, nullptr, instance, this))
             win::fail("Cannot open Site Audit");
         ShowWindow(window, SW_SHOWNORMAL);
+        attachShell(window);
         startupReady();
+        const auto actionForWindow=takeAction();
+        using Kind=system_ui::Action::Kind;
+        if (actionForWindow.kind==Kind::open_url) SetWindowTextW(control(url),actionForWindow.value.c_str());
+        else if (actionForWindow.kind==Kind::recover) recoverScan();
+        else if (actionForWindow.kind==Kind::report || actionForWindow.kind==Kind::last) reportFor(actionForWindow.value);
         MSG message;
         int result;
         while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
@@ -806,14 +990,23 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arguments,int) {
         if (sodium_init()<0) throw std::runtime_error("Cannot initialize archive integrity checks");
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize HTTP");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
+        const auto apartment=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+        struct ComCleanup { HRESULT result; ~ComCleanup() { if (SUCCEEDED(result)) CoUninitialize(); } } com{apartment};
         win::Handle ready;
-        constexpr std::wstring_view eventPrefix=L"\"--startup-event=";
-        if (command.starts_with(eventPrefix) && command.ends_with(L'\"')) {
-            auto name=command.substr(eventPrefix.size(),command.size()-eventPrefix.size()-1);
-            ready=win::Handle(OpenEventW(EVENT_MODIFY_STATE,FALSE,std::wstring(name).c_str()));
+        system_ui::Action action;
+        int count=0;
+        auto raw=CommandLineToArgvW(GetCommandLineW(),&count);
+        std::unique_ptr<wchar_t*,decltype(&LocalFree)> owned(raw,LocalFree);
+        constexpr std::wstring_view eventPrefix=L"--startup-event=";
+        for (int i=1;i<count;++i) {
+            const std::wstring_view arg(raw[i]);
+            if (arg.starts_with(eventPrefix)) {
+                auto name=arg.substr(eventPrefix.size());
+                ready=win::Handle(OpenEventW(EVENT_MODIFY_STATE,FALSE,name.data()));
+            } else if (arg!=L"--scheduled" && arg!=L"--open") action=system_ui::parse_action(arg);
         }
         Window window(std::move(ready));
-        return scheduled?window.runScheduled():window.run(instance);
+        return scheduled?window.runScheduled():window.run(instance,std::move(action));
     } catch (const std::exception& error) {
         if (scheduled || !command.empty()) OutputDebugStringA(error.what());
         else MessageBoxA(nullptr,error.what(),"Site Audit",MB_OK|MB_ICONERROR);
