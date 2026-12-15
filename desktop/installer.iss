@@ -20,6 +20,7 @@ ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.17763
 OutputBaseFilename=Site-Audit-Windows-x64-Setup
+SetupIconFile=site-audit.ico
 UninstallDisplayIcon={app}\Site Audit.exe
 Compression=lzma2
 SolidCompression=yes

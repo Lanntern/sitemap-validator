@@ -9,6 +9,19 @@ $DesktopLink = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')
 $StartLink = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Site Audit.lnk'
 $Entry = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{CEC4D092-F815-46E5-A9F8-66C6D9EB3E8D}_is1'
 $Launch = Join-Path $Directory 'Site Audit.exe'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class SiteAuditIcons {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconEx(string file, int index, IntPtr large, IntPtr small, uint count);
+}
+'@
+function Assert-EmbeddedIcon([string]$Path) {
+    $count = [SiteAuditIcons]::ExtractIconEx($Path, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+    if ($count -eq 0 -or $count -eq [uint32]::MaxValue) { throw "No embedded icon in $Path." }
+}
+Assert-EmbeddedIcon $Installer
 
 function Run-Setup([string]$Tasks) {
     $result = Start-Process -FilePath $Installer -ArgumentList @(
@@ -30,6 +43,8 @@ try {
     if ($entryProperties.DisplayVersion -ne $Version) { throw 'Incorrect all-users install version.' }
     Assert-Shortcut $StartLink
     Assert-Shortcut $DesktopLink
+    Assert-EmbeddedIcon $Launch
+    Assert-EmbeddedIcon (Join-Path $Directory 'site-audit-desktop.exe')
     foreach ($file in @('Site Audit.exe','site-audit-desktop.exe','site-audit.exe',
                         'disable-updates','resources.pri','Microsoft.WindowsAppRuntime.Bootstrap.dll')) {
         if (!(Test-Path -LiteralPath (Join-Path $Directory $file) -PathType Leaf)) { throw "Missing $file." }

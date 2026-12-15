@@ -1,5 +1,6 @@
 #include "audit.hpp"
 #include "shell.hpp"
+#include "resource.h"
 #include "archive.hpp"
 #include "profiles.hpp"
 #include "win_process.hpp"
@@ -273,12 +274,18 @@ class Window final : public desktop::Shell {
 
     void notify(const std::wstring& text) {
         if (headless) return;
+        try {
+            const auto config=profiles::settings(data);
+            if (!config["desktop"].get("notifications",true).asBool()) return;
+        } catch (const std::exception&) {
+            return;
+        }
         NOTIFYICONDATAW icon{};
         icon.cbSize=sizeof icon;
         icon.hWnd=window;
         icon.uID=1;
         icon.uFlags=NIF_ICON;
-        icon.hIcon=LoadIconW(nullptr,IDI_INFORMATION);
+        icon.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_SITE_AUDIT));
         Shell_NotifyIconW(NIM_ADD,&icon);
         icon.uFlags=NIF_INFO;
         icon.dwInfoFlags=NIIF_WARNING;
@@ -374,10 +381,20 @@ class Window final : public desktop::Shell {
         }
         const bool useBrowser=opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool() ||
             opts["browser"].asBool() || (!modern && scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
-        if (useBrowser && !chromium) throw std::runtime_error("Install Chrome or Edge for browser scans.");
+        auto selectedBrowser=chromium;
+        if (useBrowser) {
+            const auto path=config["desktop"].get("browser_path","").asString();
+            if (!path.empty()) {
+                auto selected=fs::path(win::wide(path));
+                if (!selected.is_absolute() || !fs::is_regular_file(selected))
+                    throw std::runtime_error("The Chromium browser selected in Settings is unavailable.");
+                selectedBrowser=std::move(selected);
+            }
+            if (!selectedBrowser) throw std::runtime_error("Install Chrome or Edge, or choose another Chromium browser in Settings.");
+        }
         profiles::arguments(args,opts,useBrowser,executable_directory());
         if (useBrowser) {
-            args.insert(args.end(), {L"--browser", chromium->wstring()});
+            args.insert(args.end(), {L"--browser", selectedBrowser->wstring()});
             for (const auto& route:routes) args.insert(args.end(),{L"--browser-url",win::wide(route)});
         }
         auto input_stream = win::file(L"NUL", GENERIC_READ, OPEN_EXISTING);
@@ -735,13 +752,17 @@ public:
     int run(HINSTANCE instance) {
         INITCOMMONCONTROLSEX init{sizeof(init), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
         if (!InitCommonControlsEx(&init)) win::fail("Cannot initialize native controls");
-        WNDCLASSW type{};
+        WNDCLASSEXW type{};
+        type.cbSize=sizeof type;
         type.lpfnWndProc = procedure;
         type.hInstance = instance;
         type.lpszClassName = window_class;
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        if (!RegisterClassW(&type)) win::fail("Cannot register Site Audit window");
+        type.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(IDI_SITE_AUDIT));
+        type.hIconSm=static_cast<HICON>(LoadImageW(instance,MAKEINTRESOURCEW(IDI_SITE_AUDIT),IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED));
+        if (!RegisterClassExW(&type)) win::fail("Cannot register Site Audit window");
 #ifdef SITE_AUDIT_WINUI
         if (!GetEnvironmentVariableW(L"SITE_AUDIT_CLASSIC",nullptr,0)) {
             modern=true;
