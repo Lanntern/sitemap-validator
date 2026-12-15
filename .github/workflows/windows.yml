@@ -68,11 +68,14 @@ jobs:
           "SITE_AUDIT_TEST_WINUI=1" >> $env:GITHUB_ENV
           "SITE_AUDIT_UI_SMOKE=1" >> $env:GITHUB_ENV
       - name: Test native build and window
+        id: native_tests
         shell: pwsh
         run: |
           $env:SITE_AUDIT_CHROME = "$env:ProgramFiles/Google/Chrome/Application/chrome.exe"
           ctest --test-dir build-windows -C Release --parallel 2 --output-on-failure --no-tests=error
       - name: Stage portable Windows app
+        id: portable
+        if: ${{ !cancelled() && (success() || steps.native_tests.outcome == 'failure') }}
         shell: pwsh
         run: |
           cmake -S . -B build-windows -DSITE_AUDIT_UI_SMOKE=OFF
@@ -81,8 +84,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --install build-windows --config Release --prefix site-audit-windows
       - name: Bundle verified accessibility checks
+        id: accessibility
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
         run: python macos/fetch-axe.py site-audit-windows
       - name: Test signed Windows package and rollback
+        if: ${{ !cancelled() && steps.accessibility.outcome == 'success' }}
         shell: pwsh
         run: |
           $env:PATH = "$env:ProgramFiles\Git\usr\bin;$env:PATH"

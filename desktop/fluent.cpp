@@ -478,22 +478,23 @@ struct Workspace {
                 auto filter=get<c::TextBox>(L"Filter");
                 filter.Focus(x::FocusState::Programmatic);
                 filter.Text(L"fixture-no-match-8391");
+            } else if (smokeStep==2) {
                 auto heading=get<c::TextBlock>(L"Heading").Text();
-                if (heading!=L"No matches" && !std::wstring_view(heading.c_str()).starts_with(L"No findings"))
-                    throw std::runtime_error("Findings did not filter");
+                if (heading!=L"No matches" && !std::wstring_view(heading.c_str()).starts_with(L"No findings")) return;
+                smokeStep=3;
                 address().Text(hstring(target));
                 engine.begin(to_string(address().Text()),combo(L"Mode").SelectedIndex());
                 if (!engine.busy()) throw std::runtime_error("WinUI scan did not start");
-            } else if (smokeStep==2 && running) {
-                smokeStep=3;
-                engine.stop();
-            } else if (smokeStep==3 && !running) {
+            } else if (smokeStep==3 && running) {
                 smokeStep=4;
+                engine.stop();
+            } else if (smokeStep==4 && !running) {
+                smokeStep=5;
                 if (engine.statusText()!=L"Scan cancelled.") throw std::runtime_error("WinUI scan did not cancel");
                 window.Title(L"Site Audit interactions ready");
             }
         } catch (const std::exception& e) {
-            smokeStep=4;
+            smokeStep=5;
             trace(e.what());
             window.Title(L"Site Audit interaction test failed");
         }
