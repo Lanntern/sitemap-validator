@@ -18,6 +18,10 @@ if (!$tool) { throw 'Install Windows SDK C++/WinRT tools' }
 Get-ChildItem $meta -Name
 & $tool.FullName -input $meta -input sdk -output "$root/include"
 if ($LASTEXITCODE -or !(Test-Path "$root/include/winrt/Microsoft.UI.Xaml.h")) { throw 'Cannot generate WinUI projections' }
+$interop = Get-ChildItem "$root/packages" -Recurse -Filter 'Microsoft.UI.Interop.h' |
+    Where-Object { $_.Directory.Name -eq 'winrt' } | Select-Object -First 1
+if (!$interop) { throw 'Windows App SDK C++ interop header missing' }
+Copy-Item $interop.FullName "$root/include/winrt/Microsoft.UI.Interop.h" -Force
 # The unpackaged native host has no XAML compiler to merge the WinUI theme index.
 $pri = Get-ChildItem "$root/packages" -Recurse -Filter "*.pri" |
     Where-Object { $_.FullName -match 'Microsoft.WindowsAppSDK.WinUI' -and $_.FullName -notmatch '[/\\](arm64|x86|win-x86|win-arm64)[/\\]' } |

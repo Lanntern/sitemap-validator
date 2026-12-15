@@ -99,7 +99,7 @@ inline int serve_audit(const Options& options) {
                 if (method=="initialize") {
                     result["protocolVersion"]="2025-06-18";
                     result["serverInfo"]["name"]="site-audit";
-                    result["serverInfo"]["version"]="0.4.5";
+                    result["serverInfo"]["version"]="0.4.6";
                     result["capabilities"]["tools"]=Value(Json::objectValue);
                     initialized=true;
                 } else if (method=="ping") result=Value(Json::objectValue);

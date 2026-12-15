@@ -1,8 +1,9 @@
-Site Audit 0.4.5 introduces the portable Windows x64 build alongside the Apple silicon build.
+## Windows
 
-- On Windows, extract the full ZIP and open **Site Audit.exe**. WinUI requires the x64 Windows App Runtime 1.8. The classic interface is available without the runtime.
-- Choose an earlier scan as a baseline, filter new, worsened, fixed, unverified, or recurring findings, and run focused retests.
-- Save daily or weekly scans to run through Windows Task Scheduler while the app is closed and you are signed in.
-- The Windows launcher verifies signed updates and falls back to an earlier version if an update fails to start.
+- Download [Windows x64 Setup](https://github.com/Lanntern/sitemap-validator/releases/download/v0.4.6/Site-Audit-Windows-x64-Setup.exe) for an all-users installation with optional Start menu and desktop shortcuts. Run a newer Setup to upgrade it.
+- The [portable Windows ZIP](https://github.com/Lanntern/sitemap-validator/releases/download/v0.4.6/Site-Audit-Windows-x64.zip) continues to support signed in-place updates. The individual executables and manifests are updater payloads.
+- The app and installer share the Site Audit icon. The WinUI Settings gear provides browser selection, theme, scan defaults, notifications, and report access. WinUI requires the [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads).
 
-The Apple silicon build requires macOS 15 or later. Accessibility checks bundle [axe-core 4.12.1 source](https://github.com/dequelabs/axe-core/tree/v4.12.1) under the Mozilla Public License 2.0.
+## macOS
+
+[The Apple silicon build](https://github.com/Lanntern/sitemap-validator/releases/download/v0.4.6/Site-Audit-macOS-arm64.zip) requires macOS 15 or later.

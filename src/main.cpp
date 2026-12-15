@@ -13,7 +13,7 @@
 #include <stdexcept>
 
 namespace {
-constexpr auto help = R"HELP(site-audit 0.4.5
+constexpr auto help = R"HELP(site-audit 0.4.6
 
 Usage: site-audit SITE [options]
        site-audit mcp SITE [options]
@@ -398,7 +398,7 @@ int run_cli(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && string(argv[1]) == "--version") {
-        std::cout << "site-audit 0.4.5\n";
+        std::cout << "site-audit 0.4.6\n";
         return 0;
     }
 #ifndef _WIN32
