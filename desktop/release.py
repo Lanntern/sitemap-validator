@@ -7,9 +7,10 @@ import re
 import subprocess
 import tempfile
 import zipfile
+from delta import make_patches
 
 
-def package(source, output, version):
+def package(source, output, version, previous=()):
     if not re.fullmatch(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", version):
         raise ValueError("Invalid version")
     names = ("site-audit.exe", "site-audit-desktop.exe", "axe.min.js", "axe-LICENSE", "axe-SOURCE.txt", "Microsoft.WindowsAppRuntime.Bootstrap.dll","resources.pri")
@@ -26,6 +27,7 @@ def package(source, output, version):
         notice = source / "axe-LICENSE-3RD-PARTY.txt"
         if notice.exists():
             archive.write(notice, notice.name)
+    make_patches(names,source,output,previous)
     manifest = output / "windows-x64.txt"
     manifest.write_bytes(("\n".join(lines)+"\n").encode("ascii"))
     with tempfile.TemporaryDirectory() as work:
@@ -40,4 +42,5 @@ def package(source, output, version):
 
 
 if __name__ == "__main__":
-    package(Path("windows"),Path("dist"),os.environ["VERSION"])
+    import sys
+    package(Path("windows"),Path("dist"),os.environ["VERSION"],sys.argv[1:])

@@ -15,11 +15,21 @@
     <NumberBox x:Name="DefaultMaxPages" Header="Maximum URL checks" Minimum="0" Maximum="100000" SpinButtonPlacementMode="Inline"/>
     <NumberBox x:Name="DefaultBrowserJobs" Header="Browser workers" Minimum="1" Maximum="4" SpinButtonPlacementMode="Inline"/>
     <NumberBox x:Name="DefaultQualityPages" Header="Pages for strict checks" Minimum="1" Maximum="20" SpinButtonPlacementMode="Inline"/>
-    <ToggleSwitch x:Name="ScheduledAlerts" Header="Notify about scheduled scans while the app is open"/>
+    <TextBlock Text="Background scans" FontSize="20" FontWeight="SemiBold"/>
+    <ToggleSwitch x:Name="ScheduledAlerts" Header="Notify about scheduled scans"/>
+    <ToggleSwitch x:Name="TrayOption" Header="Minimize to the notification area"/>
+    <ToggleSwitch x:Name="PauseSchedules" Header="Pause automatic schedules"/>
+    <ComboBox x:Name="ScheduledSites" Header="Scheduled site" AutomationProperties.Name="Scheduled site"/>
+    <TextBlock x:Name="SelectedScheduleStatus" TextWrapping="Wrap" Opacity=".72"/>
+    <Button x:Name="RunScheduleNow" Content="Run selected site now"/>
+    <Button x:Name="RecoverScan" Content="Recover interrupted scan"/>
+    <Button x:Name="SaveProject" Content="Save current site as a project"/>
+    <Button x:Name="CopyHandoff" Content="Copy browser handoff link"/>
     <StackPanel Orientation="Horizontal" Spacing="8">
       <Button x:Name="ReportsFolder" Content="Open reports folder"/>
       <Button x:Name="ReleasePage" Content="Check for updates"/>
     </StackPanel>
+    <ToggleSwitch x:Name="AutoUpdate" Header="Download updates automatically"/>
     <Button x:Name="SaveSettings" Content="Save settings" Style="{ThemeResource AccentButtonStyle}"/>
     <TextBlock x:Name="SettingsStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
   </StackPanel>

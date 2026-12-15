@@ -92,15 +92,18 @@ def desktop_test(executable):
         with tempfile.TemporaryDirectory() as temporary:
             reports = Path(temporary) / "reports"
             env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary, SITE_AUDIT_CLASSIC="1")
-            def launch():
-                return subprocess.Popen([executable], env=env)
+            def launch(*args):
+                return subprocess.Popen([executable, *args], env=env)
             def window():
                 return until(lambda: find_window("SiteAuditWindow", None), "The application window never appeared")
 
-            process = launch()
+            project = Path(temporary) / "fixture.siteaudit"
+            project.write_text(json.dumps({"url": base + "/"}))
+            process = launch("--open", str(project))
             try:
                 hwnd = window()
                 edit = until(lambda: item(hwnd, 200), "URL control never appeared")
+                until(lambda: label(edit) == base + "/", "Opening a project did not populate the URL")
                 scan = until(lambda: item(hwnd, 201), "Scan control never appeared")
                 compare = until(lambda: item(hwnd, 206), "Compare control never appeared")
                 history = until(lambda: item(hwnd, 204), "History control never appeared")
@@ -122,6 +125,18 @@ def desktop_test(executable):
                 post(hwnd, 0x0111, 201, 0)
                 until(lambda: label(scan) == "Scan" and label(stopped) == "Scan cancelled.", "Cancellation did not settle")
                 assert len(list(reports.glob("*/archive.json"))) == 2
+                checkpoint = Path(temporary) / "interrupted-scan.json"
+                assert not checkpoint.exists()
+                post(hwnd, 0x0111, 201, 0)
+                until(lambda: checkpoint.is_file() and label(scan) == "Cancel", "Recovery checkpoint missing")
+                process.kill()
+                process.wait(timeout=10)
+                process = launch("--recover")
+                hwnd = window()
+                scan = item(hwnd, 201)
+                until(lambda: label(scan) == "Cancel", "Interrupted scan did not restart")
+                post(hwnd, 0x0111, 201, 0)
+                until(lambda: label(scan) == "Scan" and not checkpoint.exists(), "Recovery cancellation did not settle")
                 post(hwnd, 0x0010, 0, 0)
                 assert process.wait(timeout=10) == 0
             finally:

@@ -1,4 +1,6 @@
 """Verify the ZIP, signed staged activation, and rollback through the launcher."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -55,8 +57,8 @@ def test_update(build, test_launcher, work, feed):
     assert (extracted / "Microsoft.WindowsAppRuntime.Bootstrap.dll").is_file()
     assert (extracted / "resources.pri").is_file()
 
-    def launch(filename):
-        return subprocess.Popen([extracted / filename], env=env)
+    def launch(filename,*args):
+        return subprocess.Popen([extracted / filename,*args], env=env)
 
     def close_window():
         hwnd = until(lambda: find_window(None, "Site Audit"), "Packaged WinUI window never started", seconds=35)
@@ -81,7 +83,15 @@ def test_update(build, test_launcher, work, feed):
     shutil.copyfile(broken_source / "site-audit.exe", broken_source / "site-audit-desktop.exe")
     broken_output = work / "bad-package"
     broken_output.mkdir()
-    package(broken_source, broken_output, "0.0.2")
+    axe=broken_source / "axe.min.js"
+    original=axe.read_bytes()
+    axe.write_bytes(original[:32768]+b"delta fixture insertion"+original[32768:])
+    package(broken_source,broken_output,"0.0.2",(output / "Site-Audit-Windows-x64.zip",))
+    # Leave the broken executable without a delta to exercise the per-file fallback.
+    for patch in broken_output.glob("win-delta-1-*.patch"):
+        patch.unlink()
+    delta_name="win-delta-2-"+hashlib.sha256(original).hexdigest()+".patch"
+    assert (broken_output / delta_name).stat().st_size < len(original)
     broken = updates / "v0.0.2"
     feed.packages = {"0.0.1": output, "0.0.2": broken_output}
     feed.requests = []
@@ -100,7 +110,9 @@ def test_update(build, test_launcher, work, feed):
     close_window()
     assert second.wait(timeout=15) == 0
     assert (broken / "windows-x64.txt").is_file(), "Second release was not staged"
-    assert feed.requests[-1] == ("0.0.2", "site-audit-desktop.exe")
+    assert ("0.0.2","site-audit-desktop.exe") in feed.requests
+    assert ("0.0.2",delta_name) in feed.requests and ("0.0.2","axe.min.js") not in feed.requests
+    assert (broken / "axe.min.js").read_bytes() == axe.read_bytes()
 
     third = launch("Site Audit.exe")
     until(lambda: (broken / "startup-failed").is_file(), "Signed broken desktop did not trigger rollback")
@@ -108,6 +120,28 @@ def test_update(build, test_launcher, work, feed):
     assert third.wait(timeout=15) == 0
     events = (data / "winui.log").read_text().splitlines()
     assert events.count("activated") == 4, events
+
+    # An all-users install is read-only to the updater. Manual checks still work
+    # when background downloads are switched off.
+    managed = work / "all-users"
+    shutil.copytree(build,managed)
+    shutil.copyfile(test_launcher,managed / "Site Audit.exe")
+    (managed / "installed-mode.txt").touch()
+    managed_data = work / "managed-data"
+    managed_data.mkdir()
+    (managed_data / "settings.json").write_text(json.dumps({"desktop":{"automatic_updates":False}}))
+    env["SITE_AUDIT_DATA_DIR"] = str(managed_data)
+    feed.latest = "0.0.1"
+    before = len(feed.requests)
+    managed_process = subprocess.Popen([managed / "Site Audit.exe"],env=env)
+    close_window()
+    assert managed_process.wait(timeout=10) == 0
+    assert len(feed.requests) == before
+    subprocess.run([managed / "Site Audit.exe","--check-updates"],env=env,timeout=20,check=True)
+    staged = managed_data / "installed-updates" / "v0.0.1"
+    assert (staged / "resources.pri").read_bytes() == (managed / "resources.pri").read_bytes()
+    assert not os.path.samefile(staged / "resources.pri",managed / "resources.pri")
+    assert not (managed / "updates").exists()
 
 
 if __name__ == "__main__":

@@ -3,9 +3,52 @@
 #include <array>
 #include <sstream>
 #include <regex>
+#include <zlib.h>
 
 namespace updates {
 inline constexpr std::array names{"site-audit.exe","site-audit-desktop.exe","axe.min.js","axe-LICENSE","axe-SOURCE.txt","Microsoft.WindowsAppRuntime.Bootstrap.dll","resources.pri"};
+inline constexpr size_t maximum_bytes=64u<<20;
+
+inline string apply_delta(std::string_view old, std::string_view patch) {
+    auto bad=[] { return std::runtime_error("Invalid Windows binary update"); };
+    auto read=[&](std::string_view bytes,size_t& pos) {
+        if (pos+4>bytes.size()) throw bad();
+        std::uint32_t value=0;
+        for (unsigned shift=0;shift<32;shift+=8)
+            value|=static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[pos++]))<<shift;
+        return value;
+    };
+    if (!patch.starts_with("SAD1")) throw bad();
+    size_t cursor=4;
+    const auto size=read(patch,cursor),commands=read(patch,cursor);
+    if (!size || !commands || size>maximum_bytes || commands>maximum_bytes || patch.size()<=cursor)
+        throw bad();
+    string steps(commands,'\0');
+    uLongf expanded=commands;
+    if (uncompress(reinterpret_cast<Bytef*>(steps.data()),&expanded,
+                   reinterpret_cast<const Bytef*>(patch.data()+cursor),static_cast<uLong>(patch.size()-cursor))!=Z_OK ||
+        expanded!=commands) throw bad();
+    string result;
+    result.reserve(size);
+    for (size_t pos=0;pos<steps.size();) {
+        const auto opcode=steps[pos++];
+        if (opcode!=0 && opcode!=1) throw bad();
+        const auto offset=opcode==1?read(steps,pos):0;
+        const auto count=read(steps,pos);
+        if (!count || count>size-result.size()) throw bad();
+        if (opcode==1) {
+            if (offset>old.size() || count>old.size()-offset) throw bad();
+            result.append(old.substr(offset,count));
+        } else {
+            if (count>steps.size()-pos) throw bad();
+            result.append(steps,pos,count);
+            pos+=count;
+        }
+    }
+    if (result.size()!=size) throw bad();
+    return result;
+}
+
 struct Release {
     string version;
     std::array<unsigned,3> number{};
