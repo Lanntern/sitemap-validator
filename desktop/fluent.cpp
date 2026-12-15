@@ -1137,6 +1137,7 @@ struct Workspace {
         struct Reset { bool& value; ~Reset(){ value=false; } } reset{syncing};
         list.Items().Clear();
         visible.clear();
+        int selectedIndex=-1;
         const auto& model=engine.historyModel();
         std::vector<string> origins;
         std::map<string,std::vector<size_t>> groups;
@@ -1189,10 +1190,11 @@ struct Workspace {
                 metadata.MaxWidth(140);
                 entry.Children().Append(metadata);
                 list.Items().Append(entry);
-                if (model.selected_index()==index) list.SelectedIndex(static_cast<int>(visible.size()));
+                if (model.selected_index()==index) selectedIndex=static_cast<int>(visible.size());
                 visible.push_back(index);
             }
         }
+        list.SelectedIndex(selectedIndex);
     }
     void select() {
         auto row=engine.historyModel().selected();
@@ -1212,6 +1214,7 @@ struct Workspace {
                 picker.Items().Append(winrt::box_value(hstring(prior.time+L" UTC · "+prior.findings+L" findings")));
             }
         }
+        picker.Visibility(baselines.empty()?hidden:shown);
         picker.SelectedIndex(0);
         settingBaseline=false;
         if (!pending.valid()) loading.clear();
@@ -1324,6 +1327,7 @@ struct Workspace {
             browser.Visibility(shown);
             if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) {
                 trace("HTML report loaded");
+                trace("comparison baselines available: "+std::to_string(baselines.size()));
                 window.Title(L"Site Audit report ready");
             }
         });
@@ -1534,6 +1538,7 @@ struct Workspace {
                     throw std::runtime_error("Integrated title bar is missing");
                 if (get<c::Grid>(L"ReportHost").Visibility()!=shown)
                     throw std::runtime_error("Report surface is missing");
+                trace("testing settings and baseline selection");
                 smokeStep=1;
                 window.AppWindow().Resize({730,680});
                 openSettings();
@@ -1546,7 +1551,9 @@ struct Workspace {
                     throw std::runtime_error("Settings were not saved or existing profiles were lost");
                 showSettings(false);
                 combo(L"Baseline").SelectedIndex(1);
+                trace("baseline selected");
             } else if (smokeStep==1 && reportReady && !requestedBaseline.empty()) {
+                trace("testing comparison findings");
                 smokeStep=2;
                 probe=browser.ExecuteScriptAsync(L"!!document.querySelector('#findings')");
             } else if (smokeStep==2) {
@@ -1735,7 +1742,8 @@ struct Workspace {
             if (syncing || engine.busy()) return;
             guard([this]{
                 int index=get<c::ListView>(L"History").SelectedIndex();
-                if (index<0 || static_cast<size_t>(index)>=visible.size() || visible[index]==SIZE_MAX) return;
+                if (index<0 || static_cast<size_t>(index)>=visible.size() || visible[index]==SIZE_MAX ||
+                    engine.historyModel().selected_index()==visible[index]) return;
                 if (settingsOpen) showSettings(false);
                 engine.choose(visible[index]);
                 select();
@@ -1746,7 +1754,9 @@ struct Workspace {
             guard([this]{
                 auto index=combo(L"Baseline").SelectedIndex();
                 if (index<0 || static_cast<size_t>(index)>baselines.size()) return;
-                requestedBaseline=index?baselines[index-1]:std::wstring{};
+                auto baseline=index?baselines[index-1]:std::wstring{};
+                if (requestedBaseline==baseline) return;
+                requestedBaseline=std::move(baseline);
                 resetReport();
                 if (!pending.valid()) loading.clear();
                 notice(L"Loading comparison…");
