@@ -461,14 +461,16 @@ struct Workspace {
 struct App : x::ApplicationT<App,x::Markup::IXamlMetadataProvider> {
     x::XamlTypeInfo::XamlControlsXamlMetaDataProvider metadata;
     Workspace& shell;
-    explicit App(Workspace& workspace):shell(workspace) {
-        trace("resources");
-        Resources().MergedDictionaries().Append(c::XamlControlsResources());
-    }
+    explicit App(Workspace& workspace):shell(workspace) {}
     template<typename T> x::Markup::IXamlType GetXamlType(T const& type) { return metadata.GetXamlType(type); }
     auto GetXmlnsDefinitions() { return metadata.GetXmlnsDefinitions(); }
     void OnLaunched(x::LaunchActivatedEventArgs const&) {
-        try { shell.open(); }
+        try {
+            // XAML can query our metadata provider only after App construction.
+            trace("resources");
+            Resources().MergedDictionaries().Append(c::XamlControlsResources());
+            shell.open();
+        }
         catch (winrt::hresult_error const& e) {
             trace(std::to_string(e.code().value)+" "+to_string(e.message()));
             fwprintf(stderr,L"WinUI initialization failed: %08X %ls\n",static_cast<unsigned>(e.code().value),e.message().c_str());
