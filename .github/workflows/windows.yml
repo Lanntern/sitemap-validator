@@ -93,8 +93,25 @@ jobs:
         run: |
           $env:PATH = "$env:ProgramFiles\Git\usr\bin;$env:PATH"
           python tests/test_windows_update.py site-audit-windows build-windows/Release/desktop-test-launcher.exe
+      - name: Build and verify the all-users installer
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw macos/VERSION).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid installer version' }
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          $payload = (Resolve-Path -LiteralPath site-audit-windows).Path
+          $output = Join-Path $PWD 'site-audit-windows-installer'
+          & $compiler "/DAppVersion=$version" "/DPayloadDir=$payload" "/O$output" desktop/installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & tests/test_windows_installer.ps1 (Join-Path $output 'Site-Audit-Windows-x64-Setup.exe') $version
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: site-audit-windows-x64
           path: site-audit-windows/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: site-audit-windows-installer
+          path: site-audit-windows-installer/Site-Audit-Windows-x64-Setup.exe
           if-no-files-found: error

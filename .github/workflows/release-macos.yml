@@ -111,6 +111,10 @@ jobs:
         with:
           name: site-audit-windows-x64
           path: windows
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: site-audit-windows-installer
+          path: dist
       - name: Sign, checksum, and publish
         env:
           GH_TOKEN: ${{ github.token }}

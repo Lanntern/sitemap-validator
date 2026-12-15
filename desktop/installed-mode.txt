@@ -1,0 +1,1 @@
+This installation is maintained through Windows Setup. Get updates at https://github.com/Lanntern/sitemap-validator/releases/latest.

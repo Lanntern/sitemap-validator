@@ -128,7 +128,9 @@ Paths are relative to the Git worktree root. The checker compares an XML sitemap
 
 ## Windows desktop
 
-Download the Windows x64 ZIP from Releases when available, or the `site-audit-windows-x64` build artifact. Extract the entire folder to a writable location and open **Site Audit.exe**. The launcher starts the current version immediately and checks for updates in the background. It verifies an Ed25519 signature and the SHA-256 hash of every payload file. Only changed files are downloaded. The next launch verifies that the staged desktop can open its window. If startup fails, the launcher records the failure and tries an earlier installed version. A failed package is skipped on future launches. The launcher itself requires manual replacement. Put an empty file named `disable-updates` beside it to stop downloads. Running `site-audit-desktop.exe` directly bypasses the launcher. Local builds without a configured public key do not download updates.
+For a shared Windows installation, run **Site-Audit-Windows-x64-Setup.exe** from Releases. Setup installs for all users and requests administrator approval. Choose a destination folder and whether to add Start menu and desktop shortcuts. Run a newer Setup to upgrade the shared installation. Reports and settings stay in each user's Local AppData.
+
+For portable use, download **Site-Audit-Windows-x64.zip** from Releases, extract the full archive to a writable folder and open **Site Audit.exe**. The **site-audit-desktop.exe** and **site-audit.exe** release assets are used by the portable updater. The portable launcher checks signatures and payload hashes, downloads changed files, and tries a prior version if the update fails to start. Put an empty file named `disable-updates` beside the portable launcher to disable its update checks.
 
 The WinUI 3 workspace requires the x64 [Windows App Runtime 1.8](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads). Without it the app opens the classic controls. Set `SITE_AUDIT_CLASSIC=1` to force the classic window.
 
