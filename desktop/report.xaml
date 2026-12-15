@@ -6,6 +6,8 @@
     <StackPanel Orientation="Horizontal" Spacing="8">
       <StackPanel x:Name="ReportBadge" VerticalAlignment="Center"/>
       <ComboBox x:Name="Baseline" AutomationProperties.AutomationId="Baseline" AutomationProperties.Name="Comparison baseline" Visibility="Collapsed"/>
+      <Button x:Name="FindIssues" Content="Find issues" Style="{ThemeResource SubtleButtonStyle}"/>
+      <DropDownButton x:Name="ReportTools" Content="Report actions"/>
       <Button x:Name="Open" Content="Open in browser" Style="{ThemeResource SubtleButtonStyle}"/>
     </StackPanel>
   </ScrollViewer>

@@ -22,6 +22,7 @@
 #include <deque>
 #include <thread>
 #include "site_icon.hpp"
+#include "report_files.hpp"
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <windows.h>
@@ -106,6 +107,11 @@ struct Workspace {
     };
     std::optional<ReportView> report;
     std::future<ReportView> pending;
+    struct FileResult { std::wstring imported; string clipboard; };
+    std::future<FileResult> reportFile;
+    winrt::Windows::Foundation::IAsyncOperation<c::ContentDialogResult> dialog{nullptr};
+    std::function<void()> confirmDialog;
+    int reportZoom=100;
     std::future<bool> updateCheck;
     std::stop_source updateCancel;
     bool updateReady=false;
@@ -132,6 +138,7 @@ struct Workspace {
         for (auto& pendingIcon:activeIcons) pendingIcon.worker.request_stop();
         if (updateCheck.valid()) updateCheck.wait();
         if (pending.valid()) pending.wait();
+        if (reportFile.valid()) reportFile.wait();
         closeBrowser();
         if (webCore) FreeLibrary(webCore);
         if (webLoader) FreeLibrary(webLoader);
@@ -181,6 +188,23 @@ struct Workspace {
     template<typename F> void click(const wchar_t* name,F action) {
         button(name).Click([this,action](auto&&,auto&&){ guard(action); });
     }
+    template<typename F> void keyboard(winrt::Windows::System::VirtualKey key,F action) {
+        x::Input::KeyboardAccelerator binding;
+        binding.Key(key);
+        binding.Modifiers(winrt::Windows::System::VirtualKeyModifiers::Control);
+        binding.Invoked([this,action](auto&&,auto const& event) { event.Handled(true); guard(action); });
+        root.KeyboardAccelerators().Append(binding);
+    }
+    void findIssues() {
+        if (!reportReady) return;
+        browser.Focus(x::FocusState::Programmatic);
+        browser.CoreWebView2().ExecuteScriptAsync(L"(()=>{const e=document.getElementById('search');if(e){e.scrollIntoView({block:'center'});e.focus();e.select()}})()");
+    }
+    void zoom(int delta) {
+        reportZoom=delta?std::clamp(reportZoom+delta,75,175):100;
+        if (reportReady)
+            browser.CoreWebView2().ExecuteScriptAsync(to_hstring("document.documentElement.style.zoom='"+std::to_string(reportZoom)+"%'"));
+    }
     void applyTheme(const string& value) {
         root.RequestedTheme(value=="dark"?x::ElementTheme::Dark:value=="light"?x::ElementTheme::Light:x::ElementTheme::Default);
     }
@@ -207,10 +231,8 @@ struct Workspace {
         settingsOpen=show;
         for (auto name:{L"ScanControls",L"ScanBody"}) display(name,!show);
         display(L"SettingsHost",show);
-        get<c::Grid>(L"Side").IsHitTestVisible(!show);
-        get<c::ListView>(L"History").IsEnabled(!show && !running);
-        button(L"New").IsEnabled(!show && !running);
-        get<c::TextBox>(L"Search").IsEnabled(!show);
+        get<c::ListView>(L"History").IsEnabled(!running);
+        button(L"New").IsEnabled(!running);
         button(show?L"CloseSettings":L"OpenSettings").Focus(x::FocusState::Programmatic);
     }
     void openSettings() {
@@ -432,6 +454,168 @@ struct Workspace {
         }
         return badge;
     }
+    HWND hwnd() const { return winrt::Microsoft::UI::GetWindowFromWindowId(window.AppWindow().Id()); }
+    std::optional<fs::path> reportPicker(const wchar_t* extension=nullptr) {
+        winrt::com_ptr<IFileDialog> picker;
+        winrt::check_hresult(CoCreateInstance(extension?CLSID_FileSaveDialog:CLSID_FileOpenDialog,nullptr,
+                                               CLSCTX_INPROC_SERVER,__uuidof(IFileDialog),picker.put_void()));
+        COMDLG_FILTERSPEC types[]{{L"Site Audit reports",L"*.siteaudit;*.json"},
+                                   {L"HTML report",L"*.html"},{L"Findings CSV",L"*.csv"}};
+        if (extension) {
+            const size_t index=std::wstring_view(extension)==L"html"?1:std::wstring_view(extension)==L"csv"?2:0;
+            const COMDLG_FILTERSPEC format{types[index].pszName,index?types[index].pszSpec:L"*.siteaudit"};
+            winrt::check_hresult(picker->SetFileTypes(1,&format));
+            winrt::check_hresult(picker->SetDefaultExtension(extension));
+            winrt::check_hresult(picker->SetFileName(L"Site Audit Report"));
+        } else winrt::check_hresult(picker->SetFileTypes(1,types));
+        const auto result=picker->Show(hwnd());
+        if (result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;
+        winrt::check_hresult(result);
+        winrt::com_ptr<IShellItem> item;
+        winrt::check_hresult(picker->GetResult(item.put()));
+        PWSTR path=nullptr;
+        winrt::check_hresult(item->GetDisplayName(SIGDN_FILESYSPATH,&path));
+        std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> owned(path,CoTaskMemFree);
+        return fs::path(path);
+    }
+    void importReport(const fs::path& file) {
+        if (engine.busy() || reportFile.valid()) return;
+        auto data=engine.storage();
+        reportFile=std::async(std::launch::async,[data,file]{
+            return FileResult{report_files::import_file(data,data/"reports",file),{}};
+        });
+        notice(L"Importing report…");
+    }
+    void reportCommand(std::wstring_view command) {
+        const auto row=engine.historyModel().selected();
+        if (!row || engine.busy() || reportFile.valid()) return;
+        const auto folder=engine.storage()/"reports";
+        const auto id=row->id;
+        const auto baseline=requestedBaseline;
+        if (command==L"reveal") { openLocation((folder/row->id).c_str()); return; }
+        std::optional<fs::path> destination;
+        if (command!=L"copy") {
+            destination=reportPicker(command.data());
+            if (!destination || engine.busy() || reportFile.valid()) return;
+        }
+        reportFile=std::async(std::launch::async,[folder,id,baseline,
+                                               destination,kind=std::wstring(command)] {
+            auto payload=archive::restore(folder/id);
+            if (kind==L"siteaudit") { write_json_atomic(*destination,payload); return FileResult{}; }
+            auto report=report_from_json(std::move(payload));
+            if (!baseline.empty()) report.compare(archive::restore(folder/baseline));
+            if (kind==L"copy") return FileResult{{},agent_findings(report)};
+            auto temp=win::temporary_directory(destination->parent_path());
+            try {
+                auto source=temp/L"report";
+                if (kind==L"csv") write_csv(source,report,{});
+                else write_html(source,report);
+                if (!MoveFileExW(source.c_str(),destination->c_str(),MOVEFILE_REPLACE_EXISTING))
+                    win::fail("Cannot save the report export");
+                fs::remove(temp);
+            } catch (...) {
+                std::error_code ec;
+                fs::remove_all(temp,ec);
+                throw;
+            }
+            return FileResult{};
+        });
+        notice(command==L"copy"?L"Preparing findings…":L"Exporting report…");
+    }
+    void showDialog(const hstring& title,x::UIElement const& body,const hstring& primary,
+                    std::function<void()> action={}) {
+        if (dialog) return;
+        c::ContentDialog prompt;
+        prompt.XamlRoot(root.XamlRoot());
+        prompt.Title(winrt::box_value(title));
+        prompt.Content(body);
+        prompt.CloseButtonText(action?L"Cancel":L"Done");
+        if (action) prompt.PrimaryButtonText(primary);
+        prompt.DefaultButton(action?c::ContentDialogButton::Primary:c::ContentDialogButton::Close);
+        confirmDialog=std::move(action);
+        dialog=prompt.ShowAsync();
+    }
+    void editNote() {
+        auto row=engine.historyModel().selected();
+        if (!row || engine.busy()) return;
+        c::TextBox note;
+        note.Header(winrt::box_value(L"Note"));
+        note.Text(label(row->note));
+        note.AcceptsReturn(true);
+        note.TextWrapping(x::TextWrapping::Wrap);
+        note.MaxLength(4096);
+        note.MinHeight(100);
+        showDialog(L"Report note",note,L"Save",[this,note,id=row->id]{
+            auto path=engine.storage()/"reports"/id/"scan.json";
+            auto metadata=read_json(path);
+            metadata["note"]=to_string(note.Text());
+            write_json_atomic(path,metadata);
+            engine.refreshHistory(id);
+            historyList();
+            notice(L"Note saved.");
+        });
+    }
+    void recycleReport() {
+        auto row=engine.historyModel().selected();
+        if (!row || engine.busy() || reportFile.valid()) return;
+        showDialog(L"Move report to Recycle Bin?",text(label(row->target)),L"Move to Recycle Bin",[this,id=row->id]{
+            if (engine.busy()) return;
+            auto path=engine.storage()/"reports"/id;
+            winrt::com_ptr<IFileOperation> operation;
+            winrt::check_hresult(CoCreateInstance(CLSID_FileOperation,nullptr,CLSCTX_INPROC_SERVER,
+                                                  __uuidof(IFileOperation),operation.put_void()));
+            winrt::check_hresult(operation->SetOwnerWindow(hwnd()));
+            winrt::check_hresult(operation->SetOperationFlags(FOF_SILENT | FOF_NOERRORUI | FOF_NOCONFIRMATION | FOFX_RECYCLEONDELETE));
+            winrt::com_ptr<IShellItem> entry;
+            winrt::check_hresult(SHCreateItemFromParsingName(path.c_str(),nullptr,__uuidof(IShellItem),entry.put_void()));
+            winrt::check_hresult(operation->DeleteItem(entry.get(),nullptr));
+            winrt::check_hresult(operation->PerformOperations());
+            BOOL aborted=FALSE;
+            winrt::check_hresult(operation->GetAnyOperationsAborted(&aborted));
+            if (aborted || fs::exists(path)) throw std::runtime_error("Could not move the report to the Recycle Bin.");
+            engine.refreshHistory({});
+            historyList();
+            select();
+            notice(L"Report moved to the Recycle Bin.");
+        });
+    }
+    void showTrends() {
+        const auto row=engine.historyModel().selected();
+        if (!row) return;
+        c::StackPanel items;
+        items.Spacing(8);
+        for (const auto& scan:engine.historyModel().rows()) if (scan.target==row->target && !scan.focused) {
+            auto line=scan.time+L" UTC  ·  "+scan.findings+L" findings";
+            if (!scan.note.empty()) line+=L"  ·  "+std::wstring(label(scan.note).c_str());
+            items.Children().Append(text(hstring(line)));
+        }
+        c::ScrollViewer list;
+        list.MaxHeight(440);
+        list.Content(items);
+        showDialog(L"Scan history",list,L"");
+    }
+    void advanceReportFiles() {
+        if (dialog && dialog.Status()!=winrt::Windows::Foundation::AsyncStatus::Started) {
+            auto closed=std::exchange(dialog,nullptr);
+            auto action=std::exchange(confirmDialog,{});
+            if (closed.GetResults()==c::ContentDialogResult::Primary && action) action();
+        }
+        if (!reportFile.valid() || reportFile.wait_for(0ms)!=std::future_status::ready) return;
+        auto result=reportFile.get();
+        if (!result.imported.empty()) {
+            if (settingsOpen) showSettings(false);
+            engine.refreshHistory(result.imported);
+            get<c::TextBox>(L"Search").Text(L"");
+            historyList();
+            select();
+            notice(L"Report imported.");
+        } else if (!result.clipboard.empty()) {
+            winrt::Windows::ApplicationModel::DataTransfer::DataPackage data;
+            data.SetText(label(result.clipboard));
+            winrt::Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(data);
+            notice(L"Findings copied.");
+        } else notice(L"Report exported.");
+    }
     void advanceIcons() {
         for (auto work=activeIcons.begin();work!=activeIcons.end();) {
             if (work->result.wait_for(0ms)!=std::future_status::ready) { ++work; continue; }
@@ -492,7 +676,7 @@ struct Workspace {
             c::StackPanel item;
             item.Orientation(c::Orientation::Horizontal);
             item.Spacing(8);
-            item.Children().Append(favicon(row.target));
+            item.Children().Append(favicon(row.target,!row.imported));
             item.Children().Append(entry);
             list.Items().Append(item);
             if (model.selected_index()==i) list.SelectedIndex(static_cast<int>(visible.size()));
@@ -525,7 +709,7 @@ struct Workspace {
         display(L"ReportHost",row!=nullptr);
         auto badge=get<c::StackPanel>(L"ReportBadge");
         badge.Children().Clear();
-        if (row) badge.Children().Append(favicon(row->target));
+        if (row) badge.Children().Append(favicon(row->target,!row->imported));
         address().Text(row?label(row->target):hstring{});
         resetOptions();
         notice(row?L"Opening scan…":L"");
@@ -613,6 +797,10 @@ struct Workspace {
                 return;
             }
             reportReady=true;
+                if (reportZoom!=100) {
+                    const auto zoom=to_hstring("document.documentElement.style.zoom='"+std::to_string(reportZoom)+"%'");
+                    browser.CoreWebView2().ExecuteScriptAsync(zoom);
+                }
             reportStatus(L"");
             browser.Visibility(shown);
             if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) {
@@ -724,8 +912,8 @@ struct Workspace {
             }
         }
         if (!updateReady) return;
-        if (engine.busy()) {
-            updateStatus(L"Update ready. Waiting for the current scan to finish…",true,true);
+        if (engine.busy() || reportFile.valid() || dialog) {
+            updateStatus(L"Update ready. Waiting for the current task to finish…",true,true);
             return;
         }
         updateReady=false;
@@ -742,6 +930,7 @@ struct Workspace {
         advanceUpdate();
         if (engine.wantsExit()) { window.Close(); return; }
         advanceIcons();
+        advanceReportFiles();
         if (engine.busy()!=running) {
             busy(engine.busy());
             if (settingsOpen) showScheduleStatus();
@@ -933,16 +1122,44 @@ struct Workspace {
             updateReady=false;
             updateStatus(updateCheck.valid()?L"Cancelling update check…":L"Restart cancelled.",updateCheck.valid());
         });
-        auto check=x::Input::KeyboardAccelerator();
-        check.Key(winrt::Windows::System::VirtualKey::U);
-        check.Modifiers(winrt::Windows::System::VirtualKeyModifiers::Control);
-        check.Invoked([this](auto&&,auto const& event) { event.Handled(true); checkForUpdates(); });
-        root.KeyboardAccelerators().Append(check);
+        keyboard(winrt::Windows::System::VirtualKey::U,[this]{checkForUpdates();});
+        keyboard(winrt::Windows::System::VirtualKey::O,[this]{if (!engine.busy() && !reportFile.valid()) if (auto file=reportPicker()) importReport(*file);});
+        keyboard(winrt::Windows::System::VirtualKey::N,[this]{if (!engine.busy()) {
+            if (settingsOpen) showSettings(false);
+            engine.choose(SIZE_MAX); historyList(); select();
+        }});
+        keyboard(winrt::Windows::System::VirtualKey::F,[this]{ findIssues(); });
+        keyboard(winrt::Windows::System::VirtualKey::Add,[this]{ zoom(25); });
+        keyboard(winrt::Windows::System::VirtualKey::Subtract,[this]{ zoom(-25); });
+        keyboard(winrt::Windows::System::VirtualKey::Number0,[this]{ zoom(0); });
         click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
-        click(L"New",[this]{ engine.choose(SIZE_MAX); historyList(); select(); });
+        click(L"New",[this]{ if (settingsOpen) showSettings(false); engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });
         click(L"Save",[this]{ save(); });
         click(L"Open",[this]{ openReportInBrowser(); });
+        click(L"ImportReport",[this]{ if (!engine.busy() && !reportFile.valid()) if (auto file=reportPicker()) importReport(*file); });
+        click(L"FindIssues",[this]{findIssues();});
+        auto tools=get<c::DropDownButton>(L"ReportTools");
+        c::MenuFlyout reportMenu;
+        for (const auto& [title,command]:std::initializer_list<std::pair<const wchar_t*,const wchar_t*>>{
+                {L"Copy findings for agent",L"copy"},{L"Export Site Audit report…",L"siteaudit"},
+                {L"Export HTML…",L"html"},{L"Export CSV…",L"csv"},{L"Open report folder",L"reveal"}}) {
+            c::MenuFlyoutItem item;
+            item.Text(title);
+            item.Click([this,command](auto&&,auto&&){guard([&]{reportCommand(command);});});
+            reportMenu.Items().Append(item);
+        }
+        auto reportAction=[this,&reportMenu](const wchar_t* title,auto handler) {
+            c::MenuFlyoutItem item;
+            item.Text(title);
+            item.Click([this,handler](auto&&,auto&&){guard([this,handler]{(this->*handler)();});});
+            reportMenu.Items().Append(item);
+        };
+        reportMenu.Items().Append(c::MenuFlyoutSeparator());
+        reportAction(L"Scan history", &Workspace::showTrends);
+        reportAction(L"Edit note…", &Workspace::editNote);
+        reportAction(L"Move to Recycle Bin…", &Workspace::recycleReport);
+        tools.Flyout(reportMenu);
         address().TextChanged([this](auto&&,auto&&){ guard([this]{resetOptions();}); });
         address().KeyDown([this](auto&&,auto const& event){
             if (event.Key()==winrt::Windows::System::VirtualKey::Enter && !engine.busy()) {
@@ -956,6 +1173,7 @@ struct Workspace {
             guard([this]{
                 int index=get<c::ListView>(L"History").SelectedIndex();
                 if (index<0 || static_cast<size_t>(index)>=visible.size()) return;
+                if (settingsOpen) showSettings(false);
                 engine.choose(visible[index]);
                 select();
             });

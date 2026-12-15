@@ -21,8 +21,15 @@
         </StackPanel>
       </Button>
       <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search history" AutomationProperties.Name="Search history"/>
-      <TextBlock Grid.Row="2" Text="Recent scans" Margin="6,6,0,0" FontSize="12" FontWeight="SemiBold"
-                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+      <Grid Grid.Row="2" Margin="6,0,0,0">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <TextBlock Text="Recent scans" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <Button Grid.Column="1" x:Name="ImportReport" ToolTipService.ToolTip="Import report (Ctrl+O)"
+                AutomationProperties.Name="Import report" Style="{ThemeResource SubtleButtonStyle}">
+          <FontIcon Glyph="&#xE838;" FontSize="14"/>
+        </Button>
+      </Grid>
       <ListView Grid.Row="3" x:Name="History" SelectionMode="Single" AutomationProperties.Name="Recent scans"/>
     </Grid>
     <Grid Grid.Column="1" x:Name="Main" Padding="18,12,22,18">

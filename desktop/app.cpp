@@ -245,7 +245,8 @@ class Window final : public desktop::Shell {
                 values.push_back({folder.path().filename().wstring(), meta["target"].asString(),
                                   win::wide(meta["created"].asString()), std::to_wstring(meta["findings"].asUInt()),
                                   meta["started_ticks"].isUInt64() ? meta["started_ticks"].asUInt64() : 0,
-                                  meta["retest"].isString()});
+                                  meta["retest"].isString(), meta.get("note","").asString(),
+                                  meta.get("imported",false).asBool()});
             } catch (const std::exception&) {
                 // Incomplete or unreadable directories cannot become history rows.
             }
@@ -600,6 +601,7 @@ class Window final : public desktop::Shell {
 public:
     const History& historyModel() const override { return scans; }
     void choose(size_t i) override { scans.select(i); notice.clear(); }
+    void refreshHistory(const std::wstring& key) override { load_history(key); }
     bool busy() const override { return !idle(); }
     std::wstring statusText() const override { return notice; }
     fs::path storage() const override { return data; }

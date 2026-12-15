@@ -897,6 +897,30 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(response.returncode, 2)
             self.assertEqual(json.loads(saved.read_text(encoding="utf-8"))["schema_version"], 1)
 
+    def test_report_summarizes_console_messages_and_rounds_timings(self):
+        report = self.audit("--sitemap-only", target="/discovery.xml")
+        message = ("Applying inline style violates the following Content Security Policy directive "
+                   + "'style-src " + "'sha384-fixture' " * 22 + "'. The action has been blocked.")
+        report["findings"].append({
+            "severity": "error", "code": "browser.console_error", "url": report["target"],
+            "message": message,
+            "evidence": {"LayoutDuration_ms": 0.23500000000000082, "TaskDuration_ms": 31.772000000000023},
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "report.json"
+            html = Path(tmp) / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([BINARY, "report", saved, "--html", html], capture_output=True, check=True, timeout=15)
+            rendered = html.read_text(encoding="utf-8")
+            self.assertIn("Content Security Policy blocked an inline style", rendered)
+            summary = rendered.split("id=review-first", 1)[1].split("</section>", 1)[0]
+            self.assertNotIn("sha384-fixture", summary)
+            self.assertIn("sha384-fixture", rendered)
+            self.assertIn("0.24 ms", rendered)
+            self.assertIn("31.77 ms", rendered)
+            self.assertNotIn("31.772000000000023", rendered)
+            self.assertIn("finding-actions", rendered)
+
     def test_clean_report_has_no_empty_findings_filters(self):
         report = self.audit("--sitemap-only", target="/discovery.xml")
         report["findings"] = []

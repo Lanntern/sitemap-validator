@@ -11,6 +11,7 @@ namespace desktop {
 struct Shell {
     virtual const History& historyModel() const = 0;
     virtual void choose(size_t) = 0;
+    virtual void refreshHistory(const std::wstring&) = 0;
     virtual bool busy() const = 0;
     virtual std::wstring statusText() const = 0;
     virtual Value progress() = 0;
