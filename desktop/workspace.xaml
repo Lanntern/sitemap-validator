@@ -21,13 +21,37 @@
         </StackPanel>
       </Button>
       <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search history" AutomationProperties.Name="Search history"/>
-      <TextBlock Grid.Row="2" Text="Recent scans" Margin="6,6,0,0" FontSize="12" FontWeight="SemiBold"
-                 Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+      <StackPanel Grid.Row="2" Spacing="8">
+       <ComboBox x:Name="SavedSites" Visibility="Collapsed" HorizontalAlignment="Stretch"
+                 PlaceholderText="Saved sites" AutomationProperties.Name="Saved sites"/>
+       <Grid Margin="6,0,0,0">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <TextBlock Text="Recent scans" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <Button Grid.Column="1" x:Name="ImportReport" ToolTipService.ToolTip="Import report (Ctrl+O)"
+                AutomationProperties.Name="Import report" Style="{ThemeResource SubtleButtonStyle}">
+          <FontIcon Glyph="&#xE838;" FontSize="14"/>
+        </Button>
+       </Grid>
+      </StackPanel>
       <ListView Grid.Row="3" x:Name="History" SelectionMode="Single" AutomationProperties.Name="Recent scans"/>
     </Grid>
     <Grid Grid.Column="1" x:Name="Main" Padding="18,12,22,18">
-      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-      <Border x:Name="ScanControls" CornerRadius="12" Padding="12" Margin="0,0,0,12"
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+      <Border x:Name="UpdateBanner" Visibility="Collapsed" CornerRadius="8" Padding="12,8" Margin="0,0,0,8"
+              BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+              Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+        <Grid ColumnSpacing="10">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <FontIcon Glyph="&#xE895;" FontSize="16" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="1" Spacing="6" VerticalAlignment="Center">
+            <TextBlock x:Name="UpdateStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <ProgressBar x:Name="UpdateProgress" IsIndeterminate="True"/>
+          </StackPanel>
+          <Button Grid.Column="2" x:Name="CancelUpdate" Content="Cancel" Style="{ThemeResource SubtleButtonStyle}"/>
+        </Grid>
+      </Border>
+      <Border Grid.Row="1" x:Name="ScanControls" CornerRadius="12" Padding="12" Margin="0,0,0,12"
               BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
               Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
         <StackPanel Spacing="8">
@@ -53,8 +77,12 @@
               <ComboBox x:Name="Frequency" SelectedIndex="0" MinWidth="118" AutomationProperties.Name="Schedule">
                 <ComboBoxItem Content="Schedule off"/><ComboBoxItem Content="Daily"/><ComboBoxItem Content="Weekly"/>
               </ComboBox>
-              <Button x:Name="Save" Content="Save for site" Style="{ThemeResource SubtleButtonStyle}"
-                      ToolTipService.ToolTip="Save this profile and schedule for the entered URL"/>
+              <Button x:Name="EditScanOptions" Content="Scan options" Style="{ThemeResource SubtleButtonStyle}"/>
+              <Button x:Name="Save" Content="Save site" Style="{ThemeResource SubtleButtonStyle}"/>
+              <Button x:Name="RemoveSavedSite" ToolTipService.ToolTip="Remove saved site"
+                      AutomationProperties.Name="Remove saved site" Style="{ThemeResource SubtleButtonStyle}">
+                <FontIcon Glyph="&#xE74D;" FontSize="14"/>
+              </Button>
             </StackPanel>
           </ScrollViewer>
           <TextBlock x:Name="ScheduleStatus" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
@@ -67,7 +95,7 @@
           </StackPanel>
         </StackPanel>
       </Border>
-      <Grid Grid.Row="1" x:Name="ScanBody">
+      <Grid Grid.Row="2" x:Name="ScanBody">
         <StackPanel x:Name="Start" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6,32,12,0" Spacing="9" MaxWidth="440">
           <FontIcon Glyph="&#xE721;" FontSize="23" HorizontalAlignment="Left" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
           <TextBlock Text="Scan a website" FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap"/>
@@ -75,7 +103,7 @@
         </StackPanel>
         <Grid x:Name="ReportHost" Visibility="Collapsed"/>
       </Grid>
-      <Grid Grid.RowSpan="2" x:Name="SettingsHost" Visibility="Collapsed"/>
+      <Grid Grid.Row="1" Grid.RowSpan="2" x:Name="SettingsHost" Visibility="Collapsed"/>
     </Grid>
   </Grid>
 </Grid>

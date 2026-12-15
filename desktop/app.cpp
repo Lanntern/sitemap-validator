@@ -5,6 +5,10 @@
 #include "archive.hpp"
 #include "profiles.hpp"
 #include "win_process.hpp"
+#include "update_client.hpp"
+#include "update_paths.hpp"
+#include "task_dialog.hpp"
+#include "credentials.hpp"
 
 #include <commctrl.h>
 #include <curl/curl.h>
@@ -55,7 +59,9 @@ std::optional<fs::path> find_browser() {
         auto count = GetEnvironmentVariableW(variable, value.data(), static_cast<DWORD>(value.size()));
         if (!count || count >= value.size()) continue;
         value.resize(count);
-        for (const auto* subpath : {L"Google\\Chrome\\Application\\chrome.exe", L"Microsoft\\Edge\\Application\\msedge.exe"}) {
+        for (const auto* subpath : {L"Google\\Chrome for Testing\\Application\\chrome.exe",L"Google\\Chrome\\Application\\chrome.exe",
+                 L"Microsoft\\Edge\\Application\\msedge.exe",L"BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+                 L"Chromium\\Application\\chrome.exe",L"Vivaldi\\Application\\vivaldi.exe"}) {
             auto path = fs::path(value) / subpath;
             std::error_code error;
             if (fs::is_regular_file(path, error)) return path;
@@ -130,6 +136,7 @@ struct Running {
     win::Handle lock;
     bool focused;
     bool recoverable;
+    Value options;
 };
 struct Stopping {
     Running scan;
@@ -146,6 +153,7 @@ class Window final : public desktop::Shell {
     win::Handle readyEvent;
     std::wstring address;
     int mode = 0;
+    Value interactiveOptions;
     std::uintmax_t offset = 0;
     Value lastProgress;
     HWND window = nullptr;
@@ -242,7 +250,8 @@ class Window final : public desktop::Shell {
                 values.push_back({folder.path().filename().wstring(), meta["target"].asString(),
                                   win::wide(meta["created"].asString()), std::to_wstring(meta["findings"].asUInt()),
                                   meta["started_ticks"].isUInt64() ? meta["started_ticks"].asUInt64() : 0,
-                                  meta["retest"].isString()});
+                                  meta["retest"].isString(), meta.get("note","").asString(),
+                                  meta.get("imported",false).asBool()});
             } catch (const std::exception&) {
                 // Incomplete or unreadable directories cannot become history rows.
             }
@@ -376,7 +385,7 @@ class Window final : public desktop::Shell {
         const auto& path = directory.get();
         std::vector<std::wstring> args{(executable_directory() / L"site-audit.exe").wstring(),
             win::wide(target->absolute), L"--json", (path / L"report.json").wstring(),
-            L"--cache-dir", (data / L"cache").wstring(), L"--diagnose"};
+            L"--cache-dir", (data / L"cache").wstring()};
         if (!rule.empty()) {
             args.insert(args.end(),{L"--retest",win::wide(rule)});
             if (!routes.empty()) {
@@ -385,7 +394,10 @@ class Window final : public desktop::Shell {
             }
         }
         const auto config=profiles::settings(data);
-        auto opts=profiles::options(config,target->absolute);
+        auto opts=scheduled.empty() && modern && interactiveOptions.isObject()
+            ? std::exchange(interactiveOptions,Value{}) : profiles::options(config,target->absolute);
+        if (!rule.empty()) opts.removeMember("focused_rule");
+        if (opts.get("diagnostics",true).asBool()) args.push_back(L"--diagnose");
         if (!headless) {
             args.push_back(L"--progress");
             offset=0;
@@ -397,8 +409,9 @@ class Window final : public desktop::Shell {
                 opts["experiments"]=mode==5;
             }
         }
-        const bool useBrowser=opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool() ||
-            opts["browser"].asBool() || (!modern && scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
+        const bool useBrowser=profiles::wants_browser(opts) ||
+            (!profiles::policy_only(opts) && !modern && scheduled.empty() &&
+             SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
         auto selectedBrowser=chromium;
         if (useBrowser) {
             const auto browserPath=config["desktop"].get("browser_path","").asString();
@@ -424,12 +437,30 @@ class Window final : public desktop::Shell {
             checkpoint["preset"]=modern?mode:
                 (SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED?2:0);
             checkpoint["rule"]=rule;
+            checkpoint["options"]=opts;
             for (const auto& route:routes) checkpoint["routes"].append(route);
             write_json_atomic(data/"interrupted-scan.json",checkpoint);
         }
-        auto worker=win::Process::launch(args,input_stream,output_stream,output_stream);
+        struct ScanSecrets {
+            std::vector<std::pair<std::wstring,std::wstring>> values;
+            ~ScanSecrets() {
+                for (auto& entry:values) SecureZeroMemory(entry.second.data(),entry.second.size()*sizeof(wchar_t));
+            }
+        } secrets;
+        auto credential=[&](const credentials::Secret& secret,bool required) {
+            auto value=credentials::read(secret);
+            if (!value.empty()) secrets.values.emplace_back(secret.environment,std::move(value));
+            else if (required) throw std::runtime_error("Add the Search Console token in Settings before running this scan.");
+        };
+        if (!profiles::policy_only(opts)) {
+            if (!opts.get("gsc_property","").asString().empty()) credential(credentials::search_console,true);
+            if (!opts.get("pagespeed","").asString().empty()) credential(credentials::page_speed,false);
+            if (useBrowser && opts.get("deep",false).asBool() && opts.get("crux",false).asBool())
+                credential(credentials::crux,false);
+        }
+        auto worker=win::Process::launch(args,input_stream,output_stream,output_stream,{},secrets.values);
         auto job = Running{std::move(directory),std::move(worker),now_utc(),std::move(scheduled),std::move(lock),
-                           !rule.empty(),recoverable};
+                           !rule.empty() || !opts.get("focused_rule","").asString().empty(),recoverable,std::move(opts)};
         if (!headless && !SetTimer(window, poll_scan, 100, nullptr)) win::fail("Cannot monitor the scan");
         state.emplace<Running>(std::move(job));
         if (!headless) refresh_controls();
@@ -474,6 +505,9 @@ class Window final : public desktop::Shell {
                 metadata["started_ticks"] = static_cast<Json::UInt64>(current.started.ticks);
                 metadata["target"] = report["target"];
                 metadata["findings"] = report["findings"].size();
+                metadata["options"]=current.options;
+                metadata["summary"]=report["summary"];
+                metadata["coverage_complete"]=report["coverage_complete"];
                 if (current.focused) metadata["retest"]=report["diagnostics"]["retest_status"];
                 fs::path prior;
                 for (auto& row:scans.rows()) if (row.target==metadata["target"].asString()) {
@@ -516,6 +550,8 @@ class Window final : public desktop::Shell {
                 auto site=parse_url(current.scheduled);
                 notify(notice+(site?L" — "+win::wide(site->origin):std::wstring{}),reportKey);
             }
+        } else if (!stopped && !reportKey.empty() && visibleWindow && GetForegroundWindow()!=visibleWindow) {
+            notify(L"Scan complete · "+notice,reportKey);
         }
         const bool close_window = stopped && stopped->close_window;
         state.emplace<Idle>();
@@ -597,12 +633,15 @@ class Window final : public desktop::Shell {
 public:
     const History& historyModel() const override { return scans; }
     void choose(size_t i) override { scans.select(i); notice.clear(); }
+    void refreshHistory(const std::wstring& key) override { load_history(key); }
     bool busy() const override { return !idle(); }
     std::wstring statusText() const override { return notice; }
     fs::path storage() const override { return data; }
-    void begin(string text,int preset) override {
+    fs::path installLocation() const override { return system_ui::launch_path(executable_directory()).parent_path(); }
+    void begin(string text,int preset,Value options={}) override {
         address=win::wide(text);
         mode=preset;
+        interactiveOptions=std::move(options);
         notice.clear();
         start();
     }
@@ -658,6 +697,7 @@ public:
             throw std::runtime_error("The interrupted scan has an invalid target.");
         address=win::wide(parsed->absolute);
         mode=std::clamp(checkpoint["preset"].asInt(),0,5);
+        if (modern && checkpoint["options"].isObject()) interactiveOptions=checkpoint["options"];
         if (!modern) {
             SetWindowTextW(control(url),address.c_str());
             SendMessageW(control(browser),BM_SETCHECK,mode>=2?BST_CHECKED:BST_UNCHECKED,0);
@@ -769,19 +809,32 @@ public:
         if (readyEvent) SetEvent(readyEvent.get());
     }
 
-    void checkForUpdates() override {
+    std::future<bool> checkForUpdates(std::stop_token cancel) override {
         auto directory=executable_directory();
         auto launcher=system_ui::launch_path(directory);
         if (launcher.filename()!=L"Site Audit.exe") throw std::runtime_error("This build has no update launcher.");
-        std::wstring argument=L"--check-updates";
-        const auto parent=directory.parent_path().filename();
-        if (parent==L"updates" || parent==L"installed-updates") {
-            auto version=directory.filename().wstring();
-            if (version.starts_with(L'v')) argument+=L"="+version.substr(1);
-        }
-        if (reinterpret_cast<INT_PTR>(ShellExecuteW(visibleWindow,L"open",launcher.c_str(),
+        if (!*SITE_AUDIT_KEY) throw std::runtime_error("This build has no signed update channel.");
+        auto root=launcher.parent_path();
+        const bool sharedInstallation=fs::exists(root/"installed-mode.txt");
+        if (sharedInstallation && !updates::may_use_installed_overlay())
+            throw std::runtime_error("Open Site Audit without administrator elevation to check for updates.");
+        auto cache=sharedInstallation?updates::user_data()/"installed-updates":root/"updates";
+        return std::async(std::launch::async,[directory,cache,sharedInstallation,cancel] {
+            fs::create_directories(cache);
+            return updates::stage(cache,directory,updates::number(SITE_AUDIT_VERSION),sharedInstallation,cancel);
+        });
+    }
+
+    void restartAfterUpdate() override {
+        if (!idle()) return;
+        auto launcher=system_ui::launch_path(executable_directory());
+        auto report=scans.selected();
+        auto argument=report?L"site-audit://report/"+report->id:std::wstring(L"--new");
+        if (launcher.filename()!=L"Site Audit.exe" ||
+            reinterpret_cast<INT_PTR>(ShellExecuteW(visibleWindow,L"open",launcher.c_str(),
                          argument.c_str(),launcher.parent_path().c_str(),SW_SHOWNORMAL))<=32)
-            throw std::runtime_error("Cannot open the update launcher.");
+            throw std::runtime_error("Could not restart Site Audit. Use Check for updates to try again.");
+        exitRequested=true;
     }
 
     void configureSchedules(bool enabled) override {
@@ -1038,7 +1091,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arguments,int) {
         return scheduled?window.runScheduled():window.run(instance,std::move(action));
     } catch (const std::exception& error) {
         if (scheduled || !command.empty()) OutputDebugStringA(error.what());
-        else MessageBoxA(nullptr,error.what(),"Site Audit",MB_OK|MB_ICONERROR);
+        else task_dialog(nullptr,L"Unable to start Site Audit",win::wide(error.what()).c_str(),TD_ERROR_ICON);
         return 2;
     }
 }
