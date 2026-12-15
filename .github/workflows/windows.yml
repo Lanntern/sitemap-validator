@@ -67,6 +67,18 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Runtime installer: $($process.ExitCode)" }
           "SITE_AUDIT_TEST_WINUI=1" >> $env:GITHUB_ENV
           "SITE_AUDIT_UI_SMOKE=1" >> $env:GITHUB_ENV
+      - name: Ensure Edge WebView2 Runtime is present for report tests
+        shell: pwsh
+        run: |
+          $client = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $keys = "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\$client", "HKCU:\Software\Microsoft\EdgeUpdate\Clients\$client"
+          if ($keys | Where-Object { (Get-ItemPropertyValue -Path $_ -Name pv -ErrorAction SilentlyContinue) -match '^[1-9]\d*\.' }) { exit 0 }
+          $file = "$env:RUNNER_TEMP/webview2.exe"
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $file
+          $signature = Get-AuthenticodeSignature $file
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') { throw 'Unexpected WebView2 installer' }
+          $process = Start-Process $file -ArgumentList '/silent', '/install' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "WebView2 Runtime installer: $($process.ExitCode)" }
       - name: Test native build and window
         id: native_tests
         shell: pwsh

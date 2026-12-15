@@ -173,4 +173,5 @@ Value audit_quality(const Options& options, const Url& url, const Value& rendere
                     const Value& axe, Report& report);
 string agent_findings(const Report& report);
 void write_agent_findings(const std::filesystem::path& path, const Report& report);
-void write_html(const std::filesystem::path& path, const Report& report);
+using ReportRetests = std::vector<std::pair<string,std::set<string>>>;
+void write_html(const std::filesystem::path& path, const Report& report, ReportRetests* retests = nullptr);

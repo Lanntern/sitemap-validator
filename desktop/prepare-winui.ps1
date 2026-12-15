@@ -12,6 +12,13 @@ $bootstrap = Get-ChildItem "$root/packages" -Recurse -Filter 'Microsoft.WindowsA
     Where-Object { $_.FullName -match '[/\\](win10-x64|win-x64|x64)[/\\]' } | Select-Object -First 1
 if (!$bootstrap) { throw 'Missing x64 bootstrap library' }
 Copy-Item $bootstrap.FullName $root -Force
+$webViewPackage = "$root/packages/Microsoft.Web.WebView2"
+$webViewLoader = "$webViewPackage/build/native/x64/WebView2Loader.dll"
+$webViewCore = "$webViewPackage/runtimes/win-x64/native_uap/Microsoft.Web.WebView2.Core.dll"
+foreach ($library in @($webViewLoader, $webViewCore)) {
+    if (!(Test-Path -LiteralPath $library -PathType Leaf)) { throw "Missing x64 WebView2 component: $library" }
+    Copy-Item -LiteralPath $library -Destination $root -Force
+}
 $tool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\cppwinrt.exe" |
     Sort-Object FullName -Descending | Select-Object -First 1
 if (!$tool) { throw 'Install Windows SDK C++/WinRT tools' }

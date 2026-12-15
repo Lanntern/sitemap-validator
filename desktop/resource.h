@@ -1,2 +1,4 @@
 #pragma once
 #define IDI_SITE_AUDIT 101
+#define IDR_WEBVIEW2_LOADER 102
+#define IDR_WEBVIEW2_CORE 103
