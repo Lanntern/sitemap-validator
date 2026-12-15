@@ -27,7 +27,21 @@ $entries = Wait-For {
         [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
             [System.Windows.Automation.ControlType]::ListItem))
-    if ($matches.Count -gt 1) { $matches[1] }
+    if ($matches.Count -gt 1) {
+        $matches[1]
+    } else {
+        $desktop = [System.Windows.Automation.AutomationElement]::RootElement
+        $process = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::ProcessIdProperty, $root.Current.ProcessId)
+        foreach ($surface in $desktop.FindAll([System.Windows.Automation.TreeScope]::Children, $process)) {
+            foreach ($entry in $surface.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                [System.Windows.Automation.PropertyCondition]::new(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::ListItem))) {
+                if ($entry.Current.Name -match 'UTC .* findings$') { return $entry }
+            }
+        }
+    }
 } 'No earlier scan appeared in the baseline picker'
 $entries.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
 Wait-For { (Find-Control 'Changes').Current.Name -match 'fixed.*unverified' } 'Comparison did not render' | Out-Null

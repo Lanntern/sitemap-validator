@@ -5,7 +5,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from test_desktop_windows import find_window, post, until
 
@@ -20,7 +22,29 @@ MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g
 PUBLIC_KEY = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
 
 
-def test_update(build, test_launcher, work):
+class UpdateFeed(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        route, name = self.path.rsplit("/", 1)
+        version = self.server.latest if route == "/latest/download" else route.removeprefix("/download/v")
+        if version not in self.server.packages or Path(name).name != name or not name:
+            self.send_error(404)
+            return
+        path = self.server.packages[version] / name
+        if not path.is_file():
+            self.send_error(404)
+            return
+        self.server.requests.append((version, name))
+        self.send_response(200)
+        self.send_header("Content-Length", str(path.stat().st_size))
+        self.end_headers()
+        with path.open("rb") as stream:
+            shutil.copyfileobj(stream, self.wfile)
+
+
+def test_update(build, test_launcher, work, feed):
     os.environ.update(SPARKLE_PRIVATE_KEY=KEY, SITE_AUDIT_SPARKLE_PUBLIC_KEY=PUBLIC_KEY)
     extracted = work / "installed"
     output = work / "package"
@@ -49,26 +73,49 @@ def test_update(build, test_launcher, work):
 
     shutil.copyfile(test_launcher, extracted / "Site Audit.exe")
     updates = extracted / "updates"
-    updates.mkdir()
+    (extracted / "disable-updates").unlink()
+    env["SITE_AUDIT_UPDATE_TEST_PORT"] = str(feed.server_port)
     healthy = updates / "v0.0.1"
-    output.rename(healthy)
     broken_source = work / "broken-source"
     shutil.copytree(build, broken_source)
     shutil.copyfile(broken_source / "site-audit.exe", broken_source / "site-audit-desktop.exe")
+    broken_output = work / "bad-package"
+    broken_output.mkdir()
+    package(broken_source, broken_output, "0.0.2")
     broken = updates / "v0.0.2"
-    broken.mkdir()
-    package(broken_source, broken, "0.0.2")
+    feed.packages = {"0.0.1": output, "0.0.2": broken_output}
+    feed.requests = []
+    feed.latest = "0.0.1"
 
     first = launch("Site Audit.exe")
-    until(lambda: (broken / "startup-failed").is_file(), "Signed broken desktop did not trigger rollback")
+    close_window()
+    assert first.wait(timeout=15) == 0
+    assert (healthy / "resources.pri").is_file(), "Signed release was not staged"
+    assert not (healthy / "startup-ok").exists(), "A staged release started in the same launch"
+    assert len(feed.requests) == 2, "Unchanged payload files should be reused"
+
+    feed.latest = "0.0.2"
+    second = launch("Site Audit.exe")
     until(lambda: (healthy / "startup-ok").is_file(), "Earlier signed version did not start")
     close_window()
-    assert first.wait(timeout=10) == 0
-    second = launch("Site Audit.exe")
+    assert second.wait(timeout=15) == 0
+    assert (broken / "windows-x64.txt").is_file(), "Second release was not staged"
+    assert feed.requests[-1] == ("0.0.2", "site-audit-desktop.exe")
+
+    third = launch("Site Audit.exe")
+    until(lambda: (broken / "startup-failed").is_file(), "Signed broken desktop did not trigger rollback")
     close_window()
-    assert second.wait(timeout=10) == 0
+    assert third.wait(timeout=15) == 0
+    events = (data / "winui.log").read_text().splitlines()
+    assert events.count("activated") == 4, events
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as folder:
-        test_update(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(folder))
+    with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(("127.0.0.1", 0), UpdateFeed) as feed:
+        worker = threading.Thread(target=feed.serve_forever)
+        worker.start()
+        try:
+            test_update(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(folder), feed)
+        finally:
+            feed.shutdown()
+            worker.join()

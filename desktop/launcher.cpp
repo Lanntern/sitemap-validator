@@ -18,9 +18,21 @@ string download(const string& path) {
     string result;
     std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> curl(curl_easy_init(),curl_easy_cleanup);
     auto h=curl.get();
-    auto address=root+path;
+    string address=root+path;
+#ifdef SITE_AUDIT_UPDATE_TEST
+    char port[8]{};
+    auto length=GetEnvironmentVariableA("SITE_AUDIT_UPDATE_TEST_PORT",port,sizeof port);
+    if (length && length<sizeof port && string(port).find_first_not_of("0123456789")==string::npos)
+        address=string("http://127.0.0.1:")+port+"/"+path;
+#endif
     if (!h || curl_easy_setopt(h,CURLOPT_URL,address.c_str()) ||
-        curl_easy_setopt(h,CURLOPT_FOLLOWLOCATION,1L) || curl_easy_setopt(h,CURLOPT_MAXREDIRS,4L) ||
+        curl_easy_setopt(h,CURLOPT_PROTOCOLS_STR,
+#ifdef SITE_AUDIT_UPDATE_TEST
+                        "http,https"
+#else
+                        "https"
+#endif
+                        ) || curl_easy_setopt(h,CURLOPT_FOLLOWLOCATION,1L) || curl_easy_setopt(h,CURLOPT_MAXREDIRS,4L) ||
         curl_easy_setopt(h,CURLOPT_REDIR_PROTOCOLS_STR,"https") || curl_easy_setopt(h,CURLOPT_FAILONERROR,1L) ||
         curl_easy_setopt(h,CURLOPT_TIMEOUT,60L) || curl_easy_setopt(h,CURLOPT_CONNECTTIMEOUT,8L) ||
         curl_easy_setopt(h,CURLOPT_WRITEFUNCTION,receive) || curl_easy_setopt(h,CURLOPT_WRITEDATA,&result) ||

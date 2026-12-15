@@ -590,7 +590,8 @@ public:
         auto installation=executable_directory();
         if (installation.parent_path().filename()==L"updates") installation=installation.parent_path().parent_path();
         auto launcher=installation/L"Site Audit.exe";
-        if (!fs::is_regular_file(launcher)) throw std::runtime_error("Install the portable package to enable background scans.");
+        if (enabled && !fs::is_regular_file(launcher))
+            throw std::runtime_error("Install the portable package to enable background scans.");
         wchar_t system[MAX_PATH]{};
         auto length=GetSystemDirectoryW(system,MAX_PATH);
         if (!length || length>=MAX_PATH) win::fail("Cannot find Task Scheduler");
@@ -605,7 +606,7 @@ public:
         }
         auto command=win::quote(launcher.wstring())+L" --scheduled";
         if (win::Process::launch({executable,L"/Create",L"/F",L"/TN",name,L"/SC",L"MINUTE",
-                                 L"/MO",L"15",L"/IT",L"/TR",command},stream,stream,stream).wait()!=0)
+                                 L"/MO",L"15",L"/IT",L"/RL",L"LIMITED",L"/TR",command},stream,stream,stream).wait()!=0)
             throw std::runtime_error("Could not register the background scan in Windows Task Scheduler.");
     }
 

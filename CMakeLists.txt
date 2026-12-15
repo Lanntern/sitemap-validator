@@ -91,7 +91,7 @@ if(BUILD_TESTING)
             # RFC 8032 test vector. This launcher is only used for the package smoke test.
             add_executable(desktop-test-launcher WIN32 desktop/launcher.cpp)
             target_link_libraries(desktop-test-launcher PRIVATE desktop_support)
-            target_compile_definitions(desktop-test-launcher PRIVATE SITE_AUDIT_VERSION="0.0.0"
+            target_compile_definitions(desktop-test-launcher PRIVATE SITE_AUDIT_UPDATE_TEST SITE_AUDIT_VERSION="0.0.0"
                 SITE_AUDIT_KEY="11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
         endif()
         add_executable(desktop-backend desktop/backend_test.cpp)
