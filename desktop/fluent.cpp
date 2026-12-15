@@ -73,6 +73,7 @@ struct Workspace {
     Shell& engine;
     x::Window window{nullptr};
     x::FrameworkElement root{nullptr};
+    x::FrameworkElement settings{nullptr};
     x::DispatcherTimer timer{nullptr};
     std::vector<size_t> visible;
     std::vector<string> topics;
@@ -91,7 +92,11 @@ struct Workspace {
 #endif
     std::chrono::steady_clock::time_point started;
     explicit Workspace(Shell& controller):engine(controller){}
-    template<typename T> T get(const wchar_t* name) const { return root.FindName(name).as<T>(); }
+    template<typename T> T get(const wchar_t* name) const {
+        auto element=root.FindName(name);
+        if (!element && settings) element=settings.FindName(name);
+        return element.as<T>();
+    }
     c::TextBox address() const { return get<c::TextBox>(L"Address"); }
     c::ComboBox combo(const wchar_t* name) const { return get<c::ComboBox>(name); }
     c::Button button(const wchar_t* name) const { return get<c::Button>(name); }
@@ -122,7 +127,7 @@ struct Workspace {
     void showSettings(bool show) {
         settingsOpen=show;
         for (auto name:{L"ScanToolbar",L"ScanOptions",L"ScanBody"}) display(name,!show);
-        display(L"SettingsPanel",show);
+        display(L"SettingsHost",show);
         get<c::Grid>(L"Side").IsHitTestVisible(!show);
         get<c::ListView>(L"History").IsEnabled(!show && !running);
         button(L"New").IsEnabled(!show && !running);
@@ -623,6 +628,8 @@ struct Workspace {
         trace("XAML");
         root=x::Markup::XamlReader::Load(workspace_xaml).as<x::FrameworkElement>();
         trace("content");
+        settings=x::Markup::XamlReader::Load(settings_xaml).as<x::FrameworkElement>();
+        get<c::Grid>(L"SettingsHost").Children().Append(settings);
         window.Content(root);
         guard([this]{
             const auto config=profiles::settings(engine.storage());

@@ -91,31 +91,7 @@
           </StackPanel>
         </ScrollViewer>
       </Grid>
-      <ScrollViewer Grid.RowSpan="3" x:Name="SettingsPanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
-        <StackPanel Spacing="16" MaxWidth="680" HorizontalAlignment="Left" Padding="0,6,16,24">
-          <Button x:Name="CloseSettings" Content="Back to audit" />
-          <TextBlock Text="Settings" FontSize="28" FontWeight="SemiBold"/>
-          <ComboBox x:Name="Theme" Header="App theme" AutomationProperties.Name="App theme">
-            <ComboBoxItem Content="Use Windows setting"/><ComboBoxItem Content="Light"/><ComboBoxItem Content="Dark"/>
-          </ComboBox>
-          <TextBlock Text="Browser" FontSize="20" FontWeight="SemiBold"/>
-          <TextBox x:Name="BrowserPath" Header="Chromium browser executable" PlaceholderText="Detect Chrome or Edge automatically"
-                   AutomationProperties.Name="Chromium browser executable"/>
-          <Button x:Name="BrowseBrowser" Content="Browse for browser"/>
-          <TextBlock Text="Scan defaults" FontSize="20" FontWeight="SemiBold"/>
-          <ToggleSwitch x:Name="DefaultBrowser" Header="Enable browser checks by default"/>
-          <NumberBox x:Name="DefaultMaxPages" Header="Maximum URL checks" Minimum="0" Maximum="100000" SpinButtonPlacementMode="Inline"/>
-          <NumberBox x:Name="DefaultBrowserJobs" Header="Browser workers" Minimum="1" Maximum="4" SpinButtonPlacementMode="Inline"/>
-          <NumberBox x:Name="DefaultQualityPages" Header="Pages for strict checks" Minimum="1" Maximum="20" SpinButtonPlacementMode="Inline"/>
-          <ToggleSwitch x:Name="ScheduledAlerts" Header="Notify about scheduled scans while the app is open"/>
-          <StackPanel Orientation="Horizontal" Spacing="8">
-            <Button x:Name="ReportsFolder" Content="Open reports folder"/>
-            <Button x:Name="ReleasePage" Content="Check for updates"/>
-          </StackPanel>
-          <Button x:Name="SaveSettings" Content="Save settings" Style="{ThemeResource AccentButtonStyle}"/>
-          <TextBlock x:Name="SettingsStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-        </StackPanel>
-      </ScrollViewer>
+      <Grid Grid.RowSpan="3" x:Name="SettingsHost" Visibility="Collapsed"/>
     </Grid>
   </Border>
 </Grid>

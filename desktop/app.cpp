@@ -383,9 +383,9 @@ class Window final : public desktop::Shell {
             opts["browser"].asBool() || (!modern && scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
         auto selectedBrowser=chromium;
         if (useBrowser) {
-            const auto path=config["desktop"].get("browser_path","").asString();
-            if (!path.empty()) {
-                auto selected=fs::path(win::wide(path));
+            const auto browserPath=config["desktop"].get("browser_path","").asString();
+            if (!browserPath.empty()) {
+                auto selected=fs::path(win::wide(browserPath));
                 if (!selected.is_absolute() || !fs::is_regular_file(selected))
                     throw std::runtime_error("The Chromium browser selected in Settings is unavailable.");
                 selectedBrowser=std::move(selected);
