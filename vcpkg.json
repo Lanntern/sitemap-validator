@@ -1,5 +1,6 @@
 {
   "name": "site-audit",
   "version-string": "0.1.0",
-  "dependencies": ["curl", "expat", "jsoncpp", "zlib"]
+  "dependencies": ["curl", "expat", "jsoncpp", "zlib", {"name":"libsodium","platform":"windows"}]
 }
+

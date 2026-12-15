@@ -128,9 +128,26 @@ Paths are relative to the Git worktree root. The checker compares an XML sitemap
 
 ## Windows desktop
 
-Download the `site-audit-windows-x64` artifact from a successful GitHub Actions run. Extract both executables to the same folder and open `site-audit-desktop.exe`. The app uses native Windows controls and needs no browser framework or runtime service. Optional browser checks use an installed Chrome or Edge.
+Download the Windows x64 ZIP from Releases when available, or the `site-audit-windows-x64` build artifact. Extract the entire folder to a writable location and open **Site Audit.exe**. The launcher starts the current version immediately and checks for updates in the background. It verifies an Ed25519 signature and the SHA-256 hash of every payload file. Only changed files are downloaded. The next launch uses the staged version. The launcher itself requires manual replacement. Put an empty file named `disable-updates` beside it to stop downloads. Running `site-audit-desktop.exe` directly bypasses the launcher. Local builds without a configured public key do not download updates.
 
-Enter a URL and select **Scan**. The report stays local in `%LOCALAPPDATA%\Site Audit\reports`. **Open report** displays the selected scan in your default browser. **Compare previous** appears enabled when the selected site has an earlier scan. The CLI in the same folder exposes advanced checks and automation flags.
+**Scan** uses the installed Chrome or Edge for optional browser checks. The browser checkbox persists across launches. Saved scans in `%LOCALAPPDATA%\Site Audit\reports` share unchanged chunks with the previous scan of the same URL on filesystems supporting hard links. Each scan can be deleted independently. **Open report** renders HTML on demand. **Compare previous** uses the previous scan of the same target. Legacy JSON reports remain readable.
+
+For advanced settings create `%LOCALAPPDATA%\Site Audit\settings.json`. Use the exact target including the trailing slash. Site values override a named profile, which overrides defaults.
+
+```json
+{
+  "defaults": {"max_pages": 100},
+  "profiles": {
+    "quick": {"browser": true, "browser_jobs": 2},
+    "detailed": {"deep": true, "quality_pages": 3, "repeat": 3}
+  },
+  "sites": {
+    "https://example.org/": {"profile": "detailed", "schedule": "weekly", "crawl": 100}
+  }
+}
+```
+
+Schedules run while the app is open. The first run starts when idle, then repeats every 24 hours (`daily`) or seven days (`weekly`). Failed or incomplete runs retry after an hour. Windows notifications report findings or failed scans. Remove `schedule` to stop. Use `quality` for strict checks, `deep` for interaction tests, or `experiments` to opt into extra optimization trials. Timing runs always use one worker. Additional flags remain available in the CLI.
 
 To build with Visual Studio and vcpkg on Windows x64, run:
 
