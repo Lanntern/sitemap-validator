@@ -4,6 +4,7 @@ import json
 from ctypes import wintypes
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -179,10 +180,24 @@ def desktop_test(executable):
                             raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
                         if find_window(None, "Site Audit interaction test failed"):
                             raise AssertionError("WinUI interaction test failed")
+                        if find_window(None, "Site Audit report viewer unavailable"):
+                            raise AssertionError("WinUI could not display the shared HTML report")
                         return find_window(None, expected_title)
                     hwnd=until(ready, "WinUI did not reach " + expected_title, seconds=30)
                     post(hwnd, 0x0010, 0, 0)
                     assert process.wait(timeout=10)==0
+                    profile = Path(temporary) / "report-browser"
+
+                    def remove_report_profile():
+                        try:
+                            shutil.rmtree(profile)
+                        except FileNotFoundError:
+                            return not profile.exists()
+                        except PermissionError:
+                            return False
+                        return True
+
+                    until(remove_report_profile, "WebView2 did not release its test profile", seconds=25)
                 finally:
                     log = Path(temporary)/"winui.log"
                     print("WinUI stages:", log.read_text(errors="replace") if log.exists() else "no startup log")
