@@ -87,11 +87,18 @@ if(BUILD_TESTING)
         add_test(NAME audit-integration COMMAND ${CMAKE_COMMAND} -E env
             "SITE_AUDIT_BINARY=$<TARGET_FILE:site-audit>"
             ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit.py)
+        if(SITE_AUDIT_WINUI)
+            # RFC 8032 test vector. This launcher is only used for the package smoke test.
+            add_executable(desktop-test-launcher WIN32 desktop/launcher.cpp)
+            target_link_libraries(desktop-test-launcher PRIVATE desktop_support)
+            target_compile_definitions(desktop-test-launcher PRIVATE SITE_AUDIT_VERSION="0.0.0"
+                SITE_AUDIT_KEY="11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
+        endif()
         add_executable(desktop-backend desktop/backend_test.cpp)
         target_link_libraries(desktop-backend PRIVATE desktop_support)
         add_test(NAME desktop-backend COMMAND desktop-backend)
         add_test(NAME desktop-smoke COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_windows.py $<TARGET_FILE:site-audit-desktop>)
-        set_tests_properties(audit-integration desktop-smoke PROPERTIES TIMEOUT 150)
+        set_tests_properties(audit-integration desktop-smoke PROPERTIES TIMEOUT 210)
     endif()
 endif()

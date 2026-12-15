@@ -71,13 +71,15 @@ struct Workspace {
     x::DispatcherTimer timer{nullptr};
     std::vector<size_t> visible;
     std::vector<string> topics;
+    std::vector<std::wstring> baselines;
 
     std::optional<Summary> report;
     std::future<Summary> pending;
-    std::wstring requested,loading;
+    std::wstring requested,loading,requestedBaseline,loadingBaseline;
     size_t limit=24;
-    bool syncing=false,running=false,compact=false;
+    bool syncing=false,settingBaseline=false,running=false,compact=false;
     int columns=0;
+    bool opened=false;
     std::chrono::steady_clock::time_point started;
     explicit Workspace(Shell& controller):engine(controller){}
     template<typename T> T get(const wchar_t* name) const { return root.FindName(name).as<T>(); }
@@ -115,8 +117,14 @@ struct Workspace {
         auto config=profiles::settings(engine.storage());
         auto schedule=config["sites"][url]["schedule"].asString();
         combo(L"Frequency").SelectedIndex(schedule=="daily"?1:schedule=="weekly"?2:0);
+        scheduleStatus(url);
         auto row=engine.historyModel().selected();
         if (!engine.busy()) button(L"Run").Content(winrt::box_value(hstring(row && url==row->target?L"Run again":L"Scan")));
+    }
+    void scheduleStatus(const string& url) {
+        auto status=engine.scheduleStatus(url);
+        get<c::TextBlock>(L"ScheduleStatus").Text(hstring(status));
+        display(L"ScheduleStatus",!status.empty());
     }
     void save() {
         auto url=target();
@@ -124,6 +132,7 @@ struct Workspace {
         auto data=engine.storage();
         auto config=profiles::settings(data);
         auto& site=config["sites"][url];
+        const bool hadSchedule=site.isMember("schedule");
         auto mode=combo(L"Mode").SelectedIndex();
         if (mode>0) {
             site["browser"]=mode>=2;
@@ -134,8 +143,17 @@ struct Workspace {
         auto frequency=combo(L"Frequency").SelectedIndex();
         if (frequency>0) site["schedule"]=frequency==1?"daily":"weekly";
         else site.removeMember("schedule");
+        const auto& sites=static_cast<const Value&>(config)["sites"];
+        bool enabled=false;
+        for (const auto& entry:sites) {
+            auto schedule=entry["schedule"].asString();
+            enabled|=schedule=="daily" || schedule=="weekly";
+        }
+        if (frequency>0) engine.configureSchedules(true);
         write_json_atomic(data/"settings.json",config);
-        notice(frequency?L"Saved. Scheduled scans run while Site Audit is open.":L"Site settings saved.");
+        if (!enabled && hadSchedule) engine.configureSchedules(false);
+        scheduleStatus(url);
+        notice(frequency>0?L"Saved. Scans can run while Site Audit is closed and you are signed in.":L"Site settings saved.");
     }
     void historyList() {
         auto list=get<c::ListView>(L"History");
@@ -165,6 +183,23 @@ struct Workspace {
     void select() {
         auto row=engine.historyModel().selected();
         requested=row?row->id:L"";
+        requestedBaseline.clear();
+        settingBaseline=true;
+        auto picker=combo(L"Baseline");
+        picker.Items().Clear();
+        picker.Items().Append(winrt::box_value(L"No baseline"));
+        baselines.clear();
+        if (row && !row->focused) {
+            const auto& model=engine.historyModel();
+            for (size_t i=*model.selected_index()+1;i<model.rows().size();++i) {
+                const auto& prior=model.rows()[i];
+                if (prior.target!=row->target || prior.focused) continue;
+                baselines.push_back(prior.id);
+                picker.Items().Append(winrt::box_value(hstring(prior.time+L" UTC · "+prior.findings+L" findings")));
+            }
+        }
+        picker.SelectedIndex(0);
+        settingBaseline=false;
         if (!pending.valid()) loading.clear();
         report.reset();
         display(L"Start",!row);
@@ -241,6 +276,8 @@ struct Workspace {
         const char* levels[]={"","error","warning","near_miss","info"};
         auto level=levels[std::clamp(combo(L"Severity").SelectedIndex(),0,4)];
         auto topic=combo(L"Topic").SelectedIndex();
+        constexpr std::array changes{"","new","escalated","fixed","unverified","recurring"};
+        const auto change=changes[std::clamp(combo(L"ChangeFilter").SelectedIndex(),0,5)];
         auto query=lower(to_string(get<c::TextBox>(L"Filter").Text()));
         auto list=get<c::StackPanel>(L"Issues").Children();
         list.Clear();
@@ -249,7 +286,7 @@ struct Workspace {
         auto origin=selected?parse_url(selected->target):std::nullopt;
         for (auto& issue:report->groups) {
             if (topic>0 && static_cast<size_t>(topic)<topics.size() && category(issue.code)!=topics[topic]) continue;
-            if ((*level && issue.severity!=level) || !issue.search.contains(query)) continue;
+            if ((*level && issue.severity!=level) || (*change && issue.status!=change) || !issue.search.contains(query)) continue;
             if (++count>limit) continue;
             c::Expander exp;
             exp.HorizontalAlignment(x::HorizontalAlignment::Stretch);
@@ -259,6 +296,11 @@ struct Workspace {
             heading.Padding({0,6,0,6});
             string badge=issue.severity=="error"?"Error":issue.severity=="warning"?"Warning":
                          issue.severity=="near_miss"?"Near miss":"Info";
+            if (issue.status=="new") badge+=" · New";
+            else if (issue.status=="escalated") badge+=" · Worsened";
+            else if (issue.status=="fixed") badge+=" · Fixed";
+            else if (issue.status=="unverified") badge+=" · Unverified";
+            else if (issue.status=="recurring") badge+=" · Recurring";
             if (issue.urls.size()>1) badge+="   "+std::to_string(issue.urls.size())+" URLs";
             heading.Children().Append(text(label(badge),12,.76));
             heading.Children().Append(text(label(issue.message)));
@@ -285,6 +327,16 @@ struct Workspace {
             auto rule=text(label(issue.code),12,.72);
             rule.IsTextSelectionEnabled(true);
             body.Children().Append(rule);
+            if (issue.status!="fixed" && issue.status!="unverified" && !issue.urls.empty()) {
+                c::Button retest;
+                retest.Content(winrt::box_value(L"Retest finding"));
+                retest.IsEnabled(!engine.busy());
+                retest.Click([this,code=issue.code,urls=issue.urls,id=requested](auto&&,auto&&) {
+                    if (id!=requested || engine.busy()) return;
+                    guard([&]{engine.retest(code,urls);tick();});
+                });
+                body.Children().Append(retest);
+            }
             exp.Content(body);
             list.Append(exp);
         }
@@ -303,9 +355,21 @@ struct Workspace {
         if (report->pages) meta+=L"    "+std::to_wstring(report->pages)+L" HTTP checks";
         if (report->browsers) meta+=L"    "+std::to_wstring(report->browsers)+L" browser checks";
         if (!report->complete) meta+=L"    Limited coverage";
+        if (!report->retest.empty()) meta+=std::wstring(L"    Retest ")+to_hstring(report->retest).c_str();
         get<c::TextBlock>(L"Meta").Text(meta);
         display(L"Compare",engine.historyModel().previous()!=nullptr);
-        display(L"Copy",!report->groups.empty());
+        display(L"Baseline",!baselines.empty());
+        display(L"Changes",report->compared);
+        display(L"ChangeFilter",report->compared);
+        combo(L"ChangeFilter").SelectedIndex(0);
+        if (report->compared) {
+            const auto& counts=report->changes;
+            auto summary=(report->comparable?std::to_wstring(counts[0])+L" new · "+
+                         std::to_wstring(counts[1])+L" worsened":std::wstring(L"Audit scopes differ"))+
+                         L" · "+std::to_wstring(counts[2])+L" fixed · "+std::to_wstring(counts[3])+L" unverified";
+            get<c::TextBlock>(L"Changes").Text(hstring(summary));
+        }
+        display(L"Copy",!report->task.empty());
         display(L"Details",true);
         notice(L"");
         if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit rendering");
@@ -332,7 +396,7 @@ struct Workspace {
     void busy(bool active) {
         running=active;
         display(L"Activity",active);
-        for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Open",L"Compare"})
+        for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Open",L"Compare",L"Baseline"})
             get<c::Control>(name).IsEnabled(!active);
         if (active) {
             started=std::chrono::steady_clock::now();
@@ -369,15 +433,27 @@ struct Workspace {
             get<c::TextBlock>(L"Item").Text(label(event["item"].asString()));
         }
         if (pending.valid() && pending.wait_for(0ms)==std::future_status::ready) {
-            if (loading==requested) {
-                report=pending.get();
-                render();
-            } else { try { pending.get(); } catch (...) {} }
+            const bool wanted=loading==requested && loadingBaseline==requestedBaseline;
+            try {
+                auto result=pending.get();
+                if (wanted) {
+                    report=std::move(result);
+                    render();
+                }
+            } catch (...) {
+                if (wanted) throw;
+            }
         }
-        if (!requested.empty() && !pending.valid() && !report && loading!=requested) {
+        if (!requested.empty() && !pending.valid() && !report &&
+            (loading!=requested || loadingBaseline!=requestedBaseline)) {
             loading=requested;
-            auto dir=engine.storage()/"reports"/requested;
-            pending=std::async(std::launch::async,[dir]{return Summary(report_from_json(archive::restore(dir)));});
+            loadingBaseline=requestedBaseline;
+            auto folder=engine.storage()/"reports";
+            pending=std::async(std::launch::async,[folder,id=loading,baseline=loadingBaseline]{
+                auto current=report_from_json(archive::restore(folder/id));
+                if (!baseline.empty()) current.compare(archive::restore(folder/baseline));
+                return Summary(current);
+            });
         }
         if (requested.empty() && !pending.valid()) loading.clear();
     }
@@ -443,6 +519,18 @@ struct Workspace {
         get<c::TextBox>(L"Filter").TextChanged(filter);
         combo(L"Severity").SelectionChanged(filter);
         combo(L"Topic").SelectionChanged(filter);
+        combo(L"ChangeFilter").SelectionChanged(filter);
+        combo(L"Baseline").SelectionChanged([this](auto&&,auto&&) {
+            if (settingBaseline) return;
+            guard([this]{
+                auto index=combo(L"Baseline").SelectedIndex();
+                if (index<0 || static_cast<size_t>(index)>baselines.size()) return;
+                requestedBaseline=index?baselines[index-1]:std::wstring{};
+                report.reset();
+                if (!pending.valid()) loading.clear();
+                notice(L"Loading comparison…");
+            });
+        });
         root.SizeChanged([this](auto&&,auto&&){guard([this]{ layout(); });});
         get<c::Grid>(L"Main").SizeChanged([this](auto&&,auto&&){guard([this]{cards();});});
         timer=x::DispatcherTimer();
@@ -455,6 +543,8 @@ struct Workspace {
         timer.Start();
         trace("activate");
         window.Activate();
+        opened=true;
+        engine.startupReady();
         trace("activated");
     }
 };
@@ -503,6 +593,6 @@ bool runFluent(Shell& controller) {
         try { app=winrt::make<App>(workspace); }
         catch (winrt::hresult_error const& e) { trace(to_string(e.message())); throw; }
     });
-    return true;
+    return workspace.opened;
 }
 }

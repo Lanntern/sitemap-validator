@@ -21,8 +21,8 @@
         <Button x:Name="Menu" ToolTipService.ToolTip="Toggle history" AutomationProperties.Name="Toggle history">
           <FontIcon Glyph="&#xE700;" FontSize="16"/>
         </Button>
-        <TextBox Grid.Column="1" x:Name="Address" PlaceholderText="Enter a website URL" AutomationProperties.Name="Website URL" MaxLength="2047"/>
-        <Button Grid.Column="2" x:Name="Run" Content="Scan" Padding="22,5" Style="{ThemeResource AccentButtonStyle}"/>
+        <TextBox Grid.Column="1" x:Name="Address" AutomationProperties.AutomationId="Address" PlaceholderText="Enter a website URL" AutomationProperties.Name="Website URL" MaxLength="2047"/>
+        <Button Grid.Column="2" x:Name="Run" AutomationProperties.AutomationId="Run" Content="Scan" Padding="22,5" Style="{ThemeResource AccentButtonStyle}"/>
       </Grid>
       <StackPanel Grid.Row="1" Spacing="10">
         <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
@@ -37,7 +37,8 @@
             <Button x:Name="Save" Content="Save for site" ToolTipService.ToolTip="Save this profile and schedule for the entered URL"/>
           </StackPanel>
         </ScrollViewer>
-        <TextBlock x:Name="Notice" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+        <TextBlock x:Name="ScheduleStatus" TextWrapping="Wrap" Opacity=".72" Visibility="Collapsed"/>
+        <TextBlock x:Name="Notice" AutomationProperties.AutomationId="Notice" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
         <StackPanel x:Name="Activity" Visibility="Collapsed" Spacing="6">
           <TextBlock x:Name="Stage" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"/>
           <ProgressBar x:Name="Bar" IsIndeterminate="True"/>
@@ -66,12 +67,18 @@
                 <Button x:Name="Copy" Content="Copy for agent"/>
               </StackPanel>
             </ScrollViewer>
+            <ComboBox x:Name="Baseline" AutomationProperties.AutomationId="Baseline" AutomationProperties.Name="Comparison baseline" Visibility="Collapsed"/>
+            <TextBlock x:Name="Changes" AutomationProperties.AutomationId="Changes" TextWrapping="Wrap" Visibility="Collapsed"/>
+            <ComboBox x:Name="ChangeFilter" AutomationProperties.Name="Finding change" SelectedIndex="0" Visibility="Collapsed">
+              <ComboBoxItem Content="All changes"/><ComboBoxItem Content="New"/><ComboBoxItem Content="Worsened"/>
+              <ComboBoxItem Content="Fixed"/><ComboBoxItem Content="Unverified"/><ComboBoxItem Content="Recurring"/>
+            </ComboBox>
             <Grid x:Name="Scores" ColumnSpacing="10" RowSpacing="10" />
-            <TextBlock x:Name="Heading" Text="Findings" FontSize="20" FontWeight="SemiBold"/>
+            <TextBlock x:Name="Heading" AutomationProperties.AutomationId="Heading" Text="Findings" FontSize="20" FontWeight="SemiBold"/>
             <ComboBox x:Name="Topic" AutomationProperties.Name="Category" Visibility="Collapsed"/>
             <Grid ColumnSpacing="8" x:Name="Filters">
               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-              <TextBox x:Name="Filter" PlaceholderText="Filter by rule, issue or URL" AutomationProperties.Name="Filter findings"/>
+              <TextBox x:Name="Filter" AutomationProperties.AutomationId="Filter" PlaceholderText="Filter by rule, issue or URL" AutomationProperties.Name="Filter findings"/>
               <ComboBox Grid.Column="1" x:Name="Severity" SelectedIndex="0" AutomationProperties.Name="Severity">
                 <ComboBoxItem Content="All levels"/><ComboBoxItem Content="Errors"/><ComboBoxItem Content="Warnings"/><ComboBoxItem Content="Near misses"/><ComboBoxItem Content="Info"/>
               </ComboBox>

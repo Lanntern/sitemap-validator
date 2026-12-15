@@ -62,6 +62,23 @@ std::optional<fs::path> find_browser() {
     return std::nullopt;
 }
 
+constexpr std::uint64_t ticks_per_hour=36000000000ULL;
+
+fs::path schedule_file(const fs::path& data, const string& site) {
+    return data/(archive::digest(site)+".schedule.json");
+}
+
+std::wstring utc_display(std::uint64_t ticks) {
+    FILETIME precise{static_cast<DWORD>(ticks),static_cast<DWORD>(ticks>>32)};
+    SYSTEMTIME time{};
+    if (!FileTimeToSystemTime(&precise,&time)) win::fail("Cannot read the scan timestamp");
+    wchar_t result[48] = {};
+    swprintf_s(result,L"%04u-%02u-%02u %02u:%02u",static_cast<unsigned>(time.wYear),
+               static_cast<unsigned>(time.wMonth),static_cast<unsigned>(time.wDay),
+               static_cast<unsigned>(time.wHour),static_cast<unsigned>(time.wMinute));
+    return result;
+}
+
 struct ScanStamp {
     std::wstring display;
     std::uint64_t ticks;
@@ -70,13 +87,8 @@ struct ScanStamp {
 ScanStamp now_utc() {
     FILETIME precise{};
     GetSystemTimePreciseAsFileTime(&precise);
-    SYSTEMTIME time{};
-    if (!FileTimeToSystemTime(&precise, &time)) win::fail("Cannot read the scan timestamp");
-    wchar_t result[48] = {};
-    swprintf_s(result, L"%04u-%02u-%02u %02u:%02u", static_cast<unsigned>(time.wYear),
-               static_cast<unsigned>(time.wMonth), static_cast<unsigned>(time.wDay),
-               static_cast<unsigned>(time.wHour), static_cast<unsigned>(time.wMinute));
-    return {result, (static_cast<std::uint64_t>(precise.dwHighDateTime) << 32) | precise.dwLowDateTime};
+    const auto ticks=(static_cast<std::uint64_t>(precise.dwHighDateTime)<<32)|precise.dwLowDateTime;
+    return {utc_display(ticks),ticks};
 }
 
 void json_file(const fs::path& path, const Value& value) {
@@ -114,6 +126,7 @@ struct Running {
     ScanStamp started;
     string scheduled;
     win::Handle lock;
+    bool focused;
 };
 struct Stopping {
     Running scan;
@@ -125,6 +138,9 @@ static_assert(std::is_nothrow_move_constructible_v<Stopping>);
 
 class Window final : public desktop::Shell {
     bool modern = false;
+    bool headless = false;
+    bool scheduledError = false;
+    win::Handle readyEvent;
     std::wstring address;
     int mode = 0;
     std::uintmax_t offset = 0;
@@ -213,13 +229,14 @@ class Window final : public desktop::Shell {
                 if (!fs::is_regular_file(folder.path() / L"archive.json") && !fs::is_regular_file(folder.path() / L"report.json")) continue;
                 values.push_back({folder.path().filename().wstring(), meta["target"].asString(),
                                   win::wide(meta["created"].asString()), std::to_wstring(meta["findings"].asUInt()),
-                                  meta["started_ticks"].isUInt64() ? meta["started_ticks"].asUInt64() : 0});
+                                  meta["started_ticks"].isUInt64() ? meta["started_ticks"].asUInt64() : 0,
+                                  meta["retest"].isString()});
             } catch (const std::exception&) {
                 // Incomplete or unreadable directories cannot become history rows.
             }
         }
         scans.replace(std::move(values), selected);
-        if (modern) return;
+        if (modern || headless) return;
         updating_list = true;
         const auto list = control(history);
         const bool freeze = (GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -255,6 +272,7 @@ class Window final : public desktop::Shell {
     }
 
     void notify(const std::wstring& text) {
+        if (headless) return;
         NOTIFYICONDATAW icon{};
         icon.cbSize=sizeof icon;
         icon.hWnd=window;
@@ -292,21 +310,29 @@ class Window final : public desktop::Shell {
             win::Handle lock(CreateFileW((prefix.wstring()+L".lock").c_str(),GENERIC_WRITE,0,nullptr,
                                          OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
             if (!lock) continue;
-            const auto file=prefix.wstring()+L".schedule.json";
+            const auto file=schedule_file(data,site);
             auto info=fs::exists(file)?read_json(file):Value();
             const auto now=now_utc().ticks;
-            const auto day=864000000000ULL;
-            if (info["attempt"].asUInt64()+day/24>now ||
-                info["complete"].asUInt64()+(frequency=="daily"?day:7*day)>now) continue;
+            const auto interval=(frequency=="daily"?24:168)*ticks_per_hour;
+            if (info["attempt"].asUInt64()+ticks_per_hour>now || info["complete"].asUInt64()+interval>now) continue;
             info["attempt"]=static_cast<Json::UInt64>(now);
+            info["result"]="Started";
             write_json_atomic(file,info);
             try { start(site,std::move(lock)); }
-            catch (...) { notify(L"Scheduled scan could not start: "+win::wide(site)); throw; }
+            catch (const std::exception& e) {
+                info["result"]=string("Could not start: ")+e.what();
+                write_json_atomic(file,info);
+                notify(L"Scheduled scan could not start: "+win::wide(site));
+                if (!headless) throw;
+                scheduledError=true;
+                continue;
+            }
             break;
         }
     }
 
-    void start(string scheduled={},win::Handle lock={}) {
+    void start(string scheduled={},win::Handle lock={},const string& rule={},
+               const std::vector<string>& routes={}) {
         if (!idle()) return;
         auto length = modern ? 0 : GetWindowTextLengthW(control(url));
         std::wstring input(static_cast<size_t>(length) + 1, L'\0');
@@ -326,9 +352,16 @@ class Window final : public desktop::Shell {
         std::vector<std::wstring> args{(executable_directory() / L"site-audit.exe").wstring(),
             win::wide(target->absolute), L"--json", (path / L"report.json").wstring(),
             L"--cache-dir", (data / L"cache").wstring(), L"--diagnose"};
+        if (!rule.empty()) {
+            args.insert(args.end(),{L"--retest",win::wide(rule)});
+            if (!routes.empty()) {
+                args.push_back(L"--changed-only");
+                for (const auto& route:routes) args.insert(args.end(),{L"--changed",win::wide(route)});
+            }
+        }
         const auto config=profiles::settings(data);
         auto opts=profiles::options(config,target->absolute);
-        if (modern) {
+        if (modern && !headless) {
             args.push_back(L"--progress");
             offset=0;
             lastProgress=Value();
@@ -343,15 +376,17 @@ class Window final : public desktop::Shell {
             opts["browser"].asBool() || (!modern && scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
         if (useBrowser && !chromium) throw std::runtime_error("Install Chrome or Edge for browser scans.");
         profiles::arguments(args,opts,useBrowser,executable_directory());
-        if (useBrowser)
+        if (useBrowser) {
             args.insert(args.end(), {L"--browser", chromium->wstring()});
+            for (const auto& route:routes) args.insert(args.end(),{L"--browser-url",win::wide(route)});
+        }
         auto input_stream = win::file(L"NUL", GENERIC_READ, OPEN_EXISTING);
         auto output_stream = win::file(path / L"execution.log", GENERIC_WRITE, CREATE_NEW);
         auto worker = win::Process::launch(args, input_stream, output_stream, output_stream);
-        auto job = Running{std::move(directory), std::move(worker), now_utc(),std::move(scheduled),std::move(lock)};
-        if (!SetTimer(window, poll_scan, 100, nullptr)) win::fail("Cannot monitor the scan");
+        auto job = Running{std::move(directory), std::move(worker), now_utc(),std::move(scheduled),std::move(lock),!rule.empty()};
+        if (!headless && !SetTimer(window, poll_scan, 100, nullptr)) win::fail("Cannot monitor the scan");
         state.emplace<Running>(std::move(job));
-        refresh_controls();
+        if (!headless) refresh_controls();
     }
 
     void cancel(bool close_window = false) {
@@ -373,11 +408,12 @@ class Window final : public desktop::Shell {
         if (!active && !stopped) return;
         auto& current = active ? *active : stopped->scan;
         if (!current.worker.finished()) return;
-        KillTimer(window, poll_scan);
+        if (!headless) KillTimer(window,poll_scan);
+        bool successful=false;
         try {
             DWORD result = current.worker.wait();
             if (stopped) notice = L"Scan cancelled.";
-            else if (result > 1) {
+            else if (result>1 && !(current.focused && result==3)) {
                 std::ifstream log(current.files.get() / L"execution.log");
                 string message;
                 while (std::getline(log,message) && message.starts_with("{")) message.clear();
@@ -391,6 +427,7 @@ class Window final : public desktop::Shell {
                 metadata["started_ticks"] = static_cast<Json::UInt64>(current.started.ticks);
                 metadata["target"] = report["target"];
                 metadata["findings"] = report["findings"].size();
+                if (current.focused) metadata["retest"]=report["diagnostics"]["retest_status"];
                 fs::path prior;
                 for (auto& row:scans.rows()) if (row.target==metadata["target"].asString()) {
                     prior=reports/row.id;
@@ -404,24 +441,31 @@ class Window final : public desktop::Shell {
                 auto selected=scans.selected();
                 auto selection=current.scheduled.empty() || !selected ? id : selected->id;
                 load_history(selection);
-                if (!current.scheduled.empty() && report["coverage_complete"].asBool()) {
-                    auto file=data/(archive::digest(current.scheduled)+".schedule.json");
-                    auto info=read_json(file);
-                    info["complete"]=static_cast<Json::UInt64>(now_utc().ticks);
-                    write_json_atomic(file,info);
-                }
+                successful=report["coverage_complete"].asBool();
                 notice = std::to_wstring(metadata["findings"].asUInt()) + (metadata["findings"].asUInt()==1?L" finding":L" findings");
-                if (!report["coverage_complete"].asBool()) notice += L" (limited coverage)";
+                if (!successful) notice += L" (limited coverage)";
             }
         } catch (const std::exception& error) {
             notice = win::wide(error.what());
         }
-        if (!stopped && !current.scheduled.empty() && notice!=L"0 findings")
-            notify(notice+L" — "+win::wide(current.scheduled));
+        if (!current.scheduled.empty()) {
+            try {
+                const auto file=schedule_file(data,current.scheduled);
+                auto info=read_json(file);
+                if (successful) info["complete"]=static_cast<Json::UInt64>(now_utc().ticks);
+                info["result"]=win::utf8(notice);
+                write_json_atomic(file,info);
+            } catch (const std::exception& e) {
+                notice=win::wide(e.what());
+                successful=false;
+            }
+            scheduledError|=!successful;
+            if (!stopped && notice!=L"0 findings") notify(notice+L" — "+win::wide(current.scheduled));
+        }
         const bool close_window = stopped && stopped->close_window;
         state.emplace<Idle>();
         if (close_window) DestroyWindow(window);
-        else refresh_controls();
+        else if (!headless) refresh_controls();
     }
 
     void show_report(bool compare_previous) {
@@ -531,11 +575,90 @@ public:
         return lastProgress;
     }
 
-    Window() : data(report_directory()), reports(data / L"reports"), pending(data / L"pending") {
+    explicit Window(win::Handle ready={}) : readyEvent(std::move(ready)),data(report_directory()),
+        reports(data/L"reports"),pending(data/L"pending") {
         fs::create_directories(reports);
         fs::create_directories(pending);
     }
     ~Window() { if (font) DeleteObject(font); }
+
+    void startupReady() override {
+        if (readyEvent) SetEvent(readyEvent.get());
+    }
+
+    void configureSchedules(bool enabled) override {
+        auto installation=executable_directory();
+        if (installation.parent_path().filename()==L"updates") installation=installation.parent_path().parent_path();
+        auto launcher=installation/L"Site Audit.exe";
+        if (!fs::is_regular_file(launcher)) throw std::runtime_error("Install the portable package to enable background scans.");
+        wchar_t system[MAX_PATH]{};
+        auto length=GetSystemDirectoryW(system,MAX_PATH);
+        if (!length || length>=MAX_PATH) win::fail("Cannot find Task Scheduler");
+        auto executable=(fs::path(system)/L"schtasks.exe").wstring();
+        auto name=L"Site Audit "+win::wide(archive::digest(win::utf8(data.wstring())).substr(0,20));
+        auto stream=win::file(L"NUL",GENERIC_READ|GENERIC_WRITE,OPEN_EXISTING);
+        if (!enabled) {
+            if (win::Process::launch({executable,L"/Query",L"/TN",name},stream,stream,stream).wait()!=0) return;
+            if (win::Process::launch({executable,L"/Delete",L"/F",L"/TN",name},stream,stream,stream).wait()!=0)
+                throw std::runtime_error("Could not remove the Site Audit task from Windows Task Scheduler.");
+            return;
+        }
+        auto command=win::quote(launcher.wstring())+L" --scheduled";
+        if (win::Process::launch({executable,L"/Create",L"/F",L"/TN",name,L"/SC",L"MINUTE",
+                                 L"/MO",L"15",L"/IT",L"/TR",command},stream,stream,stream).wait()!=0)
+            throw std::runtime_error("Could not register the background scan in Windows Task Scheduler.");
+    }
+
+    std::wstring scheduleStatus(const string& target) override {
+        if (target.empty()) return {};
+        const auto config=profiles::settings(data);
+        const auto frequency=config["sites"][target]["schedule"].asString();
+        if (frequency!="daily" && frequency!="weekly") return {};
+        const auto file=schedule_file(data,target);
+        if (!fs::exists(file)) return L"First scan pending";
+        const auto info=read_json(file);
+        const auto attempt=info["attempt"].asUInt64();
+        const auto complete=info["complete"].asUInt64();
+        const auto next=std::max(attempt+ticks_per_hour,complete+(frequency=="daily"?24:168)*ticks_per_hour);
+        return win::wide(info.get("result","Last result unavailable").asString())+
+            L"  ·  Next due "+utc_display(next)+L" UTC";
+    }
+
+    void retest(const string& rule,const std::set<string>& urls) override {
+        auto row=scans.selected();
+        if (!row || !idle()) return;
+        auto target=parse_url(row->target);
+        if (!target) return;
+        std::vector<string> routes;
+        for (const auto& value:urls) {
+            auto url=parse_url(value);
+            if (!url || url->origin!=target->origin || url->fragment) continue;
+            if (url->absolute.size()>2047 || routes.size()==5)
+                throw std::runtime_error("Focused retests support up to five short URLs in a finding group.");
+            routes.push_back(url->absolute);
+        }
+        const bool page=rule.starts_with("page.") || rule.starts_with("performance.") ||
+            rule.starts_with("a11y.") || rule.starts_with("browser.") || rule.starts_with("html.");
+        if (page && routes.empty()) throw std::runtime_error("This finding has no retestable same-site pages.");
+        if (!page) routes.clear();
+        address=win::wide(row->target);
+        mode=rule=="performance.scroll_stalls"?4:rule.starts_with("performance.") || rule.starts_with("a11y.")?3:
+             rule.starts_with("browser.") || rule.starts_with("html.")?2:0;
+        notice.clear();
+        start({}, {}, rule, routes);
+    }
+
+    int runScheduled() {
+        headless=true;
+        load_history();
+        for (;;) {
+            due();
+            auto* active=std::get_if<Running>(&state);
+            if (!active) return scheduledError?2:0;
+            active->worker.wait();
+            finish();
+        }
+    }
 
     static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
         auto* self = reinterpret_cast<Window*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
@@ -638,6 +761,7 @@ public:
                              frame.right - frame.left, frame.bottom - frame.top, nullptr, nullptr, instance, this))
             win::fail("Cannot open Site Audit");
         ShowWindow(window, SW_SHOWNORMAL);
+        startupReady();
         MSG message;
         int result;
         while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {
@@ -653,14 +777,24 @@ public:
 };
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR arguments,int) {
+    const std::wstring_view command(arguments);
+    const bool scheduled=command==L"--scheduled";
     try {
         if (sodium_init()<0) throw std::runtime_error("Cannot initialize archive integrity checks");
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize HTTP");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
-        return Window().run(instance);
+        win::Handle ready;
+        constexpr std::wstring_view eventPrefix=L"\"--startup-event=";
+        if (command.starts_with(eventPrefix) && command.ends_with(L'\"')) {
+            auto name=command.substr(eventPrefix.size(),command.size()-eventPrefix.size()-1);
+            ready=win::Handle(OpenEventW(EVENT_MODIFY_STATE,FALSE,std::wstring(name).c_str()));
+        }
+        Window window(std::move(ready));
+        return scheduled?window.runScheduled():window.run(instance);
     } catch (const std::exception& error) {
-        MessageBoxA(nullptr, error.what(), "Site Audit", MB_OK | MB_ICONERROR);
+        if (scheduled || !command.empty()) OutputDebugStringA(error.what());
+        else MessageBoxA(nullptr,error.what(),"Site Audit",MB_OK|MB_ICONERROR);
         return 2;
     }
 }

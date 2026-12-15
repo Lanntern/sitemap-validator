@@ -26,6 +26,8 @@ item = function("GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
 post = function("PostMessageW", wintypes.BOOL, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 send = function("SendMessageW", wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 enabled = function("IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
+move_window = function("MoveWindow", wintypes.BOOL, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                       ctypes.c_int, ctypes.c_int, wintypes.BOOL)
 
 
 def until(test, message, seconds=45):
@@ -130,6 +132,11 @@ def desktop_test(executable):
                     process.wait()
             settings = {"sites": {base + "/": {"schedule":"daily","max_pages":1}}}
             (Path(temporary)/"settings.json").write_text(json.dumps(settings))
+            subprocess.run([executable, "--scheduled"], env=env, timeout=30, check=True)
+            assert not find_window("SiteAuditWindow", None)
+            assert len(list(reports.glob("*/archive.json"))) == 3
+            subprocess.run([executable, "--scheduled"], env=env, timeout=30, check=True)
+            assert len(list(reports.glob("*/archive.json"))) == 3, "Schedule repeated before it was due"
             process = launch()
             try:
                 hwnd = window()
@@ -155,6 +162,10 @@ def desktop_test(executable):
                             raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
                         return find_window(None, "Site Audit report ready")
                     hwnd=until(ready, "WinUI could not render the saved report", seconds=25)
+                    assert move_window(hwnd, 0, 0, 730, 680, True)
+                    script = Path(__file__).with_name("test_winui_controls.ps1")
+                    subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                    "-File", str(script), str(hwnd), base], timeout=55, check=True)
                     post(hwnd, 0x0010, 0, 0)
                     assert process.wait(timeout=10)==0
                 finally:
