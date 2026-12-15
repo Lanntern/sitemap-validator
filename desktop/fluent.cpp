@@ -18,7 +18,12 @@
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <windows.h>
+#include <winrt/Microsoft.UI.Interop.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <cmath>
+#include <memory>
+#include "resource.h"
 #include <future>
 #include <chrono>
 #include <iomanip>
@@ -68,6 +73,7 @@ struct Workspace {
     Shell& engine;
     x::Window window{nullptr};
     x::FrameworkElement root{nullptr};
+    x::FrameworkElement settings{nullptr};
     x::DispatcherTimer timer{nullptr};
     std::vector<size_t> visible;
     std::vector<string> topics;
@@ -80,17 +86,26 @@ struct Workspace {
     bool syncing=false,settingBaseline=false,running=false,compact=false;
     int columns=0;
     bool opened=false;
+    bool settingsOpen=false;
 #ifdef SITE_AUDIT_UI_SMOKE
     unsigned smokeStep=0;
 #endif
     std::chrono::steady_clock::time_point started;
     explicit Workspace(Shell& controller):engine(controller){}
-    template<typename T> T get(const wchar_t* name) const { return root.FindName(name).as<T>(); }
+    template<typename T> T get(const wchar_t* name) const {
+        auto element=root.FindName(name);
+        if (!element && settings) element=settings.FindName(name);
+        return element.as<T>();
+    }
     c::TextBox address() const { return get<c::TextBox>(L"Address"); }
     c::ComboBox combo(const wchar_t* name) const { return get<c::ComboBox>(name); }
     c::Button button(const wchar_t* name) const { return get<c::Button>(name); }
     void display(const wchar_t* name,bool show) { get<x::UIElement>(name).Visibility(show?shown:hidden); }
     void notice(hstring const& message) {
+        if (settingsOpen) {
+            get<c::TextBlock>(L"SettingsStatus").Text(message);
+            return;
+        }
         get<c::TextBlock>(L"Notice").Text(message);
         display(L"Notice",!message.empty());
     }
@@ -105,6 +120,84 @@ struct Workspace {
     }
     template<typename F> void click(const wchar_t* name,F action) {
         button(name).Click([this,action](auto&&,auto&&){ guard(action); });
+    }
+    void applyTheme(const string& value) {
+        root.RequestedTheme(value=="dark"?x::ElementTheme::Dark:value=="light"?x::ElementTheme::Light:x::ElementTheme::Default);
+    }
+    void showSettings(bool show) {
+        settingsOpen=show;
+        for (auto name:{L"ScanToolbar",L"ScanOptions",L"ScanBody"}) display(name,!show);
+        display(L"SettingsHost",show);
+        get<c::Grid>(L"Side").IsHitTestVisible(!show);
+        get<c::ListView>(L"History").IsEnabled(!show && !running);
+        button(L"New").IsEnabled(!show && !running);
+        get<c::TextBox>(L"Search").IsEnabled(!show);
+        button(show?L"CloseSettings":L"OpenSettings").Focus(x::FocusState::Programmatic);
+    }
+    void openSettings() {
+        const auto config=profiles::settings(engine.storage());
+        const auto& prefs=config["desktop"];
+        const auto& defaults=config["defaults"];
+        auto theme=prefs.get("theme","system").asString();
+        combo(L"Theme").SelectedIndex(theme=="light"?1:theme=="dark"?2:0);
+        get<c::TextBox>(L"BrowserPath").Text(label(prefs.get("browser_path","").asString()));
+        get<c::ToggleSwitch>(L"ScheduledAlerts").IsOn(prefs.get("notifications",true).asBool());
+        get<c::ToggleSwitch>(L"DefaultBrowser").IsOn(defaults.get("browser",false).asBool());
+        get<c::NumberBox>(L"DefaultMaxPages").Value(defaults.get("max_pages",100).asDouble());
+        get<c::NumberBox>(L"DefaultBrowserJobs").Value(defaults.get("browser_jobs",1).asDouble());
+        get<c::NumberBox>(L"DefaultQualityPages").Value(defaults.get("quality_pages",3).asDouble());
+        showSettings(true);
+        notice(L"");
+    }
+    void saveSettings() {
+        auto data=engine.storage();
+        auto config=profiles::settings(data);
+        auto& defaults=config["defaults"];
+        auto& prefs=config["desktop"];
+        const auto browser=trim(to_string(get<c::TextBox>(L"BrowserPath").Text()));
+        if (!browser.empty()) {
+            auto path=utf8_path(browser);
+            if (!path.is_absolute() || lower(path.extension().string())!=".exe" || !fs::is_regular_file(path))
+                throw std::runtime_error("Choose an existing Chromium browser executable.");
+        }
+        auto number=[&](const wchar_t* name,unsigned minimum,unsigned maximum) {
+            double value=get<c::NumberBox>(name).Value();
+            if (!(value>=minimum && value<=maximum) || std::floor(value)!=value)
+                throw std::runtime_error("Enter whole numbers for scan limits and browser workers.");
+            return static_cast<unsigned>(value);
+        };
+        defaults["max_pages"]=number(L"DefaultMaxPages",0,100000);
+        defaults["browser_jobs"]=number(L"DefaultBrowserJobs",1,4);
+        defaults["quality_pages"]=number(L"DefaultQualityPages",1,20);
+        defaults["browser"]=get<c::ToggleSwitch>(L"DefaultBrowser").IsOn();
+        prefs["notifications"]=get<c::ToggleSwitch>(L"ScheduledAlerts").IsOn();
+        prefs["browser_path"]=browser;
+        auto theme=combo(L"Theme").SelectedIndex();
+        prefs["theme"]=theme==1?"light":theme==2?"dark":"system";
+        write_json_atomic(data/"settings.json",config);
+        applyTheme(prefs["theme"].asString());
+        notice(L"Settings saved.");
+    }
+    void browseBrowser() {
+        winrt::com_ptr<IFileOpenDialog> picker;
+        winrt::check_hresult(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(picker.put())));
+        const COMDLG_FILTERSPEC executable{L"Windows applications",L"*.exe"};
+        winrt::check_hresult(picker->SetFileTypes(1,&executable));
+        auto hwnd=winrt::Microsoft::UI::GetWindowFromWindowId(window.AppWindow().Id());
+        const auto result=picker->Show(hwnd);
+        if (result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return;
+        winrt::check_hresult(result);
+        winrt::com_ptr<IShellItem> selection;
+        winrt::check_hresult(picker->GetResult(selection.put()));
+        PWSTR path=nullptr;
+        winrt::check_hresult(selection->GetDisplayName(SIGDN_FILESYSPATH,&path));
+        std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> owned(path,CoTaskMemFree);
+        get<c::TextBox>(L"BrowserPath").Text(path);
+    }
+    void openLocation(const wchar_t* path) {
+        auto hwnd=winrt::Microsoft::UI::GetWindowFromWindowId(window.AppWindow().Id());
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd,L"open",path,nullptr,nullptr,SW_SHOWNORMAL))<=32)
+            throw std::runtime_error("Windows could not open this location.");
     }
     string target() {
         auto raw=trim(to_string(address().Text()));
@@ -400,7 +493,8 @@ struct Workspace {
         running=active;
         display(L"Activity",active);
         for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Open",L"Compare",L"Baseline"})
-            get<c::Control>(name).IsEnabled(!active);
+            get<c::Control>(name).IsEnabled(!active && !settingsOpen);
+        button(L"OpenSettings").IsEnabled(!active);
         if (active) {
             started=std::chrono::steady_clock::now();
             notice(L"");
@@ -472,6 +566,15 @@ struct Workspace {
             if (smokeStep==0 && report && !baselines.empty()) {
                 smokeStep=1;
                 window.AppWindow().Resize({730,680});
+                openSettings();
+                combo(L"Theme").SelectedIndex(2);
+                get<c::NumberBox>(L"DefaultMaxPages").Value(77);
+                saveSettings();
+                const auto config=profiles::settings(engine.storage());
+                if (config["defaults"]["max_pages"].asUInt()!=77 ||
+                    root.RequestedTheme()!=x::ElementTheme::Dark || !config["sites"].isObject())
+                    throw std::runtime_error("Settings were not saved or existing profiles were lost");
+                showSettings(false);
                 combo(L"Baseline").SelectedIndex(1);
             } else if (smokeStep==1 && report && report->compared) {
                 smokeStep=2;
@@ -519,12 +622,26 @@ struct Workspace {
         trace("window");
         window=x::Window();
         window.Title(L"Site Audit");
+        auto icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_SITE_AUDIT));
+        if (icon) window.AppWindow().SetIcon(winrt::Microsoft::UI::GetIconIdFromIcon(icon));
         window.SystemBackdrop(x::Media::MicaBackdrop());
         trace("XAML");
         root=x::Markup::XamlReader::Load(workspace_xaml).as<x::FrameworkElement>();
         trace("content");
+        settings=x::Markup::XamlReader::Load(settings_xaml).as<x::FrameworkElement>();
+        get<c::Grid>(L"SettingsHost").Children().Append(settings);
         window.Content(root);
+        guard([this]{
+            const auto config=profiles::settings(engine.storage());
+            applyTheme(config["desktop"].get("theme","system").asString());
+        });
         window.AppWindow().Resize({1180,820});
+        click(L"OpenSettings",[this]{ openSettings(); });
+        click(L"CloseSettings",[this]{ showSettings(false); });
+        click(L"SaveSettings",[this]{ saveSettings(); });
+        click(L"BrowseBrowser",[this]{ browseBrowser(); });
+        click(L"ReportsFolder",[this]{ openLocation((engine.storage()/L"reports").c_str()); });
+        click(L"ReleasePage",[this]{ openLocation(L"https://github.com/Lanntern/sitemap-validator/releases/latest"); });
         click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
         click(L"New",[this]{ engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });

@@ -16,15 +16,18 @@
           BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" Background="{ThemeResource LayerFillColorDefaultBrush}">
     <Grid x:Name="Main" Padding="28,22,28,12" RowSpacing="16">
       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-      <Grid ColumnSpacing="10">
-        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+      <Grid x:Name="ScanToolbar" ColumnSpacing="10">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <Button x:Name="Menu" ToolTipService.ToolTip="Toggle history" AutomationProperties.Name="Toggle history">
           <FontIcon Glyph="&#xE700;" FontSize="16"/>
         </Button>
         <TextBox Grid.Column="1" x:Name="Address" AutomationProperties.AutomationId="Address" PlaceholderText="Enter a website URL" AutomationProperties.Name="Website URL" MaxLength="2047"/>
         <Button Grid.Column="2" x:Name="Run" AutomationProperties.AutomationId="Run" Content="Scan" Padding="22,5" Style="{ThemeResource AccentButtonStyle}"/>
+        <Button Grid.Column="3" x:Name="OpenSettings" ToolTipService.ToolTip="Settings" AutomationProperties.Name="Settings">
+          <FontIcon Glyph="&#xE713;" FontSize="16"/>
+        </Button>
       </Grid>
-      <StackPanel Grid.Row="1" Spacing="10">
+      <StackPanel Grid.Row="1" x:Name="ScanOptions" Spacing="10">
         <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
           <StackPanel Orientation="Horizontal" Spacing="8">
             <ComboBox x:Name="Mode" SelectedIndex="0" MinWidth="142" AutomationProperties.Name="Scan profile">
@@ -45,7 +48,7 @@
           <TextBlock x:Name="Item" FontSize="12" Opacity=".75" TextTrimming="CharacterEllipsis"/>
         </StackPanel>
       </StackPanel>
-      <Grid Grid.Row="2">
+      <Grid Grid.Row="2" x:Name="ScanBody">
         <StackPanel x:Name="Start" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="14" MaxWidth="440">
           <Border CornerRadius="22" Background="{ThemeResource AccentFillColorDefaultBrush}" Width="76" Height="76" HorizontalAlignment="Center">
             <FontIcon Glyph="&#xE9D9;" FontSize="34" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
@@ -88,6 +91,7 @@
           </StackPanel>
         </ScrollViewer>
       </Grid>
+      <Grid Grid.RowSpan="3" x:Name="SettingsHost" Visibility="Collapsed"/>
     </Grid>
   </Border>
 </Grid>
