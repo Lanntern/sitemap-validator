@@ -20,10 +20,9 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <deque>
 #include <thread>
-#include "site_icon.hpp"
-#include "report_files.hpp"
-#include "credentials.hpp"
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
+#include <winrt/Microsoft.UI.Xaml.Shapes.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <windows.h>
 #include <robuffer.h>
@@ -44,6 +43,9 @@
 #include <charconv>
 #include "shell.hpp"
 #include "markup.hpp"
+#include "site_icon.hpp"
+#include "report_files.hpp"
+#include "credentials.hpp"
 
 namespace desktop {
 namespace {
@@ -114,6 +116,9 @@ struct Workspace {
     std::future<ReportView> pending;
     struct FileResult { std::wstring imported; string clipboard; };
     std::future<FileResult> reportFile;
+    struct TrendSample { std::wstring time; string note; unsigned errors,warnings; bool complete; std::optional<double> lcp; };
+    std::future<std::vector<TrendSample>> trendSamples;
+    std::wstring trendRequest;
     winrt::Windows::Foundation::IAsyncOperation<c::ContentDialogResult> dialog{nullptr};
     std::function<void()> confirmDialog;
     int reportZoom=100;
@@ -146,6 +151,7 @@ struct Workspace {
         if (updateCheck.valid()) updateCheck.wait();
         if (pending.valid()) pending.wait();
         if (reportFile.valid()) reportFile.wait();
+        if (trendSamples.valid()) trendSamples.wait();
         closeBrowser();
         if (webCore) FreeLibrary(webCore);
         if (webLoader) FreeLibrary(webLoader);
@@ -245,6 +251,13 @@ struct Workspace {
         button(L"New").IsEnabled(!running);
         button(show?L"CloseSettings":L"OpenSettings").Focus(x::FocusState::Programmatic);
     }
+    void settingsSection() {
+        auto section=get<c::RadioButtons>(L"SettingsSection").SelectedIndex();
+        for (auto name:{L"AppearanceCard",L"DefaultsCard",L"BackgroundCard",L"ProjectsCard"}) display(name,section==0);
+        display(L"ScanDefaultsCard",section==1);
+        display(L"UpdatesCard",section==2);
+        get<c::ScrollViewer>(L"SettingsScroll").ScrollToVerticalOffset(0);
+    }
     void openSettings() {
         const auto config=profiles::settings(engine.storage());
         const auto& prefs=config["desktop"];
@@ -273,6 +286,8 @@ struct Workspace {
         get<c::NumberBox>(L"DefaultMaxPages").Value(defaults.get("max_pages",100).asDouble());
         get<c::NumberBox>(L"DefaultBrowserJobs").Value(defaults.get("browser_jobs",1).asDouble());
         get<c::NumberBox>(L"DefaultQualityPages").Value(defaults.get("quality_pages",3).asDouble());
+        get<c::TextBlock>(L"InstallationPath").Text(hstring(engine.installLocation().wstring()));
+        settingsSection();
         showSettings(true);
         notice(L"");
     }
@@ -556,6 +571,30 @@ struct Workspace {
         confirmDialog=std::move(action);
         dialog=prompt.ShowAsync();
     }
+    void showReportDetails() {
+        const auto row=engine.historyModel().selected();
+        if (!row) return;
+        c::StackPanel details;
+        details.Spacing(8);
+        details.Children().Append(text(label(row->target),16));
+        details.Children().Append(text(hstring(row->time+L" UTC")));
+        const auto metadata=read_json(engine.storage()/"reports"/row->id/"scan.json");
+        const auto& summary=metadata["summary"];
+        if (summary.isObject()) {
+            details.Children().Append(text(label(std::to_string(summary["page_http_checks"].asUInt())+" HTTP checks · "+
+                std::to_string(summary["browser_checks"].asUInt())+" browser checks")));
+            const auto& counts=summary["severity_counts"];
+            details.Children().Append(text(label(std::to_string(counts["error"].asUInt())+" errors · "+
+                std::to_string(counts["warning"].asUInt())+" warnings · "+
+                std::to_string(counts["info"].asUInt())+" informational")));
+            if (!metadata["coverage_complete"].asBool()) details.Children().Append(text(L"Limited coverage"));
+            if (summary["worst_lcp_ms"].isNumeric())
+                details.Children().Append(text(label("Slowest median LCP: "+
+                    std::to_string(std::llround(summary["worst_lcp_ms"].asDouble()))+" ms")));
+        } else details.Children().Append(text(hstring(row->findings+L" findings")));
+        if (!row->note.empty()) details.Children().Append(text(label(row->note)));
+        showDialog(L"Report details",details,L"");
+    }
     void editNote() {
         auto row=engine.historyModel().selected();
         if (!row || engine.busy()) return;
@@ -602,14 +641,94 @@ struct Workspace {
     }
     void showTrends() {
         const auto row=engine.historyModel().selected();
-        if (!row) return;
+        if (!row || trendSamples.valid()) return;
+        const auto folder=engine.storage()/"reports";
+        std::vector<StoredScan> scans;
+        for (const auto& scan:engine.historyModel().rows())
+            if (scan.target==row->target && !scan.focused) scans.push_back(scan);
+        trendRequest=row->id;
+        trendSamples=std::async(std::launch::async,[folder,current=row->id,scans=std::move(scans)] {
+            const auto selected=read_json(folder/current/"scan.json");
+            std::vector<TrendSample> samples;
+            for (const auto& scan:scans) {
+                try {
+                    const auto meta=read_json(folder/scan.id/"scan.json");
+                    if (meta["options"]!=selected["options"]) continue;
+                    auto summary=meta["summary"];
+                    bool complete=meta["coverage_complete"].asBool();
+                    if (!summary.isObject()) {
+                        const auto report=archive::restore(folder/scan.id);
+                        summary=report["summary"];
+                        complete=report["coverage_complete"].asBool();
+                    }
+                    const auto& counts=summary["severity_counts"];
+                    const auto& lcp=summary["worst_lcp_ms"];
+                    samples.push_back({scan.time,scan.note,counts["error"].asUInt(),counts["warning"].asUInt(),complete,
+                        lcp.isNumeric()?std::optional(lcp.asDouble()):std::nullopt});
+                } catch (const std::exception&) {
+                    // Damaged or unavailable reports cannot supply a trend point.
+                }
+            }
+            return samples;
+        });
+        notice(L"Loading scan history…");
+    }
+    void renderTrends(std::vector<TrendSample> samples) {
+        auto data=std::make_shared<std::vector<TrendSample>>(std::move(samples));
         c::StackPanel items;
         items.Spacing(8);
-        for (const auto& scan:engine.historyModel().rows()) if (scan.target==row->target && !scan.focused) {
-            auto line=scan.time+L" UTC  ·  "+scan.findings+L" findings";
-            if (!scan.note.empty()) line+=L"  ·  "+std::wstring(label(scan.note).c_str());
-            items.Children().Append(text(hstring(line)));
-        }
+        c::ComboBox metric;
+        metric.Items().Append(winrt::box_value(L"Errors and warnings"));
+        metric.Items().Append(winrt::box_value(L"Slowest median LCP"));
+        metric.SelectedIndex(0);
+        c::StackPanel content;
+        content.Spacing(7);
+        auto draw=[content,data](bool speed) {
+            content.Children().Clear();
+            std::vector<double> points;
+            for (auto scan=data->rbegin();scan!=data->rend();++scan)
+                if (scan->complete && (!speed || scan->lcp)) points.push_back(speed?*scan->lcp:scan->errors+scan->warnings);
+            if (points.empty()) content.Children().Append(text(L"No complete measurements"));
+            else {
+                constexpr float width=345,height=130,gutter=9;
+                c::Canvas chart;
+                chart.Width(width);
+                chart.Height(height);
+                chart.HorizontalAlignment(x::HorizontalAlignment::Left);
+                x::Automation::AutomationProperties::SetName(chart,speed?L"Largest contentful paint trend":L"Findings trend");
+                const auto max=std::max(1.0,*std::ranges::max_element(points));
+                const auto color=x::Media::SolidColorBrush(winrt::Windows::UI::Color{255,86,165,240});
+                x::Shapes::Polyline line;
+                line.Stroke(color);
+                line.StrokeThickness(2);
+                chart.Children().Append(line);
+                for (size_t i=0;i<points.size();++i) {
+                    auto left=points.size()==1?width/2:gutter+(width-2*gutter)*i/(points.size()-1);
+                    auto top=height-gutter-(height-2*gutter)*points[i]/max;
+                    line.Points().Append({static_cast<float>(left),static_cast<float>(top)});
+                    x::Shapes::Ellipse dot;
+                    dot.Width(6);
+                    dot.Height(6);
+                    dot.Fill(color);
+                    c::Canvas::SetLeft(dot,left-3);
+                    c::Canvas::SetTop(dot,top-3);
+                    chart.Children().Append(dot);
+                }
+                content.Children().Append(chart);
+            }
+            for (const auto& sample:*data) {
+                auto line=sample.time+L" UTC  ·  ";
+                if (speed) line+=sample.lcp?std::to_wstring(std::llround(*sample.lcp))+L" ms":L"—";
+                else line+=std::to_wstring(sample.errors)+L" errors, "+std::to_wstring(sample.warnings)+L" warnings";
+                if (!sample.complete) line+=L"  ·  Partial";
+                if (!sample.note.empty()) line+=L"  ·  "+std::wstring(label(sample.note).c_str());
+                content.Children().Append(text(hstring(line),13));
+            }
+        };
+        draw(false);
+        metric.SelectionChanged([draw](auto const& sender,auto&&) {draw(sender.as<c::ComboBox>().SelectedIndex()==1);});
+        items.Children().Append(metric);
+        items.Children().Append(content);
         c::ScrollViewer list;
         list.MaxHeight(440);
         list.Content(items);
@@ -620,6 +739,13 @@ struct Workspace {
             auto closed=std::exchange(dialog,nullptr);
             auto action=std::exchange(confirmDialog,{});
             if (closed.GetResults()==c::ContentDialogResult::Primary && action) action();
+        }
+        if (trendSamples.valid() && trendSamples.wait_for(0ms)==std::future_status::ready) {
+            auto samples=trendSamples.get();
+            if (requested==trendRequest && !dialog) {
+                notice(L"");
+                renderTrends(std::move(samples));
+            }
         }
         if (droppedFiles && droppedFiles.Status()!=winrt::Windows::Foundation::AsyncStatus::Started) {
             auto files=std::exchange(droppedFiles,nullptr).GetResults();
@@ -671,6 +797,7 @@ struct Workspace {
             std::copy(pixels.begin(),pixels.end(),bytes);
             bitmap.Invalidate();
             icons.emplace(origin,bitmap);
+            trace("site icon displayed");
             if (!views.empty()) for (auto& weak:views.mapped()) if (auto image=weak.get()) {
                 image.Source(bitmap);
                 auto badge=x::Media::VisualTreeHelper::GetParent(image).try_as<c::Grid>();
@@ -833,7 +960,7 @@ struct Workspace {
             focusedRule.Text(label(value.get("focused_rule","").asString()));
             for (const auto& [field,control]:*inputs) {
                 const auto& item=value[field.key];
-                if (field.kind==Kind::toggle) control.as<c::CheckBox>().IsChecked(winrt::box_value(item.asBool()).as<winrt::Windows::Foundation::IReference<bool>>());
+                if (field.kind==Kind::toggle) control.as<c::CheckBox>().IsChecked(winrt::box_value(item.isNull() && std::string_view(field.key)=="diagnostics"?true:item.asBool()).as<winrt::Windows::Foundation::IReference<bool>>());
                 else if (field.kind==Kind::whole) control.as<c::NumberBox>().Value(item.isNumeric()?item.asDouble():NAN);
                 else control.as<c::TextBox>().Text(label(item.asString()));
             }
@@ -1304,7 +1431,7 @@ struct Workspace {
             }
         }
         if (!updateReady) return;
-        if (engine.busy() || reportFile.valid() || dialog) {
+        if (engine.busy() || reportFile.valid() || trendSamples.valid() || dialog) {
             updateStatus(L"Update ready. Waiting for the current task to finish…",true,true);
             return;
         }
@@ -1546,6 +1673,17 @@ struct Workspace {
         click(L"EditScanOptions",[this]{ editScanOptions(false); });
         click(L"EditDefaults",[this]{ editScanOptions(true); });
         click(L"EditCredentials",[this]{ editCredentials(); });
+        click(L"InstallationFolder",[this]{ openLocation(engine.installLocation().c_str()); });
+        click(L"RestoreDefaults",[this]{
+            showDialog(L"Restore scan defaults?",text(L"Saved sites and presets keep their settings."),L"Restore",[this]{
+                auto config=profiles::settings(engine.storage());
+                config["defaults"]=Value(Json::objectValue);
+                write_json_atomic(engine.storage()/"settings.json",config);
+                openSettings();
+                notice(L"Scan defaults restored.");
+            });
+        });
+        get<c::RadioButtons>(L"SettingsSection").SelectionChanged([this](auto&&,auto&&){guard([this]{settingsSection();});});
         click(L"RemoveSavedSite",[this]{ removeSavedSite(); });
         combo(L"SavedSites").SelectionChanged([this](auto&&,auto&&) {
             if (syncingSites || engine.busy()) return;
@@ -1580,6 +1718,7 @@ struct Workspace {
             reportMenu.Items().Append(item);
         };
         reportMenu.Items().Append(c::MenuFlyoutSeparator());
+        reportAction(L"Report details", &Workspace::showReportDetails);
         reportAction(L"Scan history", &Workspace::showTrends);
         reportAction(L"Edit note…", &Workspace::editNote);
         reportAction(L"Move to Recycle Bin…", &Workspace::recycleReport);

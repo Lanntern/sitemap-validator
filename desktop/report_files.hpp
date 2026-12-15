@@ -35,6 +35,8 @@ inline std::wstring import_file(const fs::path& data,const fs::path& reports,con
         metadata["started_ticks"]=static_cast<Json::UInt64>((static_cast<std::uint64_t>(precision.dwHighDateTime)<<32)|precision.dwLowDateTime);
         metadata["target"]=report["target"];
         metadata["findings"]=report["findings"].size();
+        metadata["summary"]=report["summary"];
+        metadata["coverage_complete"]=report["coverage_complete"];
         metadata["imported"]=true;
         archive::seal(work,{});
         write_json_atomic(work/"scan.json",metadata);

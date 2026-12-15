@@ -59,7 +59,9 @@ std::optional<fs::path> find_browser() {
         auto count = GetEnvironmentVariableW(variable, value.data(), static_cast<DWORD>(value.size()));
         if (!count || count >= value.size()) continue;
         value.resize(count);
-        for (const auto* subpath : {L"Google\\Chrome\\Application\\chrome.exe", L"Microsoft\\Edge\\Application\\msedge.exe"}) {
+        for (const auto* subpath : {L"Google\\Chrome for Testing\\Application\\chrome.exe",L"Google\\Chrome\\Application\\chrome.exe",
+                 L"Microsoft\\Edge\\Application\\msedge.exe",L"BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+                 L"Chromium\\Application\\chrome.exe",L"Vivaldi\\Application\\vivaldi.exe"}) {
             auto path = fs::path(value) / subpath;
             std::error_code error;
             if (fs::is_regular_file(path, error)) return path;
@@ -383,7 +385,7 @@ class Window final : public desktop::Shell {
         const auto& path = directory.get();
         std::vector<std::wstring> args{(executable_directory() / L"site-audit.exe").wstring(),
             win::wide(target->absolute), L"--json", (path / L"report.json").wstring(),
-            L"--cache-dir", (data / L"cache").wstring(), L"--diagnose"};
+            L"--cache-dir", (data / L"cache").wstring()};
         if (!rule.empty()) {
             args.insert(args.end(),{L"--retest",win::wide(rule)});
             if (!routes.empty()) {
@@ -395,6 +397,7 @@ class Window final : public desktop::Shell {
         auto opts=scheduled.empty() && modern && interactiveOptions.isObject()
             ? std::exchange(interactiveOptions,Value{}) : profiles::options(config,target->absolute);
         if (!rule.empty()) opts.removeMember("focused_rule");
+        if (opts.get("diagnostics",true).asBool()) args.push_back(L"--diagnose");
         if (!headless) {
             args.push_back(L"--progress");
             offset=0;
@@ -503,6 +506,8 @@ class Window final : public desktop::Shell {
                 metadata["target"] = report["target"];
                 metadata["findings"] = report["findings"].size();
                 metadata["options"]=current.options;
+                metadata["summary"]=report["summary"];
+                metadata["coverage_complete"]=report["coverage_complete"];
                 if (current.focused) metadata["retest"]=report["diagnostics"]["retest_status"];
                 fs::path prior;
                 for (auto& row:scans.rows()) if (row.target==metadata["target"].asString()) {
@@ -545,6 +550,8 @@ class Window final : public desktop::Shell {
                 auto site=parse_url(current.scheduled);
                 notify(notice+(site?L" — "+win::wide(site->origin):std::wstring{}),reportKey);
             }
+        } else if (!stopped && !reportKey.empty() && visibleWindow && GetForegroundWindow()!=visibleWindow) {
+            notify(L"Scan complete · "+notice,reportKey);
         }
         const bool close_window = stopped && stopped->close_window;
         state.emplace<Idle>();
@@ -630,6 +637,7 @@ public:
     bool busy() const override { return !idle(); }
     std::wstring statusText() const override { return notice; }
     fs::path storage() const override { return data; }
+    fs::path installLocation() const override { return system_ui::launch_path(executable_directory()).parent_path(); }
     void begin(string text,int preset,Value options={}) override {
         address=win::wide(text);
         mode=preset;

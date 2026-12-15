@@ -1,6 +1,6 @@
 <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" MaxWidth="820" HorizontalAlignment="Left">
-  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <Grid.Resources>
     <Style x:Key="SettingsCard" TargetType="Border">
       <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}"/>
@@ -27,9 +27,13 @@
     </Button>
     <TextBlock Grid.Column="1" Text="Settings" FontSize="28" FontWeight="SemiBold" VerticalAlignment="Center"/>
   </Grid>
-  <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
+  <RadioButtons Grid.Row="1" x:Name="SettingsSection" MaxColumns="3" SelectedIndex="0"
+                Margin="0,0,0,10" AutomationProperties.Name="Settings sections">
+    <x:String>General</x:String><x:String>Scan defaults</x:String><x:String>Updates</x:String>
+  </RadioButtons>
+  <ScrollViewer Grid.Row="2" x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
     <StackPanel Spacing="12" Padding="0,0,12,8">
-    <Border Style="{StaticResource SettingsCard}">
+    <Border x:Name="AppearanceCard" Style="{StaticResource SettingsCard}">
       <StackPanel Spacing="8">
         <TextBlock Text="Appearance" Style="{StaticResource SettingsHeading}"/>
         <ComboBox x:Name="Theme" Header="App theme" AutomationProperties.Name="App theme">
@@ -37,27 +41,33 @@
         </ComboBox>
       </StackPanel>
     </Border>
-    <Border Style="{StaticResource SettingsCard}">
+    <Border x:Name="DefaultsCard" Style="{StaticResource SettingsCard}">
       <StackPanel Spacing="10">
-        <TextBlock Text="Browser and scan defaults" Style="{StaticResource SettingsHeading}"/>
+        <TextBlock Text="Browser" Style="{StaticResource SettingsHeading}"/>
         <Grid ColumnSpacing="8">
           <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <TextBox x:Name="BrowserPath" Header="Chromium browser executable" PlaceholderText="Detect Chrome or Edge automatically"
                    AutomationProperties.Name="Chromium browser executable"/>
           <Button Grid.Column="1" x:Name="BrowseBrowser" Content="Browse…" VerticalAlignment="Bottom"/>
         </Grid>
+        <Button x:Name="EditCredentials" Content="Service credentials…" Style="{ThemeResource SubtleButtonStyle}"/>
+      </StackPanel>
+    </Border>
+    <Border x:Name="ScanDefaultsCard" Style="{StaticResource SettingsCard}">
+      <StackPanel Spacing="10">
+        <TextBlock Text="Scan defaults" Style="{StaticResource SettingsHeading}"/>
         <ToggleSwitch x:Name="DefaultBrowser" Header="Enable browser checks by default"/>
         <NumberBox x:Name="DefaultMaxPages" Header="Maximum URL checks" Minimum="0" Maximum="100000" Style="{StaticResource LimitField}"/>
         <NumberBox x:Name="DefaultBrowserJobs" Header="Browser workers" Minimum="1" Maximum="4" Style="{StaticResource LimitField}"/>
         <NumberBox x:Name="DefaultQualityPages" Header="Pages for strict checks" Minimum="1" Maximum="20" Style="{StaticResource LimitField}"/>
         <Button x:Name="EditDefaults" Content="Advanced scan defaults…" Style="{ThemeResource SubtleButtonStyle}"/>
-        <Button x:Name="EditCredentials" Content="Service credentials…" Style="{ThemeResource SubtleButtonStyle}"/>
+        <Button x:Name="RestoreDefaults" Content="Restore scan defaults…" Style="{ThemeResource SubtleButtonStyle}"/>
       </StackPanel>
     </Border>
-    <Border Style="{StaticResource SettingsCard}">
+    <Border x:Name="BackgroundCard" Style="{StaticResource SettingsCard}">
       <StackPanel Spacing="10">
         <TextBlock Text="Background scans" Style="{StaticResource SettingsHeading}"/>
-        <ToggleSwitch x:Name="ScheduledAlerts" Header="Notify about scheduled scans"/>
+        <ToggleSwitch x:Name="ScheduledAlerts" Header="Notify when scans finish in the background"/>
         <ToggleSwitch x:Name="TrayOption" Header="Minimize to the notification area"/>
         <ToggleSwitch x:Name="PauseSchedules" Header="Pause automatic schedules"/>
         <ComboBox x:Name="ScheduledSites" Header="Scheduled site" AutomationProperties.Name="Scheduled site"/>
@@ -66,7 +76,7 @@
         <Button x:Name="RecoverScan" Content="Recover interrupted scan"/>
       </StackPanel>
     </Border>
-    <Border Style="{StaticResource SettingsCard}">
+    <Border x:Name="ProjectsCard" Style="{StaticResource SettingsCard}">
       <StackPanel Spacing="8">
         <TextBlock Text="Projects and reports" Style="{StaticResource SettingsHeading}"/>
         <Button x:Name="SaveProject" Content="Save current site as a project"/>
@@ -74,9 +84,11 @@
         <Button x:Name="ReportsFolder" Content="Open reports folder"/>
       </StackPanel>
     </Border>
-    <Border Style="{StaticResource SettingsCard}">
+    <Border x:Name="UpdatesCard" Style="{StaticResource SettingsCard}">
       <StackPanel Spacing="8">
         <TextBlock Text="Updates" Style="{StaticResource SettingsHeading}"/>
+        <TextBlock x:Name="InstallationPath" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <Button x:Name="InstallationFolder" Content="Open installation folder" Style="{ThemeResource SubtleButtonStyle}"/>
         <ToggleSwitch x:Name="AutoUpdate" Header="Download updates automatically"/>
         <Button x:Name="ReleasePage" Content="Check for updates"/>
         <TextBlock Text="Manual checks install available updates and restart Site Audit when your scan finishes."
@@ -85,7 +97,7 @@
     </Border>
     </StackPanel>
   </ScrollViewer>
-  <Border Grid.Row="2" Margin="0,8,12,0" Padding="0,10,0,0" BorderThickness="0,1,0,0"
+  <Border Grid.Row="3" Margin="0,8,12,0" Padding="0,10,0,0" BorderThickness="0,1,0,0"
           BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
     <Grid ColumnSpacing="12">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

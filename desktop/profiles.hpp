@@ -38,6 +38,7 @@ struct Field {
     unsigned low=0, high=0;
 };
 inline constexpr Field checks[]{
+    {"diagnostics",L"Include diagnostic evidence",nullptr,FieldKind::toggle},
     {"delivery",L"Security and cache headers",L"--delivery",FieldKind::toggle},
     {"indexable",L"Expect public pages to be indexable",L"--expect-indexable",FieldKind::toggle},
     {"media",L"Check sitemap media",L"--extension-fetches",FieldKind::toggle},
