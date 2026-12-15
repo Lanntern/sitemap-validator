@@ -80,6 +80,9 @@ struct Workspace {
     bool syncing=false,settingBaseline=false,running=false,compact=false;
     int columns=0;
     bool opened=false;
+#ifdef SITE_AUDIT_UI_SMOKE
+    unsigned smokeStep=0;
+#endif
     std::chrono::steady_clock::time_point started;
     explicit Workspace(Shell& controller):engine(controller){}
     template<typename T> T get(const wchar_t* name) const { return root.FindName(name).as<T>(); }
@@ -456,7 +459,46 @@ struct Workspace {
             });
         }
         if (requested.empty() && !pending.valid()) loading.clear();
+#ifdef SITE_AUDIT_UI_SMOKE
+        driveSmokeTest();
+#endif
     }
+#ifdef SITE_AUDIT_UI_SMOKE
+    void driveSmokeTest() {
+        wchar_t target[2048]{};
+        auto length=GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_SMOKE_TARGET",target,2048);
+        if (!length || length>=2048) return;
+        try {
+            if (smokeStep==0 && report && !baselines.empty()) {
+                smokeStep=1;
+                window.AppWindow().Resize({730,680});
+                combo(L"Baseline").SelectedIndex(1);
+            } else if (smokeStep==1 && report && report->compared) {
+                smokeStep=2;
+                auto filter=get<c::TextBox>(L"Filter");
+                filter.Focus(x::FocusState::Programmatic);
+                filter.Text(L"fixture-no-match-8391");
+                auto heading=get<c::TextBlock>(L"Heading").Text();
+                if (heading!=L"No matches" && !std::wstring_view(heading.c_str()).starts_with(L"No findings"))
+                    throw std::runtime_error("Findings did not filter");
+                address().Text(hstring(target));
+                engine.begin(to_string(address().Text()),combo(L"Mode").SelectedIndex());
+                if (!engine.busy()) throw std::runtime_error("WinUI scan did not start");
+            } else if (smokeStep==2 && running) {
+                smokeStep=3;
+                engine.stop();
+            } else if (smokeStep==3 && !running) {
+                smokeStep=4;
+                if (engine.statusText()!=L"Scan cancelled.") throw std::runtime_error("WinUI scan did not cancel");
+                window.Title(L"Site Audit interactions ready");
+            }
+        } catch (const std::exception& e) {
+            smokeStep=4;
+            trace(e.what());
+            window.Title(L"Site Audit interaction test failed");
+        }
+    }
+#endif
     void run() {
         if (engine.busy()) engine.stop();
         else {

@@ -26,8 +26,6 @@ item = function("GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
 post = function("PostMessageW", wintypes.BOOL, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 send = function("SendMessageW", wintypes.LPARAM, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 enabled = function("IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
-move_window = function("MoveWindow", wintypes.BOOL, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                       ctypes.c_int, ctypes.c_int, wintypes.BOOL)
 
 
 def until(test, message, seconds=45):
@@ -76,12 +74,12 @@ class Fixture(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        if payload:
-            try:
+        try:
+            self.end_headers()
+            if payload:
                 self.wfile.write(payload)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def desktop_test(executable):
@@ -155,17 +153,19 @@ def desktop_test(executable):
             if os.environ.get("SITE_AUDIT_TEST_WINUI"):
                 env.pop("SITE_AUDIT_CLASSIC")
                 env["SITE_AUDIT_WINUI_TEST"]="1"
+                expected_title = "Site Audit report ready"
+                if os.environ.get("SITE_AUDIT_UI_SMOKE"):
+                    env["SITE_AUDIT_WINUI_SMOKE_TARGET"] = base + "/slow.xml"
+                    expected_title = "Site Audit interactions ready"
                 process=launch()
                 try:
                     def ready():
                         if process.poll() is not None:
                             raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
-                        return find_window(None, "Site Audit report ready")
-                    hwnd=until(ready, "WinUI could not render the saved report", seconds=25)
-                    assert move_window(hwnd, 0, 0, 730, 680, True)
-                    script = Path(__file__).with_name("test_winui_controls.ps1")
-                    subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                                    "-File", str(script), str(hwnd), base], timeout=55, check=True)
+                        if find_window(None, "Site Audit interaction test failed"):
+                            raise AssertionError("WinUI interaction test failed")
+                        return find_window(None, expected_title)
+                    hwnd=until(ready, "WinUI did not reach " + expected_title, seconds=30)
                     post(hwnd, 0x0010, 0, 0)
                     assert process.wait(timeout=10)==0
                 finally:

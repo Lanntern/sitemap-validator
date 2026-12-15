@@ -643,7 +643,7 @@ public:
         if (page && routes.empty()) throw std::runtime_error("This finding has no retestable same-site pages.");
         if (!page) routes.clear();
         address=win::wide(row->target);
-        mode=rule=="performance.scroll_stalls"?4:rule.starts_with("performance.") || rule.starts_with("a11y.")?3:
+        mode=rule.starts_with("performance.")?4:rule.starts_with("a11y.")?3:
              rule.starts_with("browser.") || rule.starts_with("html.")?2:0;
         notice.clear();
         start({}, {}, rule, routes);
