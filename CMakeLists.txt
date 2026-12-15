@@ -39,6 +39,7 @@ if(WIN32)
     target_link_libraries(desktop_support INTERFACE audit_engine ${SODIUM_LIB})
     file(STRINGS "macos/VERSION" APP_VERSION LIMIT_COUNT 1)
     add_executable(site-audit-launcher WIN32 desktop/launcher.cpp desktop/icon.rc)
+    target_include_directories(site-audit-launcher PRIVATE desktop)
     set_target_properties(site-audit-launcher PROPERTIES OUTPUT_NAME "Site Audit")
     target_link_libraries(site-audit-launcher PRIVATE desktop_support)
     target_compile_definitions(site-audit-launcher PRIVATE
