@@ -100,8 +100,9 @@ if(BUILD_TESTING)
             ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audit.py)
         if(SITE_AUDIT_WINUI)
             # RFC 8032 test vector. This launcher is only used for the package smoke test.
-            add_executable(desktop-test-launcher WIN32 desktop/launcher.cpp)
+            add_executable(desktop-test-launcher WIN32 desktop/launcher.cpp desktop/app.rc)
             target_link_libraries(desktop-test-launcher PRIVATE desktop_support comctl32 shell32 ole32 advapi32)
+            target_link_options(desktop-test-launcher PRIVATE /MANIFEST:NO)
             target_compile_definitions(desktop-test-launcher PRIVATE SITE_AUDIT_UPDATE_TEST SITE_AUDIT_VERSION="0.0.0"
                 SITE_AUDIT_KEY="11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
         endif()
