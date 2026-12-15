@@ -114,11 +114,7 @@ struct Workspace {
     explicit Workspace(Shell& controller):engine(controller){}
     ~Workspace() {
         if (pending.valid()) pending.wait();
-        if (browser) {
-            try { browser.Close(); } catch (...) {}
-            browser=nullptr;
-        }
-        initializing=nullptr;
+        closeBrowser();
         if (webCore) FreeLibrary(webCore);
         if (webLoader) FreeLibrary(webLoader);
         if (!webRuntimeDirectory.empty()) {
@@ -129,6 +125,13 @@ struct Workspace {
             std::error_code ec;
             fs::remove_all(reportDirectory,ec);
         }
+    }
+    void closeBrowser() {
+        if (browser) {
+            try { browser.Close(); } catch (...) {}
+            browser=nullptr;
+        }
+        initializing=nullptr;
     }
     template<typename T> T get(const wchar_t* name) const {
         auto element=root.FindName(name);
@@ -835,7 +838,7 @@ struct Workspace {
         timer=x::DispatcherTimer();
         timer.Interval(200ms);
         timer.Tick([this](auto&&,auto&&){guard([this]{tick();});});
-        window.Closed([this](auto&&,auto&&){timer.Stop();});
+        window.Closed([this](auto&&,auto&&){timer.Stop();closeBrowser();});
         trace("history");
         historyList();
         select();
