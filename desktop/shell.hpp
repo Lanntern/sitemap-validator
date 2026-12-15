@@ -1,5 +1,6 @@
 #pragma once
 #include "model.hpp"
+#include "windows_shell.hpp"
 #include "audit.hpp"
 #include <set>
 
@@ -16,6 +17,16 @@ struct Shell {
     virtual void stop() = 0;
     virtual void view(bool) = 0;
     virtual void startupReady() = 0;
+    virtual void attachShell(HWND handle) = 0;
+    virtual void refreshTray() = 0;
+    virtual void updateShell() = 0;
+    virtual bool wantsExit() const = 0;
+    virtual bool hasRecovery() const = 0;
+    virtual void recoverScan() = 0;
+    virtual void runSchedule(const string& target) = 0;
+    virtual system_ui::Action takeAction() = 0;
+    virtual void reportFor(const std::wstring& key) = 0;
+    virtual void checkForUpdates() = 0;
     virtual void configureSchedules(bool enabled) = 0;
     virtual std::wstring scheduleStatus(const string& target) = 0;
     virtual void retest(const string& rule, const std::set<string>& urls) = 0;
