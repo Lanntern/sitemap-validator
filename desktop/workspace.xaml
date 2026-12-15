@@ -54,6 +54,7 @@
         </StackPanel>
         <ScrollViewer x:Name="Details" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollMode="Disabled">
           <StackPanel Spacing="16" Padding="0,6,14,24">
+            <StackPanel.Transitions><TransitionCollection><EntranceThemeTransition/></TransitionCollection></StackPanel.Transitions>
             <StackPanel Spacing="5">
               <TextBlock x:Name="Site" FontSize="28" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" IsTextSelectionEnabled="True"/>
               <TextBlock x:Name="Meta" Opacity=".72" TextWrapping="Wrap"/>
@@ -67,6 +68,7 @@
             </ScrollViewer>
             <Grid x:Name="Scores" ColumnSpacing="10" RowSpacing="10" />
             <TextBlock x:Name="Heading" Text="Findings" FontSize="20" FontWeight="SemiBold"/>
+            <ComboBox x:Name="Topic" AutomationProperties.Name="Category" Visibility="Collapsed"/>
             <Grid ColumnSpacing="8" x:Name="Filters">
               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <TextBox x:Name="Filter" PlaceholderText="Filter by rule, issue or URL" AutomationProperties.Name="Filter findings"/>

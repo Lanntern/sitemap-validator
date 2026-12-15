@@ -123,7 +123,7 @@ using State = std::variant<Idle, Running, Stopping>;
 static_assert(std::is_nothrow_move_constructible_v<Running>);
 static_assert(std::is_nothrow_move_constructible_v<Stopping>);
 
-class Window final : public Shell {
+class Window final : public desktop::Shell {
     bool modern = false;
     std::wstring address;
     int mode = 0;

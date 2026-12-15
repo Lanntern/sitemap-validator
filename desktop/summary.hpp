@@ -5,6 +5,52 @@
 #include <tuple>
 
 namespace desktop {
+inline string category(const string& code) {
+    static const std::map<string,string> labels{
+        {"performance","Performance"},
+        {"budget","Performance"},
+        {"quality","Performance"},
+        {"cache","Caching"},
+        {"cdn","Caching"},
+        {"a11y","Accessibility"},
+        {"forms","Accessibility"},
+        {"css","Design and DOM"},
+        {"dom","Design and DOM"},
+        {"layout","Design and DOM"},
+        {"copy","Content"},
+        {"i18n","Content"},
+        {"headers","Security headers"},
+        {"delivery","Security headers"},
+        {"privacy","Privacy"},
+        {"analytics","Privacy"},
+        {"http","HTTP"},
+        {"fetch","HTTP"},
+        {"setup","Site setup"},
+        {"browser","Browser"},
+        {"scenario","Browser"},
+        {"cross_browser","Browser"},
+        {"seo","Search and discovery"},
+        {"page","Search and discovery"},
+        {"policy","Search and discovery"},
+        {"migration","Search and discovery"},
+        {"extension","Search and discovery"},
+        {"crawler_log","Search and discovery"},
+        {"sitemap","Search and discovery"},
+        {"lastmod","Search and discovery"},
+        {"hreflang","Search and discovery"},
+        {"discovery","Search and discovery"},
+        {"robots","Search and discovery"},
+        {"llms","Search and discovery"},
+        {"search_console","Search and discovery"},
+        {"url","Search and discovery"},
+        {"html","Search and discovery"},
+        {"image","Search and discovery"},
+        {"news","Search and discovery"},
+        {"video","Search and discovery"},
+    };
+    auto found=labels.find(code.substr(0,code.find('.')));
+    return found==labels.end()?"Other":found->second;
+}
 struct Summary {
     std::array<int,6> scores{-1,-1,-1,-1,-1,-1};
     struct Issue {

@@ -64,6 +64,8 @@ struct Workspace {
     x::FrameworkElement root{nullptr};
     x::DispatcherTimer timer{nullptr};
     std::vector<size_t> visible;
+    std::vector<string> topics;
+
     std::optional<Summary> report;
     std::future<Summary> pending;
     std::wstring requested,loading;
@@ -83,7 +85,10 @@ struct Workspace {
     }
     template<typename F> void guard(F action) noexcept {
         try { action(); }
-        catch (winrt::hresult_error const& e) { notice(e.message()); }
+        catch (winrt::hresult_error const& e) {
+            if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) fwprintf(stderr,L"UI error: %08X %ls\n",static_cast<unsigned>(e.code().value),e.message().c_str());
+            notice(e.message());
+        }
         catch (const std::exception& e) { notice(to_hstring(e.what())); }
     }
     template<typename F> void click(const wchar_t* name,F action) {
@@ -99,6 +104,7 @@ struct Workspace {
     void resetOptions() {
         combo(L"Mode").SelectedIndex(0);
         auto url=target();
+
         auto config=profiles::settings(engine.storage());
         auto schedule=config["sites"][url]["schedule"].asString();
         combo(L"Frequency").SelectedIndex(schedule=="daily"?1:schedule=="weekly"?2:0);
@@ -143,7 +149,7 @@ struct Workspace {
             title.TextTrimming(x::TextTrimming::CharacterEllipsis);
             title.MaxWidth(198);
             entry.Children().Append(title);
-            entry.Children().Append(text(row.time+L" UTC",12,.7));
+            entry.Children().Append(text(hstring(row.time+L" UTC"),12,.7));
             list.Items().Append(entry);
             if (model.selected_index()==i) list.SelectedIndex(static_cast<int>(visible.size()));
             visible.push_back(i);
@@ -227,6 +233,7 @@ struct Workspace {
         if (!report) return;
         const char* levels[]={"","error","warning","near_miss","info"};
         auto level=levels[std::clamp(combo(L"Severity").SelectedIndex(),0,4)];
+        auto topic=combo(L"Topic").SelectedIndex();
         auto query=lower(to_string(get<c::TextBox>(L"Filter").Text()));
         auto list=get<c::StackPanel>(L"Issues").Children();
         list.Clear();
@@ -234,6 +241,7 @@ struct Workspace {
         auto selected=engine.historyModel().selected();
         auto origin=selected?parse_url(selected->target):std::nullopt;
         for (auto& issue:report->groups) {
+            if (topic>0 && static_cast<size_t>(topic)<topics.size() && category(issue.code)!=topics[topic]) continue;
             if ((*level && issue.severity!=level) || !issue.search.contains(query)) continue;
             if (++count>limit) continue;
             c::Expander exp;
@@ -258,7 +266,7 @@ struct Workspace {
             string links;
             size_t shownCount=0;
             for (auto& url:issue.urls) {
-                if (++shownCount>30) { links+="See full report for remaining URLs"; break; }
+                if (++shownCount>30) { links+="\nSee full report for remaining URLs"; break; }
                 if (!links.empty()) links+='\n';
                 links+=origin && url.starts_with(origin->origin+"/")?url.substr(origin->origin.size()):url;
             }
@@ -295,6 +303,15 @@ struct Workspace {
         if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit rendering");
         columns=0;
         cards();
+        std::set<string> kinds;
+        for (auto& issue:report->groups) kinds.insert(category(issue.code));
+        topics={"All categories"};
+        topics.insert(topics.end(),kinds.begin(),kinds.end());
+        auto picker=combo(L"Topic");
+        picker.Items().Clear();
+        for (auto& topic:topics) picker.Items().Append(winrt::box_value(label(topic)));
+        picker.SelectedIndex(0);
+        display(L"Topic",kinds.size()>1);
         get<c::TextBox>(L"Filter").Text(L"");
         combo(L"Severity").SelectedIndex(0);
         limit=24;
@@ -316,7 +333,7 @@ struct Workspace {
             if (engine.statusText().find(L" finding")!=std::wstring::npos) {
                 historyList();
                 select();
-            } else notice(engine.statusText());
+            } else notice(hstring(engine.statusText()));
         }
     }
     void tick() {
@@ -324,6 +341,12 @@ struct Workspace {
         if (running) {
             auto event=engine.progress();
             auto stage=event.get("stage","preparing").asString();
+            static const std::map<string,string> actions{
+                {"pages","Checking pages"},{"sitemaps","Reading sitemaps"},{"browser","Testing in browser"},
+                {"browser-start","Starting browser"},{"robots","Reading robots.txt"},{"page-policy","Checking page policies"},
+                {"reachability","Following internal links"},{"pagespeed","Requesting PageSpeed measurements"}
+            };
+            if (auto match=actions.find(stage);match!=actions.end()) stage=match->second;
             std::replace(stage.begin(),stage.end(),'-',' ');
             if (!stage.empty()) stage[0]=static_cast<char>(std::toupper(static_cast<unsigned char>(stage[0])));
             auto done=event["completed"].asUInt64(),total=event["total"].asUInt64();
@@ -352,7 +375,7 @@ struct Workspace {
         if (engine.busy()) engine.stop();
         else {
             engine.begin(to_string(address().Text()),combo(L"Mode").SelectedIndex());
-            if (!engine.busy()) notice(engine.statusText());
+            if (!engine.busy()) notice(hstring(engine.statusText()));
         }
         tick();
     }
@@ -406,6 +429,7 @@ struct Workspace {
         auto filter=[this](auto&&,auto&&){guard([this]{limit=24;issues();});};
         get<c::TextBox>(L"Filter").TextChanged(filter);
         combo(L"Severity").SelectionChanged(filter);
+        combo(L"Topic").SelectionChanged(filter);
         root.SizeChanged([this](auto&&,auto&&){guard([this]{ layout(); });});
         get<c::Grid>(L"Main").SizeChanged([this](auto&&,auto&&){guard([this]{cards();});});
         timer=x::DispatcherTimer();
@@ -445,10 +469,11 @@ bool runFluent(Shell& controller) {
     if (!length || length>=32768) return false;
     auto path=fs::path(file).parent_path()/"Microsoft.WindowsAppRuntime.Bootstrap.dll";
     auto dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!dll) return false;
+    if (!dll) { fprintf(stderr,"Bootstrap DLL unavailable %lu\n",GetLastError()); return false; }
     using Bootstrap=HRESULT(WINAPI*)(UINT32,PCWSTR,UINT64);
     auto init=reinterpret_cast<Bootstrap>(GetProcAddress(dll,"MddBootstrapInitialize"));
-    if (!init || FAILED(init(0x00010008,nullptr,0))) return false;
+    auto result=init?init(0x00010008,nullptr,0):E_NOINTERFACE;
+    if (FAILED(result)) { fprintf(stderr,"Runtime unavailable %08lX\n",result); return false; }
     winrt::init_apartment(winrt::apartment_type::single_threaded);
     Workspace workspace(controller);
     x::Application::Start([&](auto&&){winrt::make<App>(workspace);});

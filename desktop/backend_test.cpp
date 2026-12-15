@@ -1,5 +1,6 @@
 #include "update.hpp"
 #include "profiles.hpp"
+#include "summary.hpp"
 #include <iostream>
 
 static void check(bool result) {
@@ -7,6 +8,17 @@ static void check(bool result) {
 }
 int main() {
     check(sodium_init()>=0);
+    Report report;
+    report.target="https://example.com/";
+    report.browsers[0]["quality"]["lab"]["score"]=94;
+    report.browsers[1]["quality"]["lab"]["score"]=62;
+    report.browsers[1]["quality"]["lab"]["cls"]=0.0001;
+    report.browsers[1]["quality"]["cache"]["score"]=0;
+    for (auto url:{"https://example.com/a","https://example.com/b"}) report.add("warning","sample",url,"same");
+    auto s=desktop::Summary(report);
+    check(s.scores[0]==62 && s.scores[1]==0 && s.scores[2]==-1 && s.scores[4]==100);
+    check(s.groups.size()==1 && s.groups[0].urls.size()==2);
+    check(desktop::category("a11y.contrast")=="Accessibility");
     namespace fs=std::filesystem;
     auto folder=fs::temp_directory_path()/("audit-test-"+std::to_string(randombytes_random()));
     check(fs::create_directory(folder));
