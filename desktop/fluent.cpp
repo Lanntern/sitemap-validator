@@ -8,6 +8,7 @@
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Microsoft.UI.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
@@ -59,9 +60,21 @@ c::TextBlock text(hstring const& content,double size=14,double opacity=1) {
     t.TextWrapping(x::TextWrapping::Wrap);
     return t;
 }
-x::Media::SolidColorBrush color(int score) {
-    using Color=winrt::Windows::UI::Color;
-    return x::Media::SolidColorBrush(score>=90?Color{255,17,161,124}:score>=50?Color{255,219,146,25}:Color{255,223,74,89});
+using Color=winrt::Windows::UI::Color;
+bool highContrast() {
+    HIGHCONTRASTW settings{};
+    settings.cbSize=sizeof settings;
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof settings,&settings,0) &&
+        (settings.dwFlags&HCF_HIGHCONTRASTON)!=0;
+}
+Color systemColor(int index) {
+    const auto value=GetSysColor(index);
+    return {255,GetRValue(value),GetGValue(value),GetBValue(value)};
+}
+Color scoreColor(int score,bool dark) {
+    if (highContrast()) return systemColor(COLOR_WINDOWTEXT);
+    if (dark) return score>=90?Color{255,104,224,191}:score>=50?Color{255,255,191,98}:Color{255,255,133,135};
+    return score>=90?Color{255,8,121,97}:score>=50?Color{255,151,89,0}:Color{255,189,48,57};
 }
 void trace(const std::string& stage) {
     if (!GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) return;
@@ -74,6 +87,8 @@ struct Workspace {
     x::Window window{nullptr};
     x::FrameworkElement root{nullptr};
     x::FrameworkElement settings{nullptr};
+    x::FrameworkElement reportView{nullptr};
+    bool customCaption=false;
     x::DispatcherTimer timer{nullptr};
     std::vector<size_t> visible;
     std::vector<string> topics;
@@ -96,6 +111,7 @@ struct Workspace {
     template<typename T> T get(const wchar_t* name) const {
         auto element=root.FindName(name);
         if (!element && settings) element=settings.FindName(name);
+        if (!element && reportView) element=reportView.FindName(name);
         return element.as<T>();
     }
     c::TextBox address() const { return get<c::TextBox>(L"Address"); }
@@ -125,9 +141,28 @@ struct Workspace {
     void applyTheme(const string& value) {
         root.RequestedTheme(value=="dark"?x::ElementTheme::Dark:value=="light"?x::ElementTheme::Light:x::ElementTheme::Default);
     }
+    void captionColors() {
+        if (!customCaption) return;
+        auto bar=window.AppWindow().TitleBar();
+        const auto transparent=winrt::box_value(Color{0,0,0,0}).as<winrt::Windows::Foundation::IReference<Color>>();
+        bar.ButtonBackgroundColor(transparent);
+        bar.ButtonInactiveBackgroundColor(transparent);
+        if (highContrast()) {
+            bar.ButtonForegroundColor(nullptr);
+            bar.ButtonInactiveForegroundColor(nullptr);
+            return;
+        }
+        const bool dark=root.ActualTheme()==x::ElementTheme::Dark;
+        auto caption=winrt::box_value(dark?Color{255,243,243,243}:Color{255,29,29,29})
+            .as<winrt::Windows::Foundation::IReference<Color>>();
+        auto inactive=winrt::box_value(dark?Color{255,168,168,168}:Color{255,97,97,97})
+            .as<winrt::Windows::Foundation::IReference<Color>>();
+        bar.ButtonForegroundColor(caption);
+        bar.ButtonInactiveForegroundColor(inactive);
+    }
     void showSettings(bool show) {
         settingsOpen=show;
-        for (auto name:{L"ScanToolbar",L"ScanOptions",L"ScanBody"}) display(name,!show);
+        for (auto name:{L"ScanControls",L"ScanBody"}) display(name,!show);
         display(L"SettingsHost",show);
         get<c::Grid>(L"Side").IsHitTestVisible(!show);
         get<c::ListView>(L"History").IsEnabled(!show && !running);
@@ -342,14 +377,17 @@ struct Workspace {
             const auto& row=model.rows()[i];
             if (!query.empty() && !lower(row.target).contains(query)) continue;
             c::StackPanel entry;
-            entry.Padding({4,9,4,9});
+            entry.Padding({2,7,2,7});
             entry.Spacing(3);
             auto title=text(label(siteName(row.target)));
             title.TextWrapping(x::TextWrapping::NoWrap);
             title.TextTrimming(x::TextTrimming::CharacterEllipsis);
-            title.MaxWidth(198);
+            title.MaxWidth(170);
+            title.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
             entry.Children().Append(title);
-            entry.Children().Append(text(hstring(row.time+L" UTC"),12,.7));
+            auto metadata=row.time+L" UTC";
+            if (!row.findings.empty()) metadata+=L"  ·  "+row.findings+(row.findings==L"1"?L" finding":L" findings");
+            entry.Children().Append(text(hstring(metadata),11,.72));
             list.Items().Append(entry);
             if (model.selected_index()==i) list.SelectedIndex(static_cast<int>(visible.size()));
             visible.push_back(i);
@@ -378,7 +416,7 @@ struct Workspace {
         if (!pending.valid()) loading.clear();
         report.reset();
         display(L"Start",!row);
-        display(L"Details",false);
+        display(L"ReportHost",false);
         address().Text(row?label(row->target):hstring{});
         resetOptions();
         notice(row?L"Opening scan…":L"");
@@ -388,8 +426,11 @@ struct Workspace {
     void cards() {
         if (!report) return;
         auto grid=get<c::Grid>(L"Scores");
-        auto width=get<c::Grid>(L"Main").ActualWidth();
-        int n=width>920?6:width>510?3:2;
+        auto main=get<c::Grid>(L"Main");
+        auto padding=main.Padding();
+        auto width=main.ActualWidth()-padding.Left-padding.Right-48;
+        int n=width>=732?6:width>=420?3:width>=245?2:1;
+        const bool dark=root.ActualTheme()==x::ElementTheme::Dark;
         if (n==columns) return;
         columns=n;
         grid.Children().Clear();
@@ -412,37 +453,37 @@ struct Workspace {
                 row.Height({1,x::GridUnitType::Auto});
                 grid.RowDefinitions().Append(row);
             }
-            c::Border tile;
-            tile.CornerRadius({12,12,12,12});
-            tile.Background(x::Media::SolidColorBrush(winrt::Windows::UI::Color{15,125,133,145}));
-            tile.Padding({4,14,4,12});
             c::StackPanel stack;
-            stack.Spacing(8);
+            stack.Padding({2,8,2,5});
+            stack.Spacing(7);
             c::Grid circle;
-            circle.Width(76);
-            circle.Height(76);
+            circle.Width(62);
+            circle.Height(62);
             c::ProgressRing ring;
-            ring.Width(76);
-            ring.Height(76);
+            ring.Width(62);
+            ring.Height(62);
             ring.IsIndeterminate(false);
             ring.IsActive(true);
             ring.Maximum(100);
             ring.Value(value);
-            ring.Foreground(color(value));
-            ring.Background(x::Media::SolidColorBrush(winrt::Windows::UI::Color{45,128,128,128}));
+            auto tone=x::Media::SolidColorBrush(scoreColor(value,dark));
+            ring.Foreground(tone);
+            ring.Background(x::Media::SolidColorBrush(highContrast()?systemColor(COLOR_GRAYTEXT):Color{37,125,133,145}));
             circle.Children().Append(ring);
-            auto number=text(to_hstring(value),22);
+            auto number=text(to_hstring(value),21);
+            number.Foreground(tone);
+            number.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
             number.HorizontalAlignment(x::HorizontalAlignment::Center);
             number.VerticalAlignment(x::VerticalAlignment::Center);
             circle.Children().Append(number);
             stack.Children().Append(circle);
-            auto name=text(names[i],13);
+            auto name=text(names[i],12);
+            name.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
             name.TextAlignment(x::TextAlignment::Center);
             stack.Children().Append(name);
-            tile.Child(stack);
-            c::Grid::SetColumn(tile,index%n);
-            c::Grid::SetRow(tile,index/n);
-            grid.Children().Append(tile);
+            c::Grid::SetColumn(stack,index%n);
+            c::Grid::SetRow(stack,index/n);
+            grid.Children().Append(stack);
             ++index;
         }
     }
@@ -477,7 +518,12 @@ struct Workspace {
             else if (issue.status=="unverified") badge+=" · Unverified";
             else if (issue.status=="recurring") badge+=" · Recurring";
             if (issue.urls.size()>1) badge+="   "+std::to_string(issue.urls.size())+" URLs";
-            heading.Children().Append(text(label(badge),12,.76));
+            auto status=text(label(badge),11);
+            status.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+            if (issue.severity=="error" || issue.severity=="warning")
+                status.Foreground(x::Media::SolidColorBrush(scoreColor(issue.severity=="error"?0:50,
+                    root.ActualTheme()==x::ElementTheme::Dark)));
+            heading.Children().Append(status);
             heading.Children().Append(text(label(issue.message)));
             exp.Header(heading);
             c::StackPanel body;
@@ -545,7 +591,7 @@ struct Workspace {
             get<c::TextBlock>(L"Changes").Text(hstring(summary));
         }
         display(L"Copy",!report->task.empty());
-        display(L"Details",true);
+        display(L"ReportHost",true);
         notice(L"");
         if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit rendering");
         trace("cards");
@@ -565,7 +611,7 @@ struct Workspace {
         limit=24;
         issues();
 
-        get<c::ScrollViewer>(L"Details").ChangeView(nullptr,winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
+        reportView.as<c::ScrollViewer>().ChangeView(nullptr,winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
         if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) { trace("rendered"); window.Title(L"Site Audit report ready"); }
     }
     void busy(bool active) {
@@ -648,6 +694,14 @@ struct Workspace {
         if (!length || length>=2048) return;
         try {
             if (smokeStep==0 && report && !baselines.empty()) {
+                auto composition=window.SystemBackdrop().try_as<x::Media::MicaBackdrop>();
+                if (!composition || composition.Kind()!=winrt::Microsoft::UI::Composition::SystemBackdrops::MicaKind::BaseAlt)
+                    throw std::runtime_error("Mica workspace backdrop is missing");
+                if (customCaption && (!window.ExtendsContentIntoTitleBar() ||
+                    get<c::Grid>(L"TitleBar").Visibility()!=shown))
+                    throw std::runtime_error("Integrated title bar is missing");
+                if (get<c::Grid>(L"ReportHost").Visibility()!=shown)
+                    throw std::runtime_error("Report surface is missing");
                 smokeStep=1;
                 window.AppWindow().Resize({730,680});
                 openSettings();
@@ -698,8 +752,16 @@ struct Workspace {
     void layout() {
         auto narrow=root.ActualWidth()<860;
         if (narrow!=compact) { compact=narrow; display(L"Side",!compact); }
-        auto margin=root.ActualWidth()<620?12.f:28.f;
-        get<c::Grid>(L"Main").Padding({margin,20,margin,10});
+        auto margin=root.ActualWidth()<620?10.f:18.f;
+        get<c::Grid>(L"Main").Padding({margin,12,margin+4,18});
+        if (customCaption) {
+            auto bar=window.AppWindow().TitleBar();
+            const auto context=root.XamlRoot();
+            const auto scale=context?context.RasterizationScale():1.0;
+            auto header=get<c::Grid>(L"TitleBar");
+            header.Height(std::max(32.0,bar.Height()/scale));
+            header.Padding({16+bar.LeftInset()/scale,0,8+bar.RightInset()/scale,0});
+        }
         cards();
     }
     void open() {
@@ -708,13 +770,27 @@ struct Workspace {
         window.Title(L"Site Audit");
         auto icon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_SITE_AUDIT));
         if (icon) window.AppWindow().SetIcon(winrt::Microsoft::UI::GetIconIdFromIcon(icon));
-        window.SystemBackdrop(x::Media::MicaBackdrop());
+        x::Media::MicaBackdrop backdrop;
+        backdrop.Kind(winrt::Microsoft::UI::Composition::SystemBackdrops::MicaKind::BaseAlt);
+        window.SystemBackdrop(backdrop);
         trace("XAML");
         root=x::Markup::XamlReader::Load(workspace_xaml).as<x::FrameworkElement>();
         trace("content");
         settings=x::Markup::XamlReader::Load(settings_xaml).as<x::FrameworkElement>();
+        reportView=x::Markup::XamlReader::Load(report_xaml).as<x::FrameworkElement>();
         get<c::Grid>(L"SettingsHost").Children().Append(settings);
+        get<c::Grid>(L"ReportHost").Children().Append(reportView);
         window.Content(root);
+        customCaption=winrt::Microsoft::UI::Windowing::AppWindowTitleBar::IsCustomizationSupported();
+        display(L"TitleBar",customCaption);
+        if (customCaption) {
+            window.ExtendsContentIntoTitleBar(true);
+            window.SetTitleBar(get<c::Grid>(L"TitleBar"));
+        }
+        captionColors();
+        root.ActualThemeChanged([this](auto&&,auto&&) {
+            guard([this]{captionColors();columns=0;cards();issues();});
+        });
         guard([this]{
             const auto config=profiles::settings(engine.storage());
             applyTheme(config["desktop"].get("theme","system").asString());
