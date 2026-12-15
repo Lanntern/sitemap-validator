@@ -29,6 +29,7 @@
       <Button x:Name="ReportsFolder" Content="Open reports folder"/>
       <Button x:Name="ReleasePage" Content="Check for updates"/>
     </StackPanel>
+    <ToggleSwitch x:Name="AutoUpdate" Header="Download updates automatically"/>
     <Button x:Name="SaveSettings" Content="Save settings" Style="{ThemeResource AccentButtonStyle}"/>
     <TextBlock x:Name="SettingsStatus" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
   </StackPanel>

@@ -769,11 +769,24 @@ public:
         if (readyEvent) SetEvent(readyEvent.get());
     }
 
+    void checkForUpdates() override {
+        auto directory=executable_directory();
+        auto launcher=system_ui::launch_path(directory);
+        if (launcher.filename()!=L"Site Audit.exe") throw std::runtime_error("This build has no update launcher.");
+        std::wstring argument=L"--check-updates";
+        const auto parent=directory.parent_path().filename();
+        if (parent==L"updates" || parent==L"installed-updates") {
+            auto version=directory.filename().wstring();
+            if (version.starts_with(L'v')) argument+=L"="+version.substr(1);
+        }
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(visibleWindow,L"open",launcher.c_str(),
+                         argument.c_str(),launcher.parent_path().c_str(),SW_SHOWNORMAL))<=32)
+            throw std::runtime_error("Cannot open the update launcher.");
+    }
+
     void configureSchedules(bool enabled) override {
-        auto installation=executable_directory();
-        if (installation.parent_path().filename()==L"updates") installation=installation.parent_path().parent_path();
-        auto launcher=installation/L"Site Audit.exe";
-        if (enabled && !fs::is_regular_file(launcher))
+        auto launcher=system_ui::launch_path(executable_directory());
+        if (enabled && launcher.filename()!=L"Site Audit.exe")
             throw std::runtime_error("Install the portable package to enable background scans.");
         wchar_t system[MAX_PATH]{};
         auto length=GetSystemDirectoryW(system,MAX_PATH);

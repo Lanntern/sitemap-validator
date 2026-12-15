@@ -136,6 +136,13 @@ Action parse_action(std::wstring_view argument) {
 fs::path launch_path(const fs::path& directory) {
     auto root=directory;
     if (root.parent_path().filename()==L"updates") root=root.parent_path().parent_path();
+    if (root.parent_path().filename()==L"installed-updates") {
+        wchar_t location[32768]{};
+        DWORD bytes=sizeof location;
+        if (RegGetValueW(HKEY_LOCAL_MACHINE,L"Software\\Lanntern\\Site Audit",L"InstallDirectory",
+                         RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,location,&bytes)==ERROR_SUCCESS)
+            root=location;
+    }
     auto launcher=root/L"Site Audit.exe";
     return fs::is_regular_file(launcher)?launcher:directory/L"site-audit-desktop.exe";
 }

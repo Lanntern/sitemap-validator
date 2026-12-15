@@ -51,7 +51,7 @@ try {
     Assert-EmbeddedIcon $Launch
     Assert-EmbeddedIcon (Join-Path $Directory 'site-audit-desktop.exe')
     foreach ($file in @('Site Audit.exe','site-audit-desktop.exe','site-audit.exe',
-                        'disable-updates','resources.pri','Microsoft.WindowsAppRuntime.Bootstrap.dll')) {
+                        'installed-mode.txt','resources.pri','Microsoft.WindowsAppRuntime.Bootstrap.dll')) {
         if (!(Test-Path -LiteralPath (Join-Path $Directory $file) -PathType Leaf)) { throw "Missing $file." }
     }
     if ((& (Join-Path $Directory 'site-audit.exe') --version) -notmatch '^site-audit \d+\.\d+\.\d+$' -or

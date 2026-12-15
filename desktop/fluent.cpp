@@ -144,6 +144,7 @@ struct Workspace {
         get<c::TextBox>(L"BrowserPath").Text(label(prefs.get("browser_path","").asString()));
         get<c::ToggleSwitch>(L"ScheduledAlerts").IsOn(prefs.get("notifications",true).asBool());
         get<c::ToggleSwitch>(L"TrayOption").IsOn(prefs.get("tray",false).asBool());
+        get<c::ToggleSwitch>(L"AutoUpdate").IsOn(prefs.get("automatic_updates",true).asBool());
         get<c::ToggleSwitch>(L"PauseSchedules").IsOn(prefs.get("schedules_paused",false).asBool());
         auto picker=combo(L"ScheduledSites");
         picker.Items().Clear();
@@ -188,6 +189,7 @@ struct Workspace {
         defaults["browser"]=get<c::ToggleSwitch>(L"DefaultBrowser").IsOn();
         prefs["notifications"]=get<c::ToggleSwitch>(L"ScheduledAlerts").IsOn();
         prefs["tray"]=get<c::ToggleSwitch>(L"TrayOption").IsOn();
+        prefs["automatic_updates"]=get<c::ToggleSwitch>(L"AutoUpdate").IsOn();
         prefs["schedules_paused"]=get<c::ToggleSwitch>(L"PauseSchedules").IsOn();
         prefs["browser_path"]=browser;
         auto theme=combo(L"Theme").SelectedIndex();
@@ -728,7 +730,7 @@ struct Workspace {
         combo(L"ScheduledSites").SelectionChanged([this](auto&&,auto&&){ guard([this]{showScheduleStatus();}); });
         click(L"BrowseBrowser",[this]{ browseBrowser(); });
         click(L"ReportsFolder",[this]{ openLocation((engine.storage()/L"reports").c_str()); });
-        click(L"ReleasePage",[this]{ openLocation(L"https://github.com/Lanntern/sitemap-validator/releases/latest"); });
+        click(L"ReleasePage",[this]{ engine.checkForUpdates(); });
         click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
         click(L"New",[this]{ engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });

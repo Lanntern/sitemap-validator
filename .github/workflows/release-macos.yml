@@ -129,7 +129,16 @@ jobs:
           shopt -s nullglob
           patches=(dist/Site-Audit-arm64-*.delta)
           python3 macos/release.py appcast "$archive" dist/appcast-arm64.xml "$VERSION" "${patches[@]}"
-          python3 desktop/release.py
+          previous_windows=()
+          for previous in $(gh release list --exclude-drafts --exclude-pre-releases --limit 4 --json tagName --jq '.[].tagName'); do
+            [[ "$previous" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            folder="$RUNNER_TEMP/windows-delta/$previous"
+            mkdir -p "$folder"
+            if gh release download "$previous" --pattern Site-Audit-Windows-x64.zip --dir "$folder"; then
+              previous_windows+=("$folder/Site-Audit-Windows-x64.zip")
+            fi
+          done
+          python3 desktop/release.py "${previous_windows[@]}"
           (cd dist && sha256sum * > SHA256SUMS)
           assets=(dist/*)
           if gh release view "$tag" --json isDraft --jq '.isDraft' >/dev/null 2>&1; then

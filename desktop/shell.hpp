@@ -26,6 +26,7 @@ struct Shell {
     virtual void runSchedule(const string& target) = 0;
     virtual system_ui::Action takeAction() = 0;
     virtual void reportFor(const std::wstring& key) = 0;
+    virtual void checkForUpdates() = 0;
     virtual void configureSchedules(bool enabled) = 0;
     virtual std::wstring scheduleStatus(const string& target) = 0;
     virtual void retest(const string& rule, const std::set<string>& urls) = 0;

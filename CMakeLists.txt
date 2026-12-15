@@ -41,7 +41,7 @@ if(WIN32)
     add_executable(site-audit-launcher WIN32 desktop/launcher.cpp desktop/icon.rc)
     target_include_directories(site-audit-launcher PRIVATE desktop)
     set_target_properties(site-audit-launcher PROPERTIES OUTPUT_NAME "Site Audit")
-    target_link_libraries(site-audit-launcher PRIVATE desktop_support)
+    target_link_libraries(site-audit-launcher PRIVATE desktop_support shell32 ole32 advapi32)
     target_compile_definitions(site-audit-launcher PRIVATE
         SITE_AUDIT_VERSION="${APP_VERSION}" SITE_AUDIT_KEY="$ENV{SITE_AUDIT_SPARKLE_PUBLIC_KEY}")
     add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
@@ -96,7 +96,7 @@ if(BUILD_TESTING)
         if(SITE_AUDIT_WINUI)
             # RFC 8032 test vector. This launcher is only used for the package smoke test.
             add_executable(desktop-test-launcher WIN32 desktop/launcher.cpp)
-            target_link_libraries(desktop-test-launcher PRIVATE desktop_support)
+            target_link_libraries(desktop-test-launcher PRIVATE desktop_support shell32 ole32 advapi32)
             target_compile_definitions(desktop-test-launcher PRIVATE SITE_AUDIT_UPDATE_TEST SITE_AUDIT_VERSION="0.0.0"
                 SITE_AUDIT_KEY="11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=")
         endif()
