@@ -710,7 +710,8 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
 }
 }
 
-void write_html(const std::filesystem::path& path, const Report& report) {
+void write_html(const std::filesystem::path& path, const Report& report, ReportRetests* retests) {
+    if (retests) retests->clear();
     const auto target = parse_url(report.target);
     const auto origin = target ? target->origin : string();
     std::ofstream out(path);
@@ -2064,10 +2065,23 @@ document.addEventListener('DOMContentLoaded',()=>{
             readable_evidence(out, evidence, origin);
             out << "</details>";
         }
+        if (retests) {
+            std::set<string> urls;
+            for (const auto& [address, statuses] : group.urls)
+                if (!address.empty()) urls.insert(address);
+            if (!urls.empty()) {
+                out << "<button hidden type=button data-retest='" << retests->size() << "'>Retest finding</button>";
+                retests->emplace_back(issue.code,std::move(urls));
+            }
+        }
         out << "</details>";
     }
     out << R"HTML(</section></main>
 <script nonce=")HTML" << nonce << R"HTML(">
+if(window.chrome?.webview)for(const button of document.querySelectorAll('button[data-retest]')){
+    button.hidden=false;
+    button.addEventListener('click',()=>window.chrome.webview.postMessage(button.dataset.retest));
+}
 for(const link of document.querySelectorAll('.share-card a')){
    const img=[...document.querySelectorAll('.asset-link img')].find(i=>i.parentElement.querySelector('a')?.href===link.href);
    if(img){const clone=img.cloneNode();clone.removeAttribute('width');clone.removeAttribute('height');link.replaceChildren(clone);clone.alt='Social preview'}

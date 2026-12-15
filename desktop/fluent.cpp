@@ -30,7 +30,8 @@
 #include <iomanip>
 #include "archive.hpp"
 #include "profiles.hpp"
-#include "summary.hpp"
+#include <winrt/Microsoft.Web.WebView2.Core.h>
+#include <charconv>
 #include "shell.hpp"
 #include "markup.hpp"
 
@@ -39,6 +40,7 @@ namespace {
 namespace x=winrt::Microsoft::UI::Xaml;
 namespace c=x::Controls;
 namespace fs=std::filesystem;
+namespace web=winrt::Microsoft::Web::WebView2::Core;
 using winrt::hstring;
 using winrt::to_hstring;
 using winrt::to_string;
@@ -67,15 +69,6 @@ bool highContrast() {
     return SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof settings,&settings,0) &&
         (settings.dwFlags&HCF_HIGHCONTRASTON)!=0;
 }
-Color systemColor(int index) {
-    const auto value=GetSysColor(index);
-    return {255,GetRValue(value),GetGValue(value),GetBValue(value)};
-}
-Color scoreColor(int score,bool dark) {
-    if (highContrast()) return systemColor(COLOR_WINDOWTEXT);
-    if (dark) return score>=90?Color{255,104,224,191}:score>=50?Color{255,255,191,98}:Color{255,255,133,135};
-    return score>=90?Color{255,8,121,97}:score>=50?Color{255,151,89,0}:Color{255,189,48,57};
-}
 void trace(const std::string& stage) {
     if (!GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) return;
     wchar_t path[32768];
@@ -91,23 +84,42 @@ struct Workspace {
     bool customCaption=false;
     x::DispatcherTimer timer{nullptr};
     std::vector<size_t> visible;
-    std::vector<string> topics;
     std::vector<std::wstring> baselines;
     std::vector<string> scheduledSites;
 
-    std::optional<Summary> report;
-    std::future<Summary> pending;
+    struct ReportView {
+        fs::path file;
+        ReportRetests retests;
+    };
+    std::optional<ReportView> report;
+    std::future<ReportView> pending;
+    c::WebView2 browser{nullptr};
+    winrt::Windows::Foundation::IAsyncAction initializing{nullptr};
+    fs::path reportDirectory;
+    std::wstring reportUri;
     std::wstring requested,loading,requestedBaseline,loadingBaseline;
-    size_t limit=24;
+    uint64_t navigationId=0;
+    unsigned generated=0;
+    bool browserReady=false,browserFailed=false,reportReady=false;
     bool syncing=false,settingBaseline=false,running=false,compact=false;
-    int columns=0;
     bool opened=false;
     bool settingsOpen=false;
 #ifdef SITE_AUDIT_UI_SMOKE
     unsigned smokeStep=0;
+    winrt::Windows::Foundation::IAsyncOperation<hstring> probe{nullptr};
 #endif
     std::chrono::steady_clock::time_point started;
     explicit Workspace(Shell& controller):engine(controller){}
+    ~Workspace() {
+        if (pending.valid()) pending.wait();
+        if (browser) {
+            try { browser.Close(); } catch (...) {}
+        }
+        if (!reportDirectory.empty()) {
+            std::error_code ec;
+            fs::remove_all(reportDirectory,ec);
+        }
+    }
     template<typename T> T get(const wchar_t* name) const {
         auto element=root.FindName(name);
         if (!element && settings) element=settings.FindName(name);
@@ -414,210 +426,130 @@ struct Workspace {
         picker.SelectedIndex(0);
         settingBaseline=false;
         if (!pending.valid()) loading.clear();
-        report.reset();
+        resetReport();
         display(L"Start",!row);
-        display(L"ReportHost",false);
+        display(L"ReportHost",row!=nullptr);
         address().Text(row?label(row->target):hstring{});
         resetOptions();
         notice(row?L"Opening scan…":L"");
         if (!row) address().Focus(x::FocusState::Programmatic);
         if (compact) display(L"Side",false);
     }
-    void cards() {
-        if (!report) return;
-        auto grid=get<c::Grid>(L"Scores");
-        auto main=get<c::Grid>(L"Main");
-        auto padding=main.Padding();
-        auto width=main.ActualWidth()-padding.Left-padding.Right-48;
-        int n=width>=732?6:width>=420?3:width>=245?2:1;
-        const bool dark=root.ActualTheme()==x::ElementTheme::Dark;
-        if (n==columns) return;
-        columns=n;
-        grid.Children().Clear();
-        grid.ColumnDefinitions().Clear();
-        grid.RowDefinitions().Clear();
-        const wchar_t* names[]={L"Performance",L"Caching",L"Accessibility",L"Visual style",L"Stability",L"Security"};
-        int count=0;
-        for (auto score:report->scores) count+=score>=0;
-        display(L"Scores",count>0);
-        if (!count) return;
-        n=std::min(count,n);
-        if (count==4 && n==3) n=2;
-        for (int j=0;j<n;++j) grid.ColumnDefinitions().Append(c::ColumnDefinition());
-        int index=0;
-        for (int i=0;i<6;++i) {
-            int value=report->scores[i];
-            if (value<0) continue;
-            if (index%n==0) {
-                c::RowDefinition row;
-                row.Height({1,x::GridUnitType::Auto});
-                grid.RowDefinitions().Append(row);
-            }
-            c::StackPanel stack;
-            stack.Padding({2,8,2,5});
-            stack.Spacing(7);
-            c::Grid circle;
-            circle.Width(62);
-            circle.Height(62);
-            c::ProgressRing ring;
-            ring.Width(62);
-            ring.Height(62);
-            ring.IsIndeterminate(false);
-            ring.IsActive(true);
-            ring.Maximum(100);
-            ring.Value(value);
-            auto tone=x::Media::SolidColorBrush(scoreColor(value,dark));
-            ring.Foreground(tone);
-            ring.Background(x::Media::SolidColorBrush(highContrast()?systemColor(COLOR_GRAYTEXT):Color{37,125,133,145}));
-            circle.Children().Append(ring);
-            auto number=text(to_hstring(value),21);
-            number.Foreground(tone);
-            number.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
-            number.HorizontalAlignment(x::HorizontalAlignment::Center);
-            number.VerticalAlignment(x::VerticalAlignment::Center);
-            circle.Children().Append(number);
-            stack.Children().Append(circle);
-            auto name=text(names[i],12);
-            name.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
-            name.TextAlignment(x::TextAlignment::Center);
-            stack.Children().Append(name);
-            c::Grid::SetColumn(stack,index%n);
-            c::Grid::SetRow(stack,index/n);
-            grid.Children().Append(stack);
-            ++index;
-        }
+    void reportStatus(const wchar_t* status) {
+        get<c::TextBlock>(L"ReportStatus").Text(status);
+        display(L"ReportStatus",*status!=L'\0');
     }
-    void issues() {
-        if (!report) return;
-        const char* levels[]={"","error","warning","near_miss","info"};
-        auto level=levels[std::clamp(combo(L"Severity").SelectedIndex(),0,4)];
-        auto topic=combo(L"Topic").SelectedIndex();
-        constexpr std::array changes{"","new","escalated","fixed","unverified","recurring"};
-        const auto change=changes[std::clamp(combo(L"ChangeFilter").SelectedIndex(),0,5)];
-        auto query=lower(to_string(get<c::TextBox>(L"Filter").Text()));
-        auto list=get<c::StackPanel>(L"Issues").Children();
-        list.Clear();
-        size_t count=0;
-        auto selected=engine.historyModel().selected();
-        auto origin=selected?parse_url(selected->target):std::nullopt;
-        for (auto& issue:report->groups) {
-            if (topic>0 && static_cast<size_t>(topic)<topics.size() && category(issue.code)!=topics[topic]) continue;
-            if ((*level && issue.severity!=level) || (*change && issue.status!=change) || !issue.search.contains(query)) continue;
-            if (++count>limit) continue;
-            c::Expander exp;
-            exp.HorizontalAlignment(x::HorizontalAlignment::Stretch);
-            exp.HorizontalContentAlignment(x::HorizontalAlignment::Stretch);
-            c::StackPanel heading;
-            heading.Spacing(4);
-            heading.Padding({0,6,0,6});
-            string badge=issue.severity=="error"?"Error":issue.severity=="warning"?"Warning":
-                         issue.severity=="near_miss"?"Near miss":"Info";
-            if (issue.status=="new") badge+=" · New";
-            else if (issue.status=="escalated") badge+=" · Worsened";
-            else if (issue.status=="fixed") badge+=" · Fixed";
-            else if (issue.status=="unverified") badge+=" · Unverified";
-            else if (issue.status=="recurring") badge+=" · Recurring";
-            if (issue.urls.size()>1) badge+="   "+std::to_string(issue.urls.size())+" URLs";
-            auto status=text(label(badge),11);
-            status.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
-            if (issue.severity=="error" || issue.severity=="warning")
-                status.Foreground(x::Media::SolidColorBrush(scoreColor(issue.severity=="error"?0:50,
-                    root.ActualTheme()==x::ElementTheme::Dark)));
-            heading.Children().Append(status);
-            heading.Children().Append(text(label(issue.message)));
-            exp.Header(heading);
-            c::StackPanel body;
-            body.Spacing(8);
-            if (!issue.fix.empty() && issue.fix!=issue.message) {
-                auto fix=text(label(issue.fix));
-                fix.IsTextSelectionEnabled(true);
-                body.Children().Append(fix);
-            }
-            string links;
-            size_t shownCount=0;
-            for (auto& url:issue.urls) {
-                if (++shownCount>30) { links+="\nSee full report for remaining URLs"; break; }
-                if (!links.empty()) links+='\n';
-                links+=origin && url.starts_with(origin->origin+"/")?url.substr(origin->origin.size()):url;
-            }
-            if (!links.empty()) {
-                auto paths=text(label(links));
-                paths.IsTextSelectionEnabled(true);
-                body.Children().Append(paths);
-            }
-            auto rule=text(label(issue.code),12,.72);
-            rule.IsTextSelectionEnabled(true);
-            body.Children().Append(rule);
-            if (issue.status!="fixed" && issue.status!="unverified" && !issue.urls.empty()) {
-                c::Button retest;
-                retest.Content(winrt::box_value(L"Retest finding"));
-                retest.IsEnabled(!engine.busy());
-                retest.Click([this,code=issue.code,urls=issue.urls,id=requested](auto&&,auto&&) {
-                    if (id!=requested || engine.busy()) return;
-                    guard([&]{engine.retest(code,urls);tick();});
-                });
-                body.Children().Append(retest);
-            }
-            exp.Content(body);
-            list.Append(exp);
-        }
-        display(L"More",count>limit);
-        display(L"Filters",!report->groups.empty());
-        auto title=count?L"Findings  "+std::to_wstring(count):report->groups.empty()?
-            (report->complete?L"No findings":L"No findings in the checked pages"):L"No matches";
-        get<c::TextBlock>(L"Heading").Text(title);
+    void resetReport() {
+        report.reset();
+        reportUri.clear();
+        reportReady=false;
+        if (browser) browser.Visibility(hidden);
+        button(L"Open").IsEnabled(false);
+        reportStatus(L"Loading report…");
     }
-    void render() {
-        trace("render");
-        auto row=engine.historyModel().selected();
-        if (!row || row->id!=requested || !report) return;
-        get<c::TextBlock>(L"Site").Text(label(siteName(row->target)));
-        std::wstring meta=row->time+L" UTC";
-        if (report->pages) meta+=L"    "+std::to_wstring(report->pages)+L" HTTP checks";
-        if (report->browsers) meta+=L"    "+std::to_wstring(report->browsers)+L" browser checks";
-        if (!report->complete) meta+=L"    Limited coverage";
-        if (!report->retest.empty()) meta+=std::wstring(L"    Retest ")+to_hstring(report->retest).c_str();
-        get<c::TextBlock>(L"Meta").Text(meta);
-        display(L"Compare",engine.historyModel().previous()!=nullptr);
-        display(L"Baseline",!baselines.empty());
-        display(L"Changes",report->compared);
-        display(L"ChangeFilter",report->compared);
-        combo(L"ChangeFilter").SelectedIndex(0);
-        if (report->compared) {
-            const auto& counts=report->changes;
-            auto summary=(report->comparable?std::to_wstring(counts[0])+L" new · "+
-                         std::to_wstring(counts[1])+L" worsened":std::wstring(L"Audit scopes differ"))+
-                         L" · "+std::to_wstring(counts[2])+L" fixed · "+std::to_wstring(counts[3])+L" unverified";
-            get<c::TextBlock>(L"Changes").Text(hstring(summary));
-        }
-        display(L"Copy",!report->task.empty());
-        display(L"ReportHost",true);
-        notice(L"");
-        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit rendering");
-        trace("cards");
-        columns=0;
-        cards();
-        std::set<string> kinds;
-        for (auto& issue:report->groups) kinds.insert(category(issue.code));
-        topics={"All categories"};
-        topics.insert(topics.end(),kinds.begin(),kinds.end());
-        auto picker=combo(L"Topic");
-        picker.Items().Clear();
-        for (auto& topic:topics) picker.Items().Append(winrt::box_value(label(topic)));
-        picker.SelectedIndex(0);
-        display(L"Topic",kinds.size()>1);
-        get<c::TextBox>(L"Filter").Text(L"");
-        combo(L"Severity").SelectedIndex(0);
-        limit=24;
-        issues();
-
-        reportView.as<c::ScrollViewer>().ChangeView(nullptr,winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
-        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) { trace("rendered"); window.Title(L"Site Audit report ready"); }
+    void unavailable() {
+        browserFailed=true;
+        if (browser) browser.Visibility(hidden);
+        reportStatus(L"The report viewer is unavailable. Use Open in browser to read this report.");
+        trace("WebView2 unavailable");
+        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0))
+            window.Title(L"Site Audit report viewer unavailable");
+    }
+    bool isReportUri(std::wstring_view uri) const {
+        return !reportUri.empty() && (uri==reportUri ||
+            (uri.starts_with(reportUri) && uri.size()>reportUri.size() && uri[reportUri.size()]==L'#'));
+    }
+    void externalLink(const hstring& uri) {
+        constexpr std::wstring_view local=L"https://site-audit-reports.invalid/";
+        if (!std::wstring_view(uri.c_str()).starts_with(local) && parse_url(to_string(uri)))
+            openLocation(uri.c_str());
+    }
+    void reportTheme() {
+        if (!browserReady) return;
+        auto profile=browser.CoreWebView2().Profile();
+        profile.PreferredColorScheme(root.ActualTheme()==x::ElementTheme::Dark?
+            web::CoreWebView2PreferredColorScheme::Dark:web::CoreWebView2PreferredColorScheme::Light);
+    }
+    void navigateReport() {
+        if (!report || !browserReady) return;
+        reportUri=L"https://site-audit-reports.invalid/"+report->file.filename().wstring();
+        navigationId=0;
+        browser.CoreWebView2().Navigate(hstring(reportUri));
+    }
+    void onMessage(web::CoreWebView2WebMessageReceivedEventArgs const& event) {
+        if (!reportReady || !report || engine.busy() || !isReportUri(event.Source().c_str())) return;
+        const auto value=to_string(event.TryGetWebMessageAsString());
+        size_t index=0;
+        auto [end,error]=std::from_chars(value.data(),value.data()+value.size(),index);
+        if (error!=std::errc{} || end!=value.data()+value.size() || index>=report->retests.size()) return;
+        const auto& [code,urls]=report->retests[index];
+        engine.retest(code,urls);
+        tick();
+    }
+    void configureBrowser() {
+        auto core=browser.CoreWebView2();
+        core.SetVirtualHostNameToFolderMapping(L"site-audit-reports.invalid",hstring(reportDirectory.wstring()),
+                                               web::CoreWebView2HostResourceAccessKind::Deny);
+        core.Settings().AreHostObjectsAllowed(false);
+        core.Settings().AreDevToolsEnabled(false);
+        core.Settings().AreDefaultScriptDialogsEnabled(false);
+        core.NavigationStarting([this](auto&&,auto const& args) {
+            if (isReportUri(args.Uri().c_str())) { navigationId=args.NavigationId(); return; }
+            args.Cancel(true);
+            if (args.IsUserInitiated()) guard([&]{externalLink(args.Uri());});
+        });
+        core.NewWindowRequested([this](auto&&,auto const& args) {
+            args.Handled(true);
+            if (args.IsUserInitiated()) guard([&]{externalLink(args.Uri());});
+        });
+        core.WebMessageReceived([this](auto&&,auto const& args) {guard([&]{onMessage(args);});});
+        core.NavigationCompleted([this](auto&&,auto const& args) {
+            if (!report || args.NavigationId()!=navigationId || navigationId==0) return;
+            if (!args.IsSuccess()) {
+                reportStatus(L"The report could not be displayed. Use Open in browser to read this report.");
+                if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0))
+                    window.Title(L"Site Audit report viewer unavailable");
+                return;
+            }
+            reportReady=true;
+            reportStatus(L"");
+            browser.Visibility(shown);
+            if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) {
+                trace("HTML report loaded");
+                window.Title(L"Site Audit report ready");
+            }
+        });
+        browserReady=true;
+        reportTheme();
+        navigateReport();
+    }
+    void prepareBrowser() {
+        if (browserReady) { navigateReport(); return; }
+        if (browserFailed) { unavailable(); return; }
+        if (initializing) return;
+        try {
+            auto profile=engine.storage()/L"report-browser";
+            if (!SetEnvironmentVariableW(L"WEBVIEW2_USER_DATA_FOLDER",profile.c_str()))
+                throw std::runtime_error("Cannot configure the report viewer profile");
+            browser=c::WebView2();
+            browser.DefaultBackgroundColor(Color{0,0,0,0});
+            get<c::Grid>(L"ReportSurface").Children().Append(browser);
+            initializing=browser.EnsureCoreWebView2Async();
+        } catch (const std::exception& e) { trace(e.what()); unavailable(); }
+        catch (const winrt::hresult_error& e) { trace(to_string(e.message())); unavailable(); }
+    }
+    void openReportInBrowser() {
+        if (!report) return;
+        auto views=engine.storage()/L"views";
+        fs::create_directories(views);
+        auto file=views/(requested+(requestedBaseline.empty()?L"":L"-"+requestedBaseline)+L".html");
+        fs::copy_file(report->file,file,fs::copy_options::overwrite_existing);
+        openLocation(file.c_str());
     }
     void busy(bool active) {
         running=active;
         display(L"Activity",active);
-        for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Open",L"Compare",L"Baseline"})
+        for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Baseline"})
             get<c::Control>(name).IsEnabled(!active && !settingsOpen);
         button(L"OpenSettings").IsEnabled(!active);
         if (active) {
@@ -664,8 +596,10 @@ struct Workspace {
             try {
                 auto result=pending.get();
                 if (wanted) {
-                    report=std::move(result);
-                    render();
+                    auto old=std::exchange(report,std::move(result));
+                    if (old) { std::error_code ec; fs::remove(old->file,ec); }
+                    button(L"Open").IsEnabled(true);
+                    prepareBrowser();
                 }
             } catch (...) {
                 if (wanted) throw;
@@ -675,14 +609,27 @@ struct Workspace {
             (loading!=requested || loadingBaseline!=requestedBaseline)) {
             loading=requested;
             loadingBaseline=requestedBaseline;
+            if (reportDirectory.empty()) {
+                auto parent=engine.storage()/L"embedded-reports";
+                fs::create_directories(parent);
+                reportDirectory=win::temporary_directory(parent);
+            }
             auto folder=engine.storage()/"reports";
-            pending=std::async(std::launch::async,[folder,id=loading,baseline=loadingBaseline]{
+            auto file=reportDirectory/(std::to_wstring(++generated)+L".html");
+            pending=std::async(std::launch::async,[folder,file,id=loading,baseline=loadingBaseline]{
                 auto current=report_from_json(archive::restore(folder/id));
                 if (!baseline.empty()) current.compare(archive::restore(folder/baseline));
-                return Summary(current);
+                ReportView result{file,{}};
+                write_html(result.file,current,&result.retests);
+                return result;
             });
         }
         if (requested.empty() && !pending.valid()) loading.clear();
+        if (initializing && initializing.Status()!=winrt::Windows::Foundation::AsyncStatus::Started) {
+            auto completed=std::exchange(initializing,nullptr);
+            try { completed.GetResults(); configureBrowser(); }
+            catch (const winrt::hresult_error& e) { trace(to_string(e.message())); unavailable(); }
+        }
 #ifdef SITE_AUDIT_UI_SMOKE
         driveSmokeTest();
 #endif
@@ -693,7 +640,7 @@ struct Workspace {
         auto length=GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_SMOKE_TARGET",target,2048);
         if (!length || length>=2048) return;
         try {
-            if (smokeStep==0 && report && !baselines.empty()) {
+            if (smokeStep==0 && reportReady && !baselines.empty()) {
                 auto composition=window.SystemBackdrop().try_as<x::Media::MicaBackdrop>();
                 if (!composition || composition.Kind()!=winrt::Microsoft::UI::Composition::SystemBackdrops::MicaKind::BaseAlt)
                     throw std::runtime_error("Mica workspace backdrop is missing");
@@ -714,14 +661,12 @@ struct Workspace {
                     throw std::runtime_error("Settings were not saved or existing profiles were lost");
                 showSettings(false);
                 combo(L"Baseline").SelectedIndex(1);
-            } else if (smokeStep==1 && report && report->compared) {
+            } else if (smokeStep==1 && reportReady && !requestedBaseline.empty()) {
                 smokeStep=2;
-                auto filter=get<c::TextBox>(L"Filter");
-                filter.Focus(x::FocusState::Programmatic);
-                filter.Text(L"fixture-no-match-8391");
+                probe=browser.ExecuteScriptAsync(L"!!document.querySelector('#findings')");
             } else if (smokeStep==2) {
-                auto heading=get<c::TextBlock>(L"Heading").Text();
-                if (heading!=L"No matches" && !std::wstring_view(heading.c_str()).starts_with(L"No findings")) return;
+                if (probe.Status()==winrt::Windows::Foundation::AsyncStatus::Started) return;
+                if (probe.GetResults()!=L"true") throw std::runtime_error("HTML findings did not load");
                 smokeStep=3;
                 address().Text(hstring(target));
                 engine.begin(to_string(address().Text()),combo(L"Mode").SelectedIndex());
@@ -762,7 +707,6 @@ struct Workspace {
             header.Height(std::max(32.0,bar.Height()/scale));
             header.Padding({16+bar.LeftInset()/scale,0,8+bar.RightInset()/scale,0});
         }
-        cards();
     }
     void open() {
         trace("window");
@@ -789,7 +733,7 @@ struct Workspace {
         }
         captionColors();
         root.ActualThemeChanged([this](auto&&,auto&&) {
-            guard([this]{captionColors();columns=0;cards();issues();});
+            guard([this]{captionColors();reportTheme();});
         });
         guard([this]{
             const auto config=profiles::settings(engine.storage());
@@ -811,18 +755,7 @@ struct Workspace {
         click(L"New",[this]{ engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });
         click(L"Save",[this]{ save(); });
-        click(L"Open",[this]{ engine.view(false); });
-        click(L"Compare",[this]{ engine.view(true); });
-        click(L"More",[this]{ limit+=24; issues(); });
-        click(L"Copy",[this]{
-            if (!report) return;
-            namespace data=winrt::Windows::ApplicationModel::DataTransfer;
-            data::DataPackage package;
-            package.SetText(label(report->task));
-            data::Clipboard::SetContent(package);
-            data::Clipboard::Flush();
-            notice(L"Copied findings");
-        });
+        click(L"Open",[this]{ openReportInBrowser(); });
         address().TextChanged([this](auto&&,auto&&){ guard([this]{resetOptions();}); });
         address().KeyDown([this](auto&&,auto const& event){
             if (event.Key()==winrt::Windows::System::VirtualKey::Enter && !engine.busy()) {
@@ -840,24 +773,18 @@ struct Workspace {
                 select();
             });
         });
-        auto filter=[this](auto&&,auto&&){guard([this]{limit=24;issues();});};
-        get<c::TextBox>(L"Filter").TextChanged(filter);
-        combo(L"Severity").SelectionChanged(filter);
-        combo(L"Topic").SelectionChanged(filter);
-        combo(L"ChangeFilter").SelectionChanged(filter);
         combo(L"Baseline").SelectionChanged([this](auto&&,auto&&) {
             if (settingBaseline) return;
             guard([this]{
                 auto index=combo(L"Baseline").SelectedIndex();
                 if (index<0 || static_cast<size_t>(index)>baselines.size()) return;
                 requestedBaseline=index?baselines[index-1]:std::wstring{};
-                report.reset();
+                resetReport();
                 if (!pending.valid()) loading.clear();
                 notice(L"Loading comparison…");
             });
         });
         root.SizeChanged([this](auto&&,auto&&){guard([this]{ layout(); });});
-        get<c::Grid>(L"Main").SizeChanged([this](auto&&,auto&&){guard([this]{cards();});});
         timer=x::DispatcherTimer();
         timer.Interval(200ms);
         timer.Tick([this](auto&&,auto&&){guard([this]{tick();});});

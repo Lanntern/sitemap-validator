@@ -179,6 +179,8 @@ def desktop_test(executable):
                             raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
                         if find_window(None, "Site Audit interaction test failed"):
                             raise AssertionError("WinUI interaction test failed")
+                        if find_window(None, "Site Audit report viewer unavailable"):
+                            raise AssertionError("WinUI could not display the shared HTML report")
                         return find_window(None, expected_title)
                     hwnd=until(ready, "WinUI did not reach " + expected_title, seconds=30)
                     post(hwnd, 0x0010, 0, 0)
