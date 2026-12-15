@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 
 #include <fstream>
 #include <random>
@@ -212,6 +214,41 @@ std::string_view next_step(const Finding& issue) {
     return {};
 }
 
+string display_number(double value,unsigned precision=2) {
+    if (!std::isfinite(value)) return "—";
+    std::array<char,384> buffer;
+    auto [end,error]=std::to_chars(buffer.data(),buffer.data()+buffer.size(),value,std::chars_format::fixed,precision);
+    if (error!=std::errc{}) return "—";
+    string result(buffer.data(),end);
+    if (result.contains('.')) {
+        while (result.ends_with('0')) result.pop_back();
+        if (result.ends_with('.')) result.pop_back();
+    }
+    return result=="-0"?"0":result;
+}
+
+string finding_heading(const Finding& issue) {
+    const auto& original=issue.message;
+    if (issue.code.starts_with("browser.") && original.find("Content Security Policy")!=string::npos) {
+        const auto prefix=lower(original.substr(0,160));
+        if (prefix.find("inline style")!=string::npos) return "Content Security Policy blocked an inline style";
+        if (prefix.find("inline script")!=string::npos) return "Content Security Policy blocked an inline script";
+        if (prefix.find("font")!=string::npos) return "Content Security Policy blocked a font";
+        if (prefix.find("image")!=string::npos) return "Content Security Policy blocked an image";
+        if (prefix.find("script")!=string::npos) return "Content Security Policy blocked a script";
+        return "Content Security Policy blocked a browser action";
+    }
+    if (issue.code.starts_with("browser.") && original.size()>240) {
+        auto limit=original.rfind(' ',210);
+        if (limit!=string::npos && limit>=96) return original.substr(0,limit)+"…";
+        // Keep the summary valid UTF-8 even for a long unbroken console token.
+        limit=210;
+        while (limit && (static_cast<unsigned char>(original[limit])&0xc0)==0x80) --limit;
+        return original.substr(0,limit)+"…";
+    }
+    return original;
+}
+
 string visible_address(std::string_view url, const string& origin) {
     if (!origin.empty() && (url.starts_with("https://") || url.starts_with("http://"))) {
         const auto parsed = parse_url(string(url));
@@ -265,7 +302,9 @@ string evidence_label(const string& key) {
         {"freshness_seconds", "Freshness lifetime"}, {"remaining_freshness_seconds", "Freshness remaining"},
         {"scenario", "Scenario"}, {"before_jpeg", "Before scrolling"}, {"after_jpeg", "After scrolling"},
         {"screenshot_jpeg", "Screenshot"}, {"destination", "Destination"}, {"post_load_cls", "Post-load CLS"},
-        {"status", "Status"}, {"etag", "ETag"}, {"cache-control", "Cache-Control"}, {"selector", "Element selector"}
+        {"status", "Status"}, {"etag", "ETag"}, {"cache-control", "Cache-Control"}, {"selector", "Element selector"},
+        {"console_message","Browser console"}, {"LayoutDuration_ms","Layout time"},
+        {"RecalcStyleDuration_ms","Style recalculation"}, {"TaskDuration_ms","Main-thread task time"}
     };
     if (auto match = labels.find(key); match != labels.end()) return match->second;
     string label;
@@ -367,11 +406,12 @@ void readable_evidence(std::ostream& out, const Value& value, const string& orig
                 out << "<img loading=lazy alt=\"" << escape(evidence_label(string(key)))
                     << "\" style=\"max-width:100%;height:auto\" src=\"data:image/jpeg;base64," << raw << "\">";
         } else if (raw.starts_with("https://") || raw.starts_with("http://")) report_url(out, raw, origin);
-        else if (key == "html" || raw.find('\n') != string::npos) out << "<pre>" << escape(raw) << "</pre>";
+        else if (key == "html" || key == "console_message" || raw.find('\n') != string::npos) out << "<pre>" << escape(raw) << "</pre>";
         else out << escape(raw);
     } else if (value.isNumeric()) {
         if (key.ends_with("_bytes") && value.isUInt64()) { out << transfer_size(value.asUInt64()); return; }
-        out << value.asString();
+        out << (value.type()==Json::realValue
+            ? display_number(value.asDouble(),key.contains("cls")?3:2) : value.asString());
         if (key.ends_with("_seconds")) out << " s";
         if (key.ends_with("_ms")) out << " ms";
     } else {
@@ -435,7 +475,7 @@ void render_lab(std::ostream& out,const Value& page,const string& origin,const R
             const auto& paint=test["metrics"]["lcp_ms"];
             if (paint["paired_saving"].isNumeric()) {
                 double ms=paint["paired_saving"].asDouble();
-                out<<"<span class=delta>"<<std::abs(ms)<<" ms "<<(ms<0?"slower":ms>0?"faster":"change")<<" LCP</span>";
+                out<<"<span class=delta>"<<display_number(std::abs(ms))<<" ms "<<(ms<0?"slower":ms>0?"faster":"change")<<" LCP</span>";
             }
             out<<"</summary>";
             if (!test["targets"].empty()) readable_evidence(out,test["targets"],origin);
@@ -454,9 +494,9 @@ void render_lab(std::ostream& out,const Value& page,const string& origin,const R
                     const auto& row=test["metrics"][metric.key];
                     if (!row["control"].isNumeric()) continue;
                     const auto unit=string(metric.key)=="cls"?"":" ms";
-                    out<<"<tr><th>"<<metric.label<<"</th><td>"<<row["control"].asDouble()<<unit<<"</td><td>"
-                       <<row["variant"].asDouble()<<unit<<"</td><td>"<<row["paired_saving"].asDouble()<<unit
-                       <<"</td><td>"<<row["min"].asDouble()<<" to "<<row["max"].asDouble()<<unit<<"</td></tr>";
+                    out<<"<tr><th>"<<metric.label<<"</th><td>"<<display_number(row["control"].asDouble(),string(metric.key)=="cls"?3:2)<<unit<<"</td><td>"
+                       <<display_number(row["variant"].asDouble(),string(metric.key)=="cls"?3:2)<<unit<<"</td><td>"<<display_number(row["paired_saving"].asDouble(),string(metric.key)=="cls"?3:2)<<unit
+                       <<"</td><td>"<<display_number(row["min"].asDouble(),string(metric.key)=="cls"?3:2)<<" to "<<display_number(row["max"].asDouble(),string(metric.key)=="cls"?3:2)<<unit<<"</td></tr>";
                 }
                 out<<"</tbody></table></div>";
             } else out<<"<p>The change could not be verified in every pair. No savings attributed.</p>";
@@ -483,7 +523,7 @@ void render_lab(std::ostream& out,const Value& page,const string& origin,const R
         for (auto [key,label]:{std::pair{"lcp_ms","LCP"},{"inp_ms","INP"},{"cls","CLS"},{"ttfb_ms","TTFB"}}) {
             const auto& value=page["field_samples"][key];
             if (!value["p75"].isNumeric()) continue;
-            out<<"<div><span>"<<label<<" P75</span><strong>"<<value["p75"].asDouble()<<(string(key)=="cls"?"":" ms")
+            out<<"<div><span>"<<label<<" P75</span><strong>"<<display_number(value["p75"].asDouble(),string(key)=="cls"?3:2)<<(string(key)=="cls"?"":" ms")
                <<"</strong><small>"<<value["count"].asUInt()<<" observations</small></div>";
         }
         out<<"</div>";
@@ -559,7 +599,7 @@ void render_lab(std::ostream& out,const Value& page,const string& origin,const R
         out<<"<details><summary>Scripts in long frames</summary><div class=table-scroll><table><thead><tr><th>Script</th><th>Function</th><th>Duration</th><th>Forced layout and style</th></tr></thead><tbody>";
         for (const auto& task:detail["tasks"])
             out<<"<tr><td>"<<escape(visible_address(task["file"].asString(),origin))<<"</td><td>"<<escape(task["function"].asString())
-               <<"</td><td>"<<task["duration"].asDouble()<<" ms</td><td>"<<task["layout"].asDouble()<<" ms</td></tr>";
+               <<"</td><td>"<<display_number(task["duration"].asDouble())<<" ms</td><td>"<<display_number(task["layout"].asDouble())<<" ms</td></tr>";
         out<<"</tbody></table></div></details>";
     }
     for (const auto& [key,label]:{std::pair{"near_colors","Similar colors"},{"near_spacing","Spacing one pixel apart"},{"effects","Visible backgrounds and blur surfaces"},{"shifts","Layout shifts and affected elements"}}) {
@@ -697,7 +737,7 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
             if (!shown++) out << "<h2 id=review-first>Review first</h2>";
             out << "<a class=priority href='#finding-" << group.first << "'><span class="
                 << (issue.severity == "error" ? "critical" : "caution") << ">" << severity_label(issue.severity)
-                << "</span><span><strong>" << escape(issue.message) << "</strong>";
+                << "</span><span><strong>" << escape(finding_heading(issue)) << "</strong>";
             if (const auto fix = next_step(issue); !fix.empty() && fix != issue.message)
                 out << "<span class=hint>" << escape(fix) << "</span>";
             out << "</span><span>";
@@ -850,8 +890,18 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 .report-nav a{white-space:nowrap;padding:.65rem .8rem;text-decoration:none;color:CanvasText;font-weight:550}
 .report-nav a:hover,.report-nav a:focus-visible{background:var(--wash);color:var(--link);outline-offset:-3px}
 html{scroll-padding-top:3.5rem}
-.priority{display:grid;grid-template-columns:5rem minmax(0,1fr) minmax(0,24%);gap:.65rem;margin:.35rem 0}
-.priority>span:last-child{text-align:right}
+.priority{display:grid;grid-template-columns:4.5rem minmax(0,1fr) minmax(0,12rem);gap:.75rem;margin:.5rem 0;align-items:start}
+.priority>span:last-child{text-align:right;font-size:.86rem}
+.finding-actions,.finding-actions:not(summary){display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin-top:.85rem}
+.finding-actions button{margin:0;min-height:2.25rem}
+.finding-actions button[data-retest]{background:color-mix(in srgb,var(--link) 14%,transparent)}
+#findings>details[open]>.finding-actions{padding-top:.75rem;border-top:1px solid var(--line);margin-bottom:0;padding-bottom:.8rem}
+.image-preview{max-width:95vw;max-height:94vh;border:1px solid var(--line);border-radius:.8rem;padding:.8rem;overflow:auto}
+.image-preview::backdrop{background:#0009}
+.image-preview img{display:block;max-width:100%;max-height:80vh;object-fit:contain;margin:.6rem auto 0}
+img[title="Open image preview"]{cursor:zoom-in}
+.evidence-fields pre{max-height:14rem;overflow:auto;padding:.45rem .6rem;border-radius:.4rem;background:var(--wash);font-size:.82rem}
+.evidence-items:has(>li:only-child > .evidence-fields){list-style:none;padding-inline-start:0}
 .hint{display:block;color:CanvasText;font-size:.9rem;font-weight:400;margin-top:.25rem;text-align:left}
 .critical{color:var(--fail)}.caution{color:var(--review)}
 .metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;margin:1.2rem 0}
@@ -859,7 +909,7 @@ html{scroll-padding-top:3.5rem}
 .metrics>div>span:first-child{display:block;font-weight:550}
 .metrics strong{font-size:1.3rem;font-variant-numeric:tabular-nums}
 .metrics small,.metrics b{display:inline-block;margin-left:.7rem}
-@media(max-width:42rem){.metrics,.priority{grid-template-columns:1fr}.priority>span:last-child{text-align:left}}
+@media(max-width:42rem){.metrics{grid-template-columns:1fr}.priority{grid-template-columns:1fr auto;gap:.35rem .65rem}.priority>span:nth-child(2){grid-column:1/-1;grid-row:2}.priority>span:last-child{grid-column:2;grid-row:1}}
 @media print{.report-nav,.priority{display:none}}
 .waterfall>div{display:grid;grid-template-columns:8em 1fr auto;align-items:center;gap:.6em;margin-top:.5em;font-variant-numeric:tabular-nums}
 .waterfall>div>span:nth-child(2){background:var(--wash);overflow:hidden}
@@ -1177,6 +1227,29 @@ document.addEventListener('DOMContentLoaded',()=>{
      };
    }
  }
+ if(!window.webkit?.messageHandlers?.previewImage){
+   const preview=document.createElement('dialog');
+   preview.className='image-preview';
+   const close=document.createElement('button'), picture=document.createElement('img');
+   close.type='button';close.textContent='Close preview';
+   close.onclick=()=>preview.close();
+   preview.append(close,picture);document.body.append(preview);
+   preview.addEventListener('close',()=>picture.removeAttribute('src'));
+   for(const image of document.querySelectorAll('img[src^="data:image/"]')){
+     if(image.closest('.asset-link'))continue;
+     image.tabIndex=0;
+     image.title='Open image preview';
+     image.setAttribute('role','button');
+     const open=e=>{
+       if(!e.isTrusted || !/^data:image\/(?:png|webp|jpeg);base64,/.test(image.src))return;
+       e.preventDefault();e.stopPropagation();
+       picture.alt=image.alt;picture.src=image.src;
+       if(!preview.open)preview.showModal();
+     };
+     image.addEventListener('click',open);
+     image.addEventListener('keydown',e=>{if(e.key===' '||e.key==='Enter')open(e)});
+   }
+ }
  for(const entry of document.querySelectorAll('#findings > details')){
    const copy=document.createElement('button');
    copy.textContent='Copy issue';
@@ -1185,7 +1258,7 @@ document.addEventListener('DOMContentLoaded',()=>{
      try{await navigator.clipboard.writeText(content);copy.textContent='Copied'}
      catch{const box=document.createElement('textarea');entry.append(box);box.value=content;box.select();if(document.execCommand('copy')){box.remove();copy.textContent='Copied'}}
    };
-   entry.append(copy);
+   entry.querySelector('.finding-actions')?.append(copy);
  }
 });
 </script>)HTML";
@@ -1265,7 +1338,7 @@ document.addEventListener('DOMContentLoaded',()=>{
             out << "<details><summary>" << actionable.size() << (actionable.size() == 1 ? " change" : " changes") << "</summary><ul>";
             for (auto i : actionable) {
                 const auto& issue = report.findings[i];
-                out << "<li><a href=\"#finding-" << i << "\">" << escape(issue.message) << "</a>"
+                out << "<li><a href=\"#finding-" << i << "\">" << escape(finding_heading(issue)) << "</a>"
                     << badge(issue.severity) << "</li>";
             }
             out << "</ul></details>";
@@ -1568,10 +1641,10 @@ document.addEventListener('DOMContentLoaded',()=>{
                     const auto& row=page["measurements"][phase]["metrics"][metric.key];
                     out<<"<td>";
                     if (row["median"].isNumeric() && row["samples"].asUInt()>=3)
-                        out<<row["median"].asDouble()<<(std::string_view(metric.key)=="cls"?"":" ms")<<badge(std::to_string(row["samples"].asUInt())+" runs");
+                        out<<display_number(row["median"].asDouble(),std::string_view(metric.key)=="cls"?3:2)<<(std::string_view(metric.key)=="cls"?"":" ms")<<badge(std::to_string(row["samples"].asUInt())+" runs");
                     else out<<"—";
                     if (row["median_interval_low"].isNumeric())
-                        out<<"<br><small>≥95% median interval "<<row["median_interval_low"].asDouble()<<"–"<<row["median_interval_high"].asDouble()<<"</small>";
+                        out<<"<br><small>≥95% median interval "<<display_number(row["median_interval_low"].asDouble(),std::string_view(metric.key)=="cls"?3:2)<<"–"<<display_number(row["median_interval_high"].asDouble(),std::string_view(metric.key)=="cls"?3:2)<<"</small>";
                     out<<"</td>";
                 }
                 out<<"</tr>";
@@ -1600,8 +1673,8 @@ document.addEventListener('DOMContentLoaded',()=>{
             }
             const auto loss = metric.deduction(value.asDouble());
             out << "<strong class=" << (value.asDouble() > metric.error ? "critical" : loss ? "caution" : "normal")
-                << ">" << value.asDouble() << unit << "</strong><small>Target ≤ " << metric.warning << unit << "</small>";
-            if (metric.is_near_miss(value.asDouble())) out << badge("Near miss") << " +" << value.asDouble()-metric.warning << unit;
+                << ">" << display_number(value.asDouble(),unit[0]?2:3) << unit << "</strong><small>Target ≤ " << metric.warning << unit << "</small>";
+            if (metric.is_near_miss(value.asDouble())) out << badge("Near miss") << " +" << display_number(value.asDouble()-metric.warning,unit[0]?2:3) << unit;
             if (loss) {
                 if (explain) out << "<b>−" << loss << " points</b>";
                 else out << "<b>Over target</b>";
@@ -1998,9 +2071,9 @@ document.addEventListener('DOMContentLoaded',()=>{
             << "\"><summary><span class=tag>"
             << escape(severity_label(issue.severity)) << "</span>";
         const bool multiple = group.urls.size() > 1;
-        out << escape(issue.message);
+        out << escape(finding_heading(issue));
         if (issue.severity=="near_miss" && issue.evidence.isObject() && issue.evidence["margin"].isNumeric())
-            out<<" +"<<issue.evidence["margin"].asDouble()<<(issue.code.ends_with("_ms")?" ms":"");
+            out<<" +"<<display_number(issue.evidence["margin"].asDouble(),issue.code.ends_with("_ms")?2:3)<<(issue.code.ends_with("_ms")?" ms":"");
         if (issue.evidence.isObject() && issue.evidence["provider"].isString()) out<<badge(issue.evidence["provider"].asString());
         if (multiple) out << badge(std::to_string(group.urls.size()) + " URLs");
         if (group.regression) out << "<span data-regression>" << (multiple ? badge("Includes changes") : "") << "</span>";
@@ -2053,6 +2126,14 @@ document.addEventListener('DOMContentLoaded',()=>{
             out << "</p>";
         }
         auto evidence = issue.evidence;
+        if (finding_heading(issue)!=issue.message) {
+            if (!evidence.isObject()) {
+                auto original=std::move(evidence);
+                evidence=Value(Json::objectValue);
+                if (!original.isNull()) evidence["detail"]=std::move(original);
+            }
+            evidence["console_message"]=issue.message;
+        }
         if (cache_pages) {
             evidence.removeMember("observed_on");
             evidence.removeMember("url");
@@ -2065,6 +2146,7 @@ document.addEventListener('DOMContentLoaded',()=>{
             readable_evidence(out, evidence, origin);
             out << "</details>";
         }
+        out << "<div class=finding-actions aria-label='Finding actions'>";
         if (retests) {
             std::set<string> urls;
             for (const auto& [address, statuses] : group.urls)
@@ -2074,7 +2156,7 @@ document.addEventListener('DOMContentLoaded',()=>{
                 retests->emplace_back(issue.code,std::move(urls));
             }
         }
-        out << "</details>";
+        out << "</div></details>";
     }
     out << R"HTML(</section></main>
 <script nonce=")HTML" << nonce << R"HTML(">
@@ -2151,7 +2233,7 @@ if(rows.length>1){
             pin.textContent=active?'Unpin':'Pin';
             update();
         };
-        row.element.append(pin);
+        row.element.querySelector('.finding-actions').append(pin);
     }
     new MutationObserver(update).observe(document.getElementById('findings'),{subtree:true,attributes:true,attributeFilter:['hidden','open']});
     update();
@@ -2203,8 +2285,9 @@ for(const row of rows){
         a.download=row.rule.replace(/[^a-zA-Z0-9._-]/g,'_')+'.txt';
         a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
     };
-    row.element.append(button);
-    if(!window.webkit?.messageHandlers?.categoryPrefs)row.element.append(download);
+    const actions=row.element.querySelector('.finding-actions');
+    actions.append(button);
+    if(!window.webkit?.messageHandlers?.categoryPrefs)actions.append(download);
 }
 document.addEventListener('keydown',e=>{
     if(e.ctrlKey||e.altKey||e.metaKey||e.shiftKey||e.defaultPrevented||

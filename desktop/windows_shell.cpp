@@ -122,12 +122,23 @@ Action parse_action(std::wstring_view argument) {
     }
     auto path=fs::path(argument);
     std::error_code ec;
-    if (path.is_absolute() && path.root_name().wstring().size()==2 &&
-        lower(win::utf8(path.extension().wstring()))==".siteaudit" && fs::file_size(path,ec)<=8192 && !ec) {
-        auto document=read_json(path);
-        if (document.isObject() && document["url"].isString()) {
-            auto parsed=checked_url(document["url"].asString());
-            if (!parsed.empty()) return {Kind::open_url,std::move(parsed)};
+    const auto extension=lower(win::utf8(path.extension().wstring()));
+    if (path.is_absolute() && path.root_name().wstring().size()==2 && (extension==".siteaudit" || extension==".json")) {
+        const auto size=fs::file_size(path,ec);
+        if (!ec && size>0 && size<=(256u<<20)) {
+            if (extension==".siteaudit" && size<=8192) {
+                try {
+                    const auto document=read_json(path);
+                    if (document.isObject() && document["url"].isString() && !document.isMember("schema_version")) {
+                        auto parsed=checked_url(document["url"].asString());
+                        if (!parsed.empty()) return {Kind::open_url,std::move(parsed)};
+                        return {};
+                    }
+                } catch (const std::exception&) {
+                    // Let the report importer give this file a user-facing error.
+                }
+            }
+            return {Kind::import_report,path.wstring()};
         }
     }
     return {};

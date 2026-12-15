@@ -39,6 +39,8 @@ struct StoredScan {
     std::wstring findings;
     std::uint64_t started = 0;
     bool focused = false;
+    std::string note;
+    bool imported = false;
 };
 
 // A selected scan can reference only an existing row. A comparison can only

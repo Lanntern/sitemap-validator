@@ -32,6 +32,10 @@ jobs:
           $install = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (!$install) { throw 'Cannot identify the Visual C++ installation.' }
           $compiler = (Get-Content (Join-Path $install 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
+          $sdkTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\cppwinrt.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$sdkTool) { throw 'Cannot identify the Windows SDK C++/WinRT tools.' }
+          "winsdk=$($sdkTool.Directory.Parent.Name)" >> $env:GITHUB_OUTPUT
           "compiler=$compiler" >> $env:GITHUB_OUTPUT
           "cache=$cache" >> $env:GITHUB_OUTPUT
           "revision=$revision" >> $env:GITHUB_OUTPUT
@@ -43,6 +47,17 @@ jobs:
           key: site-audit-windows-2022-vcpkg-x64-static-${{ steps.vcpkg.outputs.revision }}-${{ hashFiles('vcpkg.json') }}-${{ steps.vcpkg.outputs.compiler }}
           restore-keys: |
             site-audit-windows-2022-vcpkg-x64-static-${{ steps.vcpkg.outputs.revision }}-${{ hashFiles('vcpkg.json') }}-
+      - name: Restore generated WinUI SDK files
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        id: winui
+        with:
+          path: |
+            build-windows/winui/include
+            build-windows/winui/Microsoft.WindowsAppRuntime.Bootstrap.dll
+            build-windows/winui/WebView2Loader.dll
+            build-windows/winui/Microsoft.Web.WebView2.Core.dll
+            build-windows/winui/resources.pri
+          key: site-audit-winui-x64-${{ steps.vcpkg.outputs.winsdk }}-${{ hashFiles('desktop/prepare-winui.ps1') }}
       - name: Configure and resolve native dependencies
         env:
           SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
@@ -54,6 +69,17 @@ jobs:
         with:
           path: ${{ steps.vcpkg.outputs.cache }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Save generated WinUI SDK files
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        if: steps.winui.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build-windows/winui/include
+            build-windows/winui/Microsoft.WindowsAppRuntime.Bootstrap.dll
+            build-windows/winui/WebView2Loader.dll
+            build-windows/winui/Microsoft.Web.WebView2.Core.dll
+            build-windows/winui/resources.pri
+          key: ${{ steps.winui.outputs.cache-primary-key }}
       - name: Build native executables
         run: cmake --build build-windows --config Release --parallel
       - name: Install Microsoft Windows App Runtime for UI tests
@@ -120,10 +146,12 @@ jobs:
         with:
           name: site-audit-windows-x64
           path: site-audit-windows/
+          compression-level: 0
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: site-audit-windows-installer
           path: site-audit-windows-installer/Site-Audit-Windows-x64-Setup.exe
+          compression-level: 0
           if-no-files-found: error

@@ -51,8 +51,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo 'mac_app=true' >> "$GITHUB_OUTPUT"
+          echo 'windows_app=true' >> "$GITHUB_OUTPUT"
           echo 'skip_linux=false' >> "$GITHUB_OUTPUT"
           echo 'skip_windows=false' >> "$GITHUB_OUTPUT"
+          windows_unaffected='all(.[]; (startswith("macos/") and . != "macos/VERSION" and
+            . != "macos/fetch-axe.py") or . == "README.md" or . == "desktop/invariants.md")'
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             pr=$(jq -er '.number' "$GITHUB_EVENT_PATH") || exit 0
             head=$(jq -er '.pull_request.head.sha' "$GITHUB_EVENT_PATH") || exit 0
@@ -65,8 +68,8 @@ jobs:
               flatten(1) | select(length == $count and length > 0) |
               [.[] | .filename, (.previous_filename // .filename)] | unique
             ' <<< "$pages") || exit 0
-            if jq -e 'any(.[]; startswith("desktop/") or . == "vcpkg.json" or . == "CMakeLists.txt" or . == ".github/workflows/windows.yml" or . == "tests/test_desktop_windows.py")' <<< "$paths" >/dev/null; then
-              echo 'windows_app=true' >> "$GITHUB_OUTPUT"
+            if jq -e "$windows_unaffected" <<< "$paths" >/dev/null; then
+              echo 'windows_app=false' >> "$GITHUB_OUTPUT"
             fi
             if jq -e 'index("macos/Updates.swift") != null' <<< "$paths" >/dev/null; then
               echo 'updater=true' >> "$GITHUB_OUTPUT"
@@ -91,15 +94,18 @@ jobs:
             select(type == "array" and length > 0 and length < 300) |
             [.[] | .filename, (.previous_filename // .filename)] | unique
           ' <<< "$compare") || exit 0
-          if jq -e 'all(.[]; startswith("macos/") or . == "README.md" or . == "desktop/invariants.md")' <<< "$paths" >/dev/null; then
+          if jq -e "$windows_unaffected" <<< "$paths" >/dev/null; then
             echo 'skip_windows=true' >> "$GITHUB_OUTPUT"
           fi
-          # A workflow modification or unverified merge always gets a fresh Linux run.
-          jq -e 'all(.[]; . != ".github/workflows/check.yml")' <<< "$paths" >/dev/null || exit 0
-          merged=$(gh api "$api/git/commits/$after") || exit 0
-          head=$(jq -er --arg before "$before" 'select((.parents | length) == 2 and .parents[0].sha == $before) |
-            .parents[1].sha | select(test("^[0-9a-f]{40}$|^[0-9a-f]{64}$"))' <<< "$merged") || exit 0
-          merged_tree=$(jq -er '.tree.sha' <<< "$merged") || exit 0
+          # Trust only completed jobs from this repository's PR workflow for the same source tree.
+          jq -e 'all(.[]; . != ".github/workflows/check.yml" and . != ".github/workflows/windows.yml")' <<< "$paths" >/dev/null || exit 0
+          prs=$(gh api --paginate --slurp "$api/commits/$after/pulls?per_page=100") || exit 0
+          head=$(jq -er --arg after "$after" --arg repo "$GITHUB_REPOSITORY" '
+            flatten(1) | map(select(.merge_commit_sha == $after and .merged_at and
+              .base.ref == "main" and .base.repo.full_name == $repo and .head.repo.full_name == $repo)) |
+            if length == 1 then .[0].head.sha | select(test("^[0-9a-f]{40}$|^[0-9a-f]{64}$")) else empty end
+          ' <<< "$prs") || exit 0
+          merged_tree=$(gh api "$api/git/commits/$after" --jq .tree.sha) || exit 0
           head_tree=$(gh api "$api/git/commits/$head" --jq .tree.sha) || exit 0
           [[ -n "$merged_tree" && "$merged_tree" == "$head_tree" ]] || exit 0
           runs=$(gh api "$api/actions/workflows/check.yml/runs?event=pull_request&status=success&head_sha=$head&per_page=10") || exit 0
@@ -110,14 +116,23 @@ jobs:
           ' <<< "$runs") || exit 0
           for run in $ids; do
             jobs=$(gh api "$api/actions/runs/$run/jobs?filter=latest&per_page=30") || continue
-            if jq -e --arg head "$head" '
-              any(.jobs[]; .name == "linux" and .head_sha == $head and .conclusion == "success" and
-                any(.steps[]; .name == "Build and test (optimized)" and .conclusion == "success"))
-            ' <<< "$jobs" >/dev/null; then
-              echo 'skip_linux=true' >> "$GITHUB_OUTPUT"
-              echo "Reusing optimized Linux tests from successful PR run $run for the identical source tree."
-              break
-            fi
+            checks=$(jq -er --arg head "$head" '
+              def passed($name; $steps):
+                any(.jobs[];
+                  (.steps | map(select(.conclusion == "success") | .name)) as $passed |
+                  .name == $name and .head_sha == $head and .conclusion == "success" and
+                  all($steps[]; . as $step | $passed | index($step) != null));
+              [
+                if passed("linux"; ["Build and test (optimized)"]) then "skip_linux=true" else empty end,
+                if passed("windows / native"; ["Test native build and window",
+                    "Test signed Windows package and rollback", "Build and verify the all-users installer"])
+                  then "skip_windows=true" else empty end
+              ] | select(length > 0) | .[]
+            ' <<< "$jobs") || continue
+            printf '%s\n' "$checks" >> "$GITHUB_OUTPUT"
+            echo "Reusing checks from successful PR run $run for the identical source tree:"
+            printf '%s\n' "$checks"
+            break
           done
 
   linux:
@@ -163,12 +178,11 @@ jobs:
           make -j"$(nproc)" test
 
   macos:
-    needs: [scope, linux]
+    needs: scope
     if: >-
       !cancelled() &&
-      ((github.event_name == 'pull_request' && needs.linux.result == 'success' && needs.scope.outputs.mac_app != 'false') ||
-       (github.event_name == 'workflow_dispatch' && inputs.checks != 'windows' &&
-        (needs.linux.result == 'success' || needs.linux.result == 'skipped')))
+      ((github.event_name == 'pull_request' && needs.scope.outputs.mac_app != 'false') ||
+       (github.event_name == 'workflow_dispatch' && inputs.checks != 'windows'))
     runs-on: ${{ inputs.checks == 'macos-intel' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 15
     env:
@@ -215,7 +229,7 @@ jobs:
     needs: scope
     if: >-
       !cancelled() &&
-      ((github.event_name == 'pull_request' && needs.scope.outputs.windows_app == 'true') ||
+      ((github.event_name == 'pull_request' && needs.scope.outputs.windows_app != 'false') ||
        (github.event_name == 'push' && needs.scope.outputs.skip_windows != 'true') ||
        (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'full')))
     uses: ./.github/workflows/windows.yml

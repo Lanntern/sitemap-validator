@@ -8,7 +8,7 @@ inline constexpr wchar_t app_id[]=L"Lanntern.SiteAudit";
 inline constexpr UINT tray_message=WM_APP+10;
 
 struct Action {
-    enum class Kind { none, new_scan, settings, last, recover, report, open_url } kind=Kind::none;
+    enum class Kind { none, new_scan, settings, last, recover, report, open_url, import_report } kind=Kind::none;
     std::wstring value;
 };
 

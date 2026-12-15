@@ -7,6 +7,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import struct
+import zlib
 import tempfile
 import threading
 import time
@@ -49,6 +51,16 @@ def set_text(hwnd, value):
     assert send(hwnd, 0x000C, 0, ctypes.addressof(text)), "WM_SETTEXT failed"
 
 
+def png_chunk(tag, body):
+    return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+
+
+SITE_ICON = (
+    b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    + png_chunk(b"IDAT", zlib.compress(b"\x00\x33\x99\xee")) + png_chunk(b"IEND", b"")
+)
+
+
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -66,12 +78,15 @@ class Fixture(BaseHTTPRequestHandler):
         elif self.path == "/robots.txt":
             body = f"Sitemap: {root}/sitemap.xml"
         elif self.path == "/":
-            body = "<html><title>Fixture</title></html>"
+            body = '<html><head><title>Fixture</title><link rel="icon" href="/site-icon.png"></head></html>'
             mime = "text/html"
+        elif self.path == "/site-icon.png":
+            body = SITE_ICON
+            mime = "image/png"
         else:
             body = ""
             status = 404
-        payload = body.encode()
+        payload = body if isinstance(body, bytes) else body.encode()
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(payload)))
@@ -183,7 +198,10 @@ def desktop_test(executable):
                         if find_window(None, "Site Audit report viewer unavailable"):
                             raise AssertionError("WinUI could not display the shared HTML report")
                         return find_window(None, expected_title)
-                    hwnd=until(ready, "WinUI did not reach " + expected_title, seconds=30)
+                    hwnd=until(ready, "WinUI did not reach " + expected_title, seconds=45)
+                    log = Path(temporary) / "winui.log"
+                    until(lambda: log.exists() and "site icon displayed" in log.read_text(errors="replace"),
+                          "WinUI did not display the fixture's declared site icon", seconds=12)
                     post(hwnd, 0x0010, 0, 0)
                     assert process.wait(timeout=10)==0
                     profile = Path(temporary) / "report-browser"
@@ -202,8 +220,16 @@ def desktop_test(executable):
                     log = Path(temporary)/"winui.log"
                     print("WinUI stages:", log.read_text(errors="replace") if log.exists() else "no startup log")
                     if process.poll() is None:
-                        process.kill()
-                        process.wait()
+                        hwnd = next((find_window(None, title) for title in
+                                     ("Site Audit report ready", "Site Audit interaction test failed", "Site Audit")
+                                     if find_window(None, title)), None)
+                        if hwnd:
+                            post(hwnd, 0x0010, 0, 0)
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
     finally:
         server.shutdown()
         server.server_close()
