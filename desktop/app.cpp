@@ -1,5 +1,5 @@
 #include "audit.hpp"
-#include "model.hpp"
+#include "shell.hpp"
 #include "archive.hpp"
 #include "profiles.hpp"
 #include "win_process.hpp"
@@ -123,7 +123,12 @@ using State = std::variant<Idle, Running, Stopping>;
 static_assert(std::is_nothrow_move_constructible_v<Running>);
 static_assert(std::is_nothrow_move_constructible_v<Stopping>);
 
-class Window {
+class Window final : public Shell {
+    bool modern = false;
+    std::wstring address;
+    int mode = 0;
+    std::uintmax_t offset = 0;
+    Value lastProgress;
     HWND window = nullptr;
     std::array<HWND, count> controls{};
     HFONT font = nullptr;
@@ -187,6 +192,7 @@ class Window {
     }
 
     void refresh_controls() {
+        if (modern) return;
         EnableWindow(control(url), idle());
         EnableWindow(control(browser), idle());
         const bool stopping = std::holds_alternative<Stopping>(state);
@@ -213,6 +219,7 @@ class Window {
             }
         }
         scans.replace(std::move(values), selected);
+        if (modern) return;
         updating_list = true;
         const auto list = control(history);
         const bool freeze = (GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -301,16 +308,17 @@ class Window {
 
     void start(string scheduled={},win::Handle lock={}) {
         if (!idle()) return;
-        auto length = GetWindowTextLengthW(control(url));
+        auto length = modern ? 0 : GetWindowTextLengthW(control(url));
         std::wstring input(static_cast<size_t>(length) + 1, L'\0');
-        input.resize(GetWindowTextW(control(url), input.data(), length + 1));
+        if (modern) input=address;
+        else input.resize(GetWindowTextW(control(url), input.data(), length + 1));
         auto text = scheduled.empty()?trim(win::utf8(input)):scheduled;
         if (!text.empty() && text.find("://") == string::npos) text = "https://" + text;
         auto target = parse_url(text);
         if (!target || target->fragment || text.size() > 2047) {
             notice = L"Enter an HTTP or HTTPS URL.";
             refresh_controls();
-            SetFocus(control(url));
+            if (!modern) SetFocus(control(url));
             return;
         }
         auto directory = PendingDirectory(pending);
@@ -319,9 +327,20 @@ class Window {
             win::wide(target->absolute), L"--json", (path / L"report.json").wstring(),
             L"--cache-dir", (data / L"cache").wstring(), L"--diagnose"};
         const auto config=profiles::settings(data);
-        const auto opts=profiles::options(config,target->absolute);
+        auto opts=profiles::options(config,target->absolute);
+        if (modern) {
+            args.push_back(L"--progress");
+            offset=0;
+            lastProgress=Value();
+            if (scheduled.empty() && mode>0) {
+                opts["browser"]=mode>=2;
+                opts["quality"]=mode>=3;
+                opts["deep"]=mode>=4;
+                opts["experiments"]=mode==5;
+            }
+        }
         const bool useBrowser=opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool() ||
-            opts["browser"].asBool() || (scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
+            opts["browser"].asBool() || (!modern && scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
         if (useBrowser && !chromium) throw std::runtime_error("Install Chrome or Edge for browser scans.");
         profiles::arguments(args,opts,useBrowser,executable_directory());
         if (useBrowser)
@@ -361,7 +380,7 @@ class Window {
             else if (result > 1) {
                 std::ifstream log(current.files.get() / L"execution.log");
                 string message;
-                std::getline(log, message);
+                while (std::getline(log,message) && message.starts_with("{")) message.clear();
                 notice = message.empty() ? L"Scan failed." : win::wide(message.substr(0, 500));
             } else {
                 const auto& directory = current.files.get();
@@ -391,8 +410,8 @@ class Window {
                     info["complete"]=static_cast<Json::UInt64>(now_utc().ticks);
                     write_json_atomic(file,info);
                 }
-                notice = std::to_wstring(metadata["findings"].asUInt()) + L" findings";
-                if (!report["coverage_complete"].asBool()) notice += L" · Limited coverage";
+                notice = std::to_wstring(metadata["findings"].asUInt()) + (metadata["findings"].asUInt()==1?L" finding":L" findings");
+                if (!report["coverage_complete"].asBool()) notice += L" (limited coverage)";
             }
         } catch (const std::exception& error) {
             notice = win::wide(error.what());
@@ -435,6 +454,12 @@ class Window {
     }
 
     void setup() {
+        if (modern) {
+            load_history();
+            SetTimer(window,2,60000,nullptr);
+            PostMessageW(window,WM_TIMER,2,0);
+            return;
+        }
         auto edit = add(url, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
         SendMessageW(edit, EM_SETLIMITTEXT, 2047, 0);
         SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Website URL"));
@@ -467,6 +492,45 @@ class Window {
     }
 
 public:
+    const History& historyModel() const override { return scans; }
+    void choose(size_t i) override { scans.select(i); notice.clear(); }
+    bool busy() const override { return !idle(); }
+    std::wstring statusText() const override { return notice; }
+    fs::path storage() const override { return data; }
+    void begin(string text,int preset) override {
+        address=win::wide(text);
+        mode=preset;
+        notice.clear();
+        start();
+    }
+    void stop() override { cancel(); }
+    void view(bool comparePrior) override { show_report(comparePrior); }
+    Value progress() override {
+        auto* task=std::get_if<Running>(&state);
+        if (!task) {
+            Value event;
+            event["stage"]="cancelling";
+            return event;
+        }
+        auto file=task->files.get()/"execution.log";
+        std::error_code ec;
+        auto length=fs::file_size(file,ec);
+        if (ec || length<=offset) return lastProgress;
+        std::ifstream log(file,std::ios::binary);
+        log.seekg(static_cast<std::streamoff>(std::max(offset,length>65536?length-65536:0)));
+        string line;
+        Json::CharReaderBuilder builder;
+        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        while (std::getline(log,line) && !log.eof()) {
+            offset=static_cast<std::uintmax_t>(log.tellg());
+            Value event;
+            string errors;
+            if (reader->parse(line.data(),line.data()+line.size(),&event,&errors) && event.isObject() &&
+                event["stage"].isString()) lastProgress=std::move(event);
+        }
+        return lastProgress;
+    }
+
     Window() : data(report_directory()), reports(data / L"reports"), pending(data / L"pending") {
         fs::create_directories(reports);
         fs::create_directories(pending);
@@ -484,7 +548,7 @@ public:
         try {
             switch (message) {
                 case WM_CREATE: self->setup(); return 0;
-                case WM_SIZE: self->arrange(); return 0;
+                case WM_SIZE: if (!self->modern) self->arrange(); return 0;
                 case WM_DPICHANGED: {
                     auto& box = *reinterpret_cast<RECT*>(lparam);
                     SetWindowPos(hwnd, nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
@@ -533,7 +597,7 @@ public:
                     if (self->idle()) DestroyWindow(hwnd);
                     else self->cancel(true);
                     return 0;
-                case WM_DESTROY: self->clear_notification(); PostQuitMessage(0); return 0;
+                case WM_DESTROY: self->clear_notification(); if (!self->modern) PostQuitMessage(0); return 0;
             }
         } catch (const std::exception& error) {
             if (message == WM_CREATE) return -1;
@@ -554,6 +618,19 @@ public:
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         if (!RegisterClassW(&type)) win::fail("Cannot register Site Audit window");
+#ifdef SITE_AUDIT_WINUI
+        if (!GetEnvironmentVariableW(L"SITE_AUDIT_CLASSIC",nullptr,0)) {
+            modern=true;
+            if (!CreateWindowExW(0,window_class,L"Scan controller",0,0,0,0,0,HWND_MESSAGE,nullptr,instance,this))
+                win::fail("Cannot start scan controller");
+            const bool ran=runFluent(*this);
+            if (!idle()) cancel();
+            DestroyWindow(window);
+            window=nullptr;
+            if (ran) return 0;
+            modern=false;
+        }
+#endif
         auto dpi = GetDpiForSystem();
         RECT frame{0, 0, px(850, dpi), px(560, dpi)};
         AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);

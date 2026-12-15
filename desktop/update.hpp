@@ -5,7 +5,7 @@
 #include <regex>
 
 namespace updates {
-inline constexpr std::array names{"site-audit.exe","site-audit-desktop.exe","axe.min.js","axe-LICENSE","axe-SOURCE.txt"};
+inline constexpr std::array names{"site-audit.exe","site-audit-desktop.exe","axe.min.js","axe-LICENSE","axe-SOURCE.txt","Microsoft.WindowsAppRuntime.Bootstrap.dll"};
 struct Release {
     string version;
     std::array<unsigned,3> number{};

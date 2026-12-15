@@ -1,0 +1,65 @@
+#pragma once
+#include "audit.hpp"
+#include <array>
+#include <algorithm>
+#include <tuple>
+
+namespace desktop {
+struct Summary {
+    std::array<int,6> scores{-1,-1,-1,-1,-1,-1};
+    struct Issue {
+        string severity,code,message,fix,search;
+        std::set<string> urls;
+    };
+    std::vector<Issue> groups;
+    string task;
+    unsigned pages=0, browsers=0;
+    bool complete=false;
+
+    explicit Summary(const Report& report) {
+        pages=report.pages.size();
+        browsers=report.browsers.size();
+        complete=report.complete;
+        task=agent_findings(report);
+        auto lowest=[&](size_t i,const Value& value){
+            if (value.isInt() && value.asInt()>=0 && value.asInt()<=100)
+                scores[i]=scores[i]<0?value.asInt():std::min(scores[i],value.asInt());
+        };
+        int stable=0, layouts=0, documents=0, checks=0;
+        for (auto& page:report.browsers) {
+            const auto& q=page["quality"];
+            if (!q.isObject()) continue;
+            lowest(0,q["lab"]["score"]);
+            lowest(1,q["cache"]["score"]);
+            lowest(2,q["accessibility"]["score"]);
+            const auto& front=page["frontend"].isObject()?page["frontend"]:page["deep"]["observations"]["frontend"];
+            lowest(3,front["visual_style"]["score"]);
+            auto& cls=q["lab"]["cls"];
+            if (cls.isNumeric() && cls.asDouble()>=0) { ++layouts; stable+=cls.asDouble()<=.03; }
+        }
+        for (auto& page:report.pages) {
+            const auto& d=page["delivery"];
+            if (!d["document_checked"].asBool() || !d["frame_protection"].isBool() || !d["nosniff"].isBool()
+                || !d["https"].isBool() || !d["enforced_csp"].isBool()) continue;
+            ++documents;
+            for (auto key:{"frame_protection","nosniff","https","enforced_csp"}) checks+=d[key].asBool();
+        }
+        if (layouts) scores[4]=100*stable/layouts;
+        if (documents) scores[5]=25*checks/documents;
+        std::map<std::tuple<string,string,string,string>,size_t> index;
+        for (auto& f:report.findings) {
+            auto [pos,added]=index.emplace(std::make_tuple(f.severity,f.code,f.message,f.fix),groups.size());
+            if (added) groups.push_back({f.severity,f.code,f.message,f.fix,lower(f.code+" "+f.message+" "+f.fix),{}});
+            auto& group=groups[pos->second];
+            if (!f.url.empty() && group.urls.insert(f.url).second) group.search+=" "+lower(f.url);
+        }
+        auto rank=[](const string& severity){
+            return severity=="error"?0:severity=="warning"?1:severity=="near_miss"?2:3;
+        };
+        std::stable_sort(groups.begin(),groups.end(),[&](auto& a,auto& b){
+            if (a.severity!=b.severity) return rank(a.severity)<rank(b.severity);
+            return a.urls.size()>b.urls.size();
+        });
+    }
+};
+}

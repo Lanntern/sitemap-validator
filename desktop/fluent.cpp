@@ -1,0 +1,457 @@
+// Keep the Windows App SDK outside the portable audit engine.
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
+#include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Text.h>
+#include <winrt/Windows.UI.Xaml.Interop.h>
+#include <winrt/Microsoft.UI.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Windowing.h>
+#include <winrt/Microsoft.UI.Xaml.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <future>
+#include <chrono>
+#include <iomanip>
+#include "archive.hpp"
+#include "profiles.hpp"
+#include "summary.hpp"
+#include "shell.hpp"
+#include "markup.hpp"
+
+namespace desktop {
+namespace {
+namespace x=winrt::Microsoft::UI::Xaml;
+namespace c=x::Controls;
+namespace fs=std::filesystem;
+using winrt::hstring;
+using winrt::to_hstring;
+using winrt::to_string;
+using namespace std::chrono_literals;
+constexpr auto hidden=x::Visibility::Collapsed, shown=x::Visibility::Visible;
+
+hstring label(const string& s) { return to_hstring(s); }
+string siteName(string target) {
+    auto split=target.find("://");
+    if (split!=string::npos) target.erase(0,split+3);
+    if (target.ends_with('/')) target.pop_back();
+    return target;
+}
+c::TextBlock text(hstring const& content,double size=14,double opacity=1) {
+    c::TextBlock t;
+    t.Text(content);
+    t.FontSize(size);
+    t.Opacity(opacity);
+    t.TextWrapping(x::TextWrapping::Wrap);
+    return t;
+}
+x::Media::SolidColorBrush color(int score) {
+    using Color=winrt::Windows::UI::Color;
+    return x::Media::SolidColorBrush(score>=90?Color{255,17,161,124}:score>=50?Color{255,219,146,25}:Color{255,223,74,89});
+}
+struct Workspace {
+    Shell& engine;
+    x::Window window{nullptr};
+    x::FrameworkElement root{nullptr};
+    x::DispatcherTimer timer{nullptr};
+    std::vector<size_t> visible;
+    std::optional<Summary> report;
+    std::future<Summary> pending;
+    std::wstring requested,loading;
+    size_t limit=24;
+    bool syncing=false,running=false,compact=false;
+    int columns=0;
+    std::chrono::steady_clock::time_point started;
+    explicit Workspace(Shell& controller):engine(controller){}
+    template<typename T> T get(const wchar_t* name) const { return root.FindName(name).as<T>(); }
+    c::TextBox address() const { return get<c::TextBox>(L"Address"); }
+    c::ComboBox combo(const wchar_t* name) const { return get<c::ComboBox>(name); }
+    c::Button button(const wchar_t* name) const { return get<c::Button>(name); }
+    void display(const wchar_t* name,bool show) { get<x::UIElement>(name).Visibility(show?shown:hidden); }
+    void notice(hstring const& message) {
+        get<c::TextBlock>(L"Notice").Text(message);
+        display(L"Notice",!message.empty());
+    }
+    template<typename F> void guard(F action) noexcept {
+        try { action(); }
+        catch (winrt::hresult_error const& e) { notice(e.message()); }
+        catch (const std::exception& e) { notice(to_hstring(e.what())); }
+    }
+    template<typename F> void click(const wchar_t* name,F action) {
+        button(name).Click([this,action](auto&&,auto&&){ guard(action); });
+    }
+    string target() {
+        auto raw=trim(to_string(address().Text()));
+        if (raw.empty()) return {};
+        if (raw.find("://")==string::npos) raw="https://"+raw;
+        auto parsed=parse_url(raw);
+        return parsed && !parsed->fragment?parsed->absolute:string{};
+    }
+    void resetOptions() {
+        combo(L"Mode").SelectedIndex(0);
+        auto url=target();
+        auto config=profiles::settings(engine.storage());
+        auto schedule=config["sites"][url]["schedule"].asString();
+        combo(L"Frequency").SelectedIndex(schedule=="daily"?1:schedule=="weekly"?2:0);
+        auto row=engine.historyModel().selected();
+        if (!engine.busy()) button(L"Run").Content(winrt::box_value(hstring(row && url==row->target?L"Run again":L"Scan")));
+    }
+    void save() {
+        auto url=target();
+        if (url.empty()) { notice(L"Enter a website URL first."); return; }
+        auto data=engine.storage();
+        auto config=profiles::settings(data);
+        auto& site=config["sites"][url];
+        auto mode=combo(L"Mode").SelectedIndex();
+        if (mode>0) {
+            site["browser"]=mode>=2;
+            site["quality"]=mode>=3;
+            site["deep"]=mode>=4;
+            site["experiments"]=mode==5;
+        }
+        auto frequency=combo(L"Frequency").SelectedIndex();
+        if (frequency>0) site["schedule"]=frequency==1?"daily":"weekly";
+        else site.removeMember("schedule");
+        write_json_atomic(data/"settings.json",config);
+        notice(frequency?L"Saved. Scheduled scans run while Site Audit is open.":L"Site settings saved.");
+    }
+    void historyList() {
+        auto list=get<c::ListView>(L"History");
+        auto query=lower(to_string(get<c::TextBox>(L"Search").Text()));
+        syncing=true;
+        struct End { bool& flag; ~End(){flag=false;} } end{syncing};
+        list.Items().Clear();
+        visible.clear();
+        const auto& model=engine.historyModel();
+        for (size_t i=0;i<model.rows().size();++i) {
+            const auto& row=model.rows()[i];
+            if (!query.empty() && !lower(row.target).contains(query)) continue;
+            c::StackPanel entry;
+            entry.Padding({4,9,4,9});
+            entry.Spacing(3);
+            auto title=text(label(siteName(row.target)));
+            title.TextWrapping(x::TextWrapping::NoWrap);
+            title.TextTrimming(x::TextTrimming::CharacterEllipsis);
+            title.MaxWidth(198);
+            entry.Children().Append(title);
+            entry.Children().Append(text(row.time+L" UTC",12,.7));
+            list.Items().Append(entry);
+            if (model.selected_index()==i) list.SelectedIndex(static_cast<int>(visible.size()));
+            visible.push_back(i);
+        }
+    }
+    void select() {
+        auto row=engine.historyModel().selected();
+        requested=row?row->id:L"";
+        if (!pending.valid()) loading.clear();
+        report.reset();
+        display(L"Start",!row);
+        display(L"Details",false);
+        address().Text(row?label(row->target):hstring{});
+        resetOptions();
+        notice(row?L"Opening scan…":L"");
+        if (!row) address().Focus(x::FocusState::Programmatic);
+        if (compact) display(L"Side",false);
+    }
+    void cards() {
+        if (!report) return;
+        auto grid=get<c::Grid>(L"Scores");
+        auto width=get<c::Grid>(L"Main").ActualWidth();
+        int n=width>920?6:width>510?3:2;
+        if (n==columns) return;
+        columns=n;
+        grid.Children().Clear();
+        grid.ColumnDefinitions().Clear();
+        grid.RowDefinitions().Clear();
+        const wchar_t* names[]={L"Performance",L"Caching",L"Accessibility",L"Visual style",L"Stability",L"Security"};
+        int count=0;
+        for (auto score:report->scores) count+=score>=0;
+        display(L"Scores",count>0);
+        if (!count) return;
+        n=std::min(count,n);
+        if (count==4 && n==3) n=2;
+        for (int j=0;j<n;++j) grid.ColumnDefinitions().Append(c::ColumnDefinition());
+        int index=0;
+        for (int i=0;i<6;++i) {
+            int value=report->scores[i];
+            if (value<0) continue;
+            if (index%n==0) {
+                c::RowDefinition row;
+                row.Height({1,x::GridUnitType::Auto});
+                grid.RowDefinitions().Append(row);
+            }
+            c::Border tile;
+            tile.CornerRadius({12,12,12,12});
+            tile.Background(x::Media::SolidColorBrush(winrt::Windows::UI::Color{15,125,133,145}));
+            tile.Padding({4,14,4,12});
+            c::StackPanel stack;
+            stack.Spacing(8);
+            c::Grid circle;
+            circle.Width(76);
+            circle.Height(76);
+            c::ProgressRing ring;
+            ring.Width(76);
+            ring.Height(76);
+            ring.IsIndeterminate(false);
+            ring.IsActive(true);
+            ring.Maximum(100);
+            ring.Value(value);
+            ring.Foreground(color(value));
+            ring.Background(x::Media::SolidColorBrush(winrt::Windows::UI::Color{45,128,128,128}));
+            circle.Children().Append(ring);
+            auto number=text(to_hstring(value),22);
+            number.HorizontalAlignment(x::HorizontalAlignment::Center);
+            number.VerticalAlignment(x::VerticalAlignment::Center);
+            circle.Children().Append(number);
+            stack.Children().Append(circle);
+            auto name=text(names[i],13);
+            name.TextAlignment(x::TextAlignment::Center);
+            stack.Children().Append(name);
+            tile.Child(stack);
+            c::Grid::SetColumn(tile,index%n);
+            c::Grid::SetRow(tile,index/n);
+            grid.Children().Append(tile);
+            ++index;
+        }
+    }
+    void issues() {
+        if (!report) return;
+        const char* levels[]={"","error","warning","near_miss","info"};
+        auto level=levels[std::clamp(combo(L"Severity").SelectedIndex(),0,4)];
+        auto query=lower(to_string(get<c::TextBox>(L"Filter").Text()));
+        auto list=get<c::StackPanel>(L"Issues").Children();
+        list.Clear();
+        size_t count=0;
+        auto selected=engine.historyModel().selected();
+        auto origin=selected?parse_url(selected->target):std::nullopt;
+        for (auto& issue:report->groups) {
+            if ((*level && issue.severity!=level) || !issue.search.contains(query)) continue;
+            if (++count>limit) continue;
+            c::Expander exp;
+            exp.HorizontalAlignment(x::HorizontalAlignment::Stretch);
+            exp.HorizontalContentAlignment(x::HorizontalAlignment::Stretch);
+            c::StackPanel heading;
+            heading.Spacing(4);
+            heading.Padding({0,6,0,6});
+            string badge=issue.severity=="error"?"Error":issue.severity=="warning"?"Warning":
+                         issue.severity=="near_miss"?"Near miss":"Info";
+            if (issue.urls.size()>1) badge+="   "+std::to_string(issue.urls.size())+" URLs";
+            heading.Children().Append(text(label(badge),12,.76));
+            heading.Children().Append(text(label(issue.message)));
+            exp.Header(heading);
+            c::StackPanel body;
+            body.Spacing(8);
+            if (!issue.fix.empty() && issue.fix!=issue.message) {
+                auto fix=text(label(issue.fix));
+                fix.IsTextSelectionEnabled(true);
+                body.Children().Append(fix);
+            }
+            string links;
+            size_t shownCount=0;
+            for (auto& url:issue.urls) {
+                if (++shownCount>30) { links+="See full report for remaining URLs"; break; }
+                if (!links.empty()) links+='\n';
+                links+=origin && url.starts_with(origin->origin+"/")?url.substr(origin->origin.size()):url;
+            }
+            if (!links.empty()) {
+                auto paths=text(label(links));
+                paths.IsTextSelectionEnabled(true);
+                body.Children().Append(paths);
+            }
+            auto rule=text(label(issue.code),12,.72);
+            rule.IsTextSelectionEnabled(true);
+            body.Children().Append(rule);
+            exp.Content(body);
+            list.Append(exp);
+        }
+        display(L"More",count>limit);
+        display(L"Filters",!report->groups.empty());
+        auto title=count?L"Findings  "+std::to_wstring(count):report->groups.empty()?
+            (report->complete?L"No findings":L"No findings in the checked pages"):L"No matches";
+        get<c::TextBlock>(L"Heading").Text(title);
+    }
+    void render() {
+        auto row=engine.historyModel().selected();
+        if (!row || row->id!=requested || !report) return;
+        get<c::TextBlock>(L"Site").Text(label(siteName(row->target)));
+        std::wstring meta=row->time+L" UTC";
+        if (report->pages) meta+=L"    "+std::to_wstring(report->pages)+L" HTTP checks";
+        if (report->browsers) meta+=L"    "+std::to_wstring(report->browsers)+L" browser checks";
+        if (!report->complete) meta+=L"    Limited coverage";
+        get<c::TextBlock>(L"Meta").Text(meta);
+        display(L"Compare",engine.historyModel().previous()!=nullptr);
+        display(L"Copy",!report->groups.empty());
+        display(L"Details",true);
+        notice(L"");
+        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit rendering");
+        columns=0;
+        cards();
+        get<c::TextBox>(L"Filter").Text(L"");
+        combo(L"Severity").SelectedIndex(0);
+        limit=24;
+        issues();
+        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit report ready");
+        get<c::ScrollViewer>(L"Details").ChangeView(nullptr,winrt::box_value(0.0).as<winrt::Windows::Foundation::IReference<double>>(),nullptr,true);
+    }
+    void busy(bool active) {
+        running=active;
+        display(L"Activity",active);
+        for (auto name:{L"History",L"New",L"Address",L"Mode",L"Frequency",L"Save",L"Open",L"Compare"})
+            get<c::Control>(name).IsEnabled(!active);
+        if (active) {
+            started=std::chrono::steady_clock::now();
+            notice(L"");
+            button(L"Run").Content(winrt::box_value(L"Cancel"));
+        } else {
+            button(L"Run").Content(winrt::box_value(L"Scan"));
+            if (engine.statusText().find(L" finding")!=std::wstring::npos) {
+                historyList();
+                select();
+            } else notice(engine.statusText());
+        }
+    }
+    void tick() {
+        if (engine.busy()!=running) busy(engine.busy());
+        if (running) {
+            auto event=engine.progress();
+            auto stage=event.get("stage","preparing").asString();
+            std::replace(stage.begin(),stage.end(),'-',' ');
+            if (!stage.empty()) stage[0]=static_cast<char>(std::toupper(static_cast<unsigned char>(stage[0])));
+            auto done=event["completed"].asUInt64(),total=event["total"].asUInt64();
+            auto bar=get<c::ProgressBar>(L"Bar");
+            bar.IsIndeterminate(!total);
+            if (total) bar.Value(100.0*done/total);
+            auto seconds=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now()-started).count();
+            if (total) stage+="   "+std::to_string(done)+" / "+std::to_string(total);
+            get<c::TextBlock>(L"Stage").Text(label(stage+"    "+std::to_string(seconds)+" s"));
+            get<c::TextBlock>(L"Item").Text(label(event["item"].asString()));
+        }
+        if (pending.valid() && pending.wait_for(0ms)==std::future_status::ready) {
+            if (loading==requested) {
+                report=pending.get();
+                render();
+            } else { try { pending.get(); } catch (...) {} }
+        }
+        if (!requested.empty() && !pending.valid() && !report && loading!=requested) {
+            loading=requested;
+            auto dir=engine.storage()/"reports"/requested;
+            pending=std::async(std::launch::async,[dir]{return Summary(report_from_json(archive::restore(dir)));});
+        }
+        if (requested.empty() && !pending.valid()) loading.clear();
+    }
+    void run() {
+        if (engine.busy()) engine.stop();
+        else {
+            engine.begin(to_string(address().Text()),combo(L"Mode").SelectedIndex());
+            if (!engine.busy()) notice(engine.statusText());
+        }
+        tick();
+    }
+    void layout() {
+        auto narrow=root.ActualWidth()<860;
+        if (narrow!=compact) { compact=narrow; display(L"Side",!compact); }
+        auto margin=root.ActualWidth()<620?12.f:28.f;
+        get<c::Grid>(L"Main").Padding({margin,20,margin,10});
+        cards();
+    }
+    void open() {
+        window=x::Window();
+        window.Title(L"Site Audit");
+        window.SystemBackdrop(x::Media::MicaBackdrop());
+        root=x::Markup::XamlReader::Load(workspace_xaml).as<x::FrameworkElement>();
+        window.Content(root);
+        window.AppWindow().Resize({1180,820});
+        click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
+        click(L"New",[this]{ engine.choose(SIZE_MAX); historyList(); select(); });
+        click(L"Run",[this]{ run(); });
+        click(L"Save",[this]{ save(); });
+        click(L"Open",[this]{ engine.view(false); });
+        click(L"Compare",[this]{ engine.view(true); });
+        click(L"More",[this]{ limit+=24; issues(); });
+        click(L"Copy",[this]{
+            if (!report) return;
+            namespace data=winrt::Windows::ApplicationModel::DataTransfer;
+            data::DataPackage package;
+            package.SetText(label(report->task));
+            data::Clipboard::SetContent(package);
+            data::Clipboard::Flush();
+            notice(L"Copied findings");
+        });
+        address().TextChanged([this](auto&&,auto&&){ guard([this]{resetOptions();}); });
+        address().KeyDown([this](auto&&,auto const& event){
+            if (event.Key()==winrt::Windows::System::VirtualKey::Enter && !engine.busy()) {
+                event.Handled(true);
+                guard([this]{run();});
+            }
+        });
+        get<c::TextBox>(L"Search").TextChanged([this](auto&&,auto&&){guard([this]{historyList();});});
+        get<c::ListView>(L"History").SelectionChanged([this](auto&&,auto&&){
+            if (syncing || engine.busy()) return;
+            guard([this]{
+                int index=get<c::ListView>(L"History").SelectedIndex();
+                if (index<0 || static_cast<size_t>(index)>=visible.size()) return;
+                engine.choose(visible[index]);
+                select();
+            });
+        });
+        auto filter=[this](auto&&,auto&&){guard([this]{limit=24;issues();});};
+        get<c::TextBox>(L"Filter").TextChanged(filter);
+        combo(L"Severity").SelectionChanged(filter);
+        root.SizeChanged([this](auto&&,auto&&){guard([this]{ layout(); });});
+        get<c::Grid>(L"Main").SizeChanged([this](auto&&,auto&&){guard([this]{cards();});});
+        timer=x::DispatcherTimer();
+        timer.Interval(200ms);
+        timer.Tick([this](auto&&,auto&&){guard([this]{tick();});});
+        window.Closed([this](auto&&,auto&&){timer.Stop();});
+        historyList();
+        select();
+        timer.Start();
+        window.Activate();
+        if (GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0)) window.Title(L"Site Audit WinUI ready");
+    }
+};
+struct App : x::ApplicationT<App,x::Markup::IXamlMetadataProvider> {
+    x::XamlTypeInfo::XamlControlsXamlMetaDataProvider metadata;
+    Workspace& shell;
+    explicit App(Workspace& workspace):shell(workspace) {
+        Resources().MergedDictionaries().Append(c::XamlControlsResources());
+    }
+    template<typename T> x::Markup::IXamlType GetXamlType(T const& type) { return metadata.GetXamlType(type); }
+    auto GetXmlnsDefinitions() { return metadata.GetXmlnsDefinitions(); }
+    void OnLaunched(x::LaunchActivatedEventArgs const&) {
+        try { shell.open(); }
+        catch (winrt::hresult_error const& e) {
+            fwprintf(stderr,L"WinUI initialization failed: %08X %ls\n",static_cast<unsigned>(e.code().value),e.message().c_str());
+            Exit();
+        } catch (const std::exception& e) {
+            fprintf(stderr,"WinUI initialization failed: %s\n",e.what());
+            Exit();
+        }
+    }
+};
+}
+bool runFluent(Shell& controller) {
+    wchar_t file[32768];
+    auto length=GetModuleFileNameW(nullptr,file,32768);
+    if (!length || length>=32768) return false;
+    auto path=fs::path(file).parent_path()/"Microsoft.WindowsAppRuntime.Bootstrap.dll";
+    auto dll=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return false;
+    using Bootstrap=HRESULT(WINAPI*)(UINT32,PCWSTR,UINT64);
+    auto init=reinterpret_cast<Bootstrap>(GetProcAddress(dll,"MddBootstrapInitialize"));
+    if (!init || FAILED(init(0x00010008,nullptr,0))) return false;
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
+    Workspace workspace(controller);
+    x::Application::Start([&](auto&&){winrt::make<App>(workspace);});
+    return true;
+}
+}

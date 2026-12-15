@@ -91,7 +91,7 @@ def desktop_test(executable):
     try:
         with tempfile.TemporaryDirectory() as temporary:
             reports = Path(temporary) / "reports"
-            env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary)
+            env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary, SITE_AUDIT_CLASSIC="1")
             def launch():
                 return subprocess.Popen([executable], env=env)
             def window():
@@ -145,6 +145,18 @@ def desktop_test(executable):
                 if process.poll() is None:
                     process.kill()
                     process.wait()
+            if os.environ.get("SITE_AUDIT_TEST_WINUI"):
+                env.pop("SITE_AUDIT_CLASSIC")
+                env["SITE_AUDIT_WINUI_TEST"]="1"
+                process=launch()
+                try:
+                    hwnd=until(lambda: find_window(None, "Site Audit report ready"), "WinUI could not render the saved report")
+                    post(hwnd, 0x0010, 0, 0)
+                    assert process.wait(timeout=10)==0
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
     finally:
         server.shutdown()
         server.server_close()

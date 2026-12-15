@@ -1,0 +1,2 @@
+#pragma once
+inline constexpr wchar_t workspace_xaml[]=LR"xaml(@WORKSPACE_XAML@)xaml";

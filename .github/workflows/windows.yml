@@ -56,6 +56,16 @@ jobs:
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - name: Build native executables
         run: cmake --build build-windows --config Release --parallel
+      - name: Install Microsoft Windows App Runtime for UI tests
+        shell: pwsh
+        run: |
+          $file = "$env:RUNNER_TEMP/runtime.exe"
+          Invoke-WebRequest https://aka.ms/windowsappsdk/1.8/1.8.251106002/windowsappruntimeinstall-x64.exe -OutFile $file
+          $signature = Get-AuthenticodeSignature $file
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') { throw 'Unexpected runtime installer' }
+          $process = Start-Process $file -ArgumentList '--quiet' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Runtime installer: $($process.ExitCode)" }
+          "SITE_AUDIT_TEST_WINUI=1" >> $env:GITHUB_ENV
       - name: Test native build and window
         shell: pwsh
         run: |
