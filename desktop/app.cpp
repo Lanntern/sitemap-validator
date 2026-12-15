@@ -1,5 +1,7 @@
 #include "audit.hpp"
-#include "model.hpp"
+#include "shell.hpp"
+#include "archive.hpp"
+#include "profiles.hpp"
 #include "win_process.hpp"
 
 #include <commctrl.h>
@@ -110,6 +112,8 @@ struct Running {
     PendingDirectory files;
     win::Process worker;
     ScanStamp started;
+    string scheduled;
+    win::Handle lock;
 };
 struct Stopping {
     Running scan;
@@ -119,7 +123,12 @@ using State = std::variant<Idle, Running, Stopping>;
 static_assert(std::is_nothrow_move_constructible_v<Running>);
 static_assert(std::is_nothrow_move_constructible_v<Stopping>);
 
-class Window {
+class Window final : public desktop::Shell {
+    bool modern = false;
+    std::wstring address;
+    int mode = 0;
+    std::uintmax_t offset = 0;
+    Value lastProgress;
     HWND window = nullptr;
     std::array<HWND, count> controls{};
     HFONT font = nullptr;
@@ -183,6 +192,7 @@ class Window {
     }
 
     void refresh_controls() {
+        if (modern) return;
         EnableWindow(control(url), idle());
         EnableWindow(control(browser), idle());
         const bool stopping = std::holds_alternative<Stopping>(state);
@@ -200,7 +210,7 @@ class Window {
             try {
                 auto meta = read_json(folder.path() / L"scan.json");
                 if (!meta["target"].isString() || !meta["created"].isString() || !meta["findings"].isUInt()) continue;
-                if (!fs::is_regular_file(folder.path() / L"report.json") || !fs::is_regular_file(folder.path() / L"report.html")) continue;
+                if (!fs::is_regular_file(folder.path() / L"archive.json") && !fs::is_regular_file(folder.path() / L"report.json")) continue;
                 values.push_back({folder.path().filename().wstring(), meta["target"].asString(),
                                   win::wide(meta["created"].asString()), std::to_wstring(meta["findings"].asUInt()),
                                   meta["started_ticks"].isUInt64() ? meta["started_ticks"].asUInt64() : 0});
@@ -209,6 +219,7 @@ class Window {
             }
         }
         scans.replace(std::move(values), selected);
+        if (modern) return;
         updating_list = true;
         const auto list = control(history);
         const bool freeze = (GetWindowLongPtrW(list, GWL_STYLE) & WS_VISIBLE) != 0;
@@ -243,31 +254,101 @@ class Window {
         }
     }
 
-    void start() {
+    void notify(const std::wstring& text) {
+        NOTIFYICONDATAW icon{};
+        icon.cbSize=sizeof icon;
+        icon.hWnd=window;
+        icon.uID=1;
+        icon.uFlags=NIF_ICON;
+        icon.hIcon=LoadIconW(nullptr,IDI_INFORMATION);
+        Shell_NotifyIconW(NIM_ADD,&icon);
+        icon.uFlags=NIF_INFO;
+        icon.dwInfoFlags=NIIF_WARNING;
+        wcscpy_s(icon.szInfoTitle,L"Site Audit");
+        wcsncpy_s(icon.szInfo,text.c_str(),_TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY,&icon);
+        SetTimer(window,3,30000,nullptr);
+    }
+
+    void clear_notification() {
+        KillTimer(window,3);
+        NOTIFYICONDATAW icon{};
+        icon.cbSize=sizeof icon;
+        icon.hWnd=window;
+        icon.uID=1;
+        Shell_NotifyIconW(NIM_DELETE,&icon);
+    }
+
+    void due() {
         if (!idle()) return;
-        auto length = GetWindowTextLengthW(control(url));
+        const auto config=profiles::settings(data);
+        if (!config["sites"].isObject()) return;
+        for (auto& site:config["sites"].getMemberNames()) {
+            auto frequency=config["sites"][site]["schedule"].asString();
+            if (frequency!="daily" && frequency!="weekly") continue;
+            auto parsed=parse_url(site);
+            if (!parsed || parsed->absolute!=site || parsed->fragment || site.size()>2047) continue;
+            auto prefix=data/archive::digest(site);
+            win::Handle lock(CreateFileW((prefix.wstring()+L".lock").c_str(),GENERIC_WRITE,0,nullptr,
+                                         OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr));
+            if (!lock) continue;
+            const auto file=prefix.wstring()+L".schedule.json";
+            auto info=fs::exists(file)?read_json(file):Value();
+            const auto now=now_utc().ticks;
+            const auto day=864000000000ULL;
+            if (info["attempt"].asUInt64()+day/24>now ||
+                info["complete"].asUInt64()+(frequency=="daily"?day:7*day)>now) continue;
+            info["attempt"]=static_cast<Json::UInt64>(now);
+            write_json_atomic(file,info);
+            try { start(site,std::move(lock)); }
+            catch (...) { notify(L"Scheduled scan could not start: "+win::wide(site)); throw; }
+            break;
+        }
+    }
+
+    void start(string scheduled={},win::Handle lock={}) {
+        if (!idle()) return;
+        auto length = modern ? 0 : GetWindowTextLengthW(control(url));
         std::wstring input(static_cast<size_t>(length) + 1, L'\0');
-        input.resize(GetWindowTextW(control(url), input.data(), length + 1));
-        auto text = trim(win::utf8(input));
+        if (modern) input=address;
+        else input.resize(GetWindowTextW(control(url), input.data(), length + 1));
+        auto text = scheduled.empty()?trim(win::utf8(input)):scheduled;
         if (!text.empty() && text.find("://") == string::npos) text = "https://" + text;
         auto target = parse_url(text);
         if (!target || target->fragment || text.size() > 2047) {
             notice = L"Enter an HTTP or HTTPS URL.";
             refresh_controls();
-            SetFocus(control(url));
+            if (!modern) SetFocus(control(url));
             return;
         }
         auto directory = PendingDirectory(pending);
         const auto& path = directory.get();
         std::vector<std::wstring> args{(executable_directory() / L"site-audit.exe").wstring(),
             win::wide(target->absolute), L"--json", (path / L"report.json").wstring(),
-            L"--html", (path / L"report.html").wstring(), L"--cache-dir", (data / L"cache").wstring(), L"--diagnose"};
-        if (chromium && SendMessageW(control(browser), BM_GETCHECK, 0, 0) == BST_CHECKED)
+            L"--cache-dir", (data / L"cache").wstring(), L"--diagnose"};
+        const auto config=profiles::settings(data);
+        auto opts=profiles::options(config,target->absolute);
+        if (modern) {
+            args.push_back(L"--progress");
+            offset=0;
+            lastProgress=Value();
+            if (scheduled.empty() && mode>0) {
+                opts["browser"]=mode>=2;
+                opts["quality"]=mode>=3;
+                opts["deep"]=mode>=4;
+                opts["experiments"]=mode==5;
+            }
+        }
+        const bool useBrowser=opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool() ||
+            opts["browser"].asBool() || (!modern && scheduled.empty() && SendMessageW(control(browser),BM_GETCHECK,0,0)==BST_CHECKED);
+        if (useBrowser && !chromium) throw std::runtime_error("Install Chrome or Edge for browser scans.");
+        profiles::arguments(args,opts,useBrowser,executable_directory());
+        if (useBrowser)
             args.insert(args.end(), {L"--browser", chromium->wstring()});
         auto input_stream = win::file(L"NUL", GENERIC_READ, OPEN_EXISTING);
         auto output_stream = win::file(path / L"execution.log", GENERIC_WRITE, CREATE_NEW);
         auto worker = win::Process::launch(args, input_stream, output_stream, output_stream);
-        auto job = Running{std::move(directory), std::move(worker), now_utc()};
+        auto job = Running{std::move(directory), std::move(worker), now_utc(),std::move(scheduled),std::move(lock)};
         if (!SetTimer(window, poll_scan, 100, nullptr)) win::fail("Cannot monitor the scan");
         state.emplace<Running>(std::move(job));
         refresh_controls();
@@ -299,28 +380,44 @@ class Window {
             else if (result > 1) {
                 std::ifstream log(current.files.get() / L"execution.log");
                 string message;
-                std::getline(log, message);
+                while (std::getline(log,message) && message.starts_with("{")) message.clear();
                 notice = message.empty() ? L"Scan failed." : win::wide(message.substr(0, 500));
             } else {
                 const auto& directory = current.files.get();
                 auto report = read_json(directory / L"report.json");
-                if (!report["target"].isString() || !report["findings"].isArray() ||
-                    !fs::is_regular_file(directory / L"report.html")) throw std::runtime_error("The scan produced an incomplete report");
+                if (!report["target"].isString() || !report["findings"].isArray()) throw std::runtime_error("The scan produced an incomplete report");
                 Value metadata;
                 metadata["created"] = win::utf8(current.started.display);
                 metadata["started_ticks"] = static_cast<Json::UInt64>(current.started.ticks);
                 metadata["target"] = report["target"];
                 metadata["findings"] = report["findings"].size();
+                fs::path prior;
+                for (auto& row:scans.rows()) if (row.target==metadata["target"].asString()) {
+                    prior=reports/row.id;
+                    break;
+                }
+                archive::seal(directory,prior);
+                fs::remove(directory / "execution.log");
                 json_file(directory / L"scan.json", metadata);
                 auto id = directory.filename().wstring();
                 current.files.publish(reports / id);
-                load_history(id);
-                notice = std::to_wstring(metadata["findings"].asUInt()) + L" findings";
-                if (!report["coverage_complete"].asBool()) notice += L" · Limited coverage";
+                auto selected=scans.selected();
+                auto selection=current.scheduled.empty() || !selected ? id : selected->id;
+                load_history(selection);
+                if (!current.scheduled.empty() && report["coverage_complete"].asBool()) {
+                    auto file=data/(archive::digest(current.scheduled)+".schedule.json");
+                    auto info=read_json(file);
+                    info["complete"]=static_cast<Json::UInt64>(now_utc().ticks);
+                    write_json_atomic(file,info);
+                }
+                notice = std::to_wstring(metadata["findings"].asUInt()) + (metadata["findings"].asUInt()==1?L" finding":L" findings");
+                if (!report["coverage_complete"].asBool()) notice += L" (limited coverage)";
             }
         } catch (const std::exception& error) {
             notice = win::wide(error.what());
         }
+        if (!stopped && !current.scheduled.empty() && notice!=L"0 findings")
+            notify(notice+L" — "+win::wide(current.scheduled));
         const bool close_window = stopped && stopped->close_window;
         state.emplace<Idle>();
         if (close_window) DestroyWindow(window);
@@ -332,11 +429,18 @@ class Window {
         auto* selected = scans.selected();
         if (!selected) return;
         auto path = reports / selected->id / L"report.html";
+        if (!compare_previous && !fs::exists(path)) {
+            auto current=report_from_json(archive::restore(reports/selected->id));
+            auto views=data/"views";
+            fs::create_directories(views);
+            path=views/(selected->id+L".html");
+            write_html(path,current);
+        }
         if (compare_previous) {
             auto* prior = scans.previous();
             if (!prior) return;
-            auto current = report_from_json(read_json(reports / selected->id / L"report.json"));
-            current.compare(read_json(reports / prior->id / L"report.json"));
+            auto current = report_from_json(archive::restore(reports/selected->id));
+            current.compare(archive::restore(reports/prior->id));
             auto comparisons = data / L"comparisons";
             fs::create_directories(comparisons);
             auto folder = PendingDirectory(pending);
@@ -350,6 +454,12 @@ class Window {
     }
 
     void setup() {
+        if (modern) {
+            load_history();
+            SetTimer(window,2,60000,nullptr);
+            PostMessageW(window,WM_TIMER,2,0);
+            return;
+        }
         auto edit = add(url, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
         SendMessageW(edit, EM_SETLIMITTEXT, 2047, 0);
         SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Website URL"));
@@ -372,10 +482,55 @@ class Window {
         font_and_layout();
         load_history();
         refresh_controls();
+        if (fs::exists(data/"last.json")) {
+            auto last=read_json(data/"last.json");
+            if (last["browser"].asBool() && chromium) SendMessageW(control(browser),BM_SETCHECK,BST_CHECKED,0);
+        }
+        SetTimer(window,2,60000,nullptr);
+        PostMessageW(window,WM_TIMER,2,0);
         SetFocus(edit);
     }
 
 public:
+    const History& historyModel() const override { return scans; }
+    void choose(size_t i) override { scans.select(i); notice.clear(); }
+    bool busy() const override { return !idle(); }
+    std::wstring statusText() const override { return notice; }
+    fs::path storage() const override { return data; }
+    void begin(string text,int preset) override {
+        address=win::wide(text);
+        mode=preset;
+        notice.clear();
+        start();
+    }
+    void stop() override { cancel(); }
+    void view(bool comparePrior) override { show_report(comparePrior); }
+    Value progress() override {
+        auto* task=std::get_if<Running>(&state);
+        if (!task) {
+            Value event;
+            event["stage"]="cancelling";
+            return event;
+        }
+        auto file=task->files.get()/"execution.log";
+        std::error_code ec;
+        auto length=fs::file_size(file,ec);
+        if (ec || length<=offset) return lastProgress;
+        std::ifstream log(file,std::ios::binary);
+        log.seekg(static_cast<std::streamoff>(std::max(offset,length>65536?length-65536:0)));
+        string line;
+        Json::CharReaderBuilder builder;
+        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        while (std::getline(log,line) && !log.eof()) {
+            offset=static_cast<std::uintmax_t>(log.tellg());
+            Value event;
+            string errors;
+            if (reader->parse(line.data(),line.data()+line.size(),&event,&errors) && event.isObject() &&
+                event["stage"].isString()) lastProgress=std::move(event);
+        }
+        return lastProgress;
+    }
+
     Window() : data(report_directory()), reports(data / L"reports"), pending(data / L"pending") {
         fs::create_directories(reports);
         fs::create_directories(pending);
@@ -393,7 +548,7 @@ public:
         try {
             switch (message) {
                 case WM_CREATE: self->setup(); return 0;
-                case WM_SIZE: self->arrange(); return 0;
+                case WM_SIZE: if (!self->modern) self->arrange(); return 0;
                 case WM_DPICHANGED: {
                     auto& box = *reinterpret_cast<RECT*>(lparam);
                     SetWindowPos(hwnd, nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
@@ -411,6 +566,12 @@ public:
                     return 0;
                 }
                 case WM_COMMAND:
+                    if (LOWORD(wparam)==first_control+browser && HIWORD(wparam)==BN_CLICKED) {
+                        Value last;
+                        last["browser"]=SendMessageW(self->control(browser),BM_GETCHECK,0,0)==BST_CHECKED;
+                        write_json_atomic(self->data/"last.json",last);
+                        return 0;
+                    }
                     if (LOWORD(wparam) == first_control + scan) {
                         if (self->idle()) self->start(); else self->cancel();
                     } else if (LOWORD(wparam) == first_control + open) self->show_report(false);
@@ -427,12 +588,16 @@ public:
                     } else if (info.code == NM_DBLCLK) self->show_report(false);
                     return 0;
                 }
-                case WM_TIMER: if (wparam == poll_scan) self->finish(); return 0;
+                case WM_TIMER:
+                    if (wparam==poll_scan) self->finish();
+                    else if (wparam==2) self->due();
+                    else if (wparam==3) self->clear_notification();
+                    return 0;
                 case WM_CLOSE:
                     if (self->idle()) DestroyWindow(hwnd);
                     else self->cancel(true);
                     return 0;
-                case WM_DESTROY: PostQuitMessage(0); return 0;
+                case WM_DESTROY: self->clear_notification(); if (!self->modern) PostQuitMessage(0); return 0;
             }
         } catch (const std::exception& error) {
             if (message == WM_CREATE) return -1;
@@ -453,6 +618,19 @@ public:
         type.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
         if (!RegisterClassW(&type)) win::fail("Cannot register Site Audit window");
+#ifdef SITE_AUDIT_WINUI
+        if (!GetEnvironmentVariableW(L"SITE_AUDIT_CLASSIC",nullptr,0)) {
+            modern=true;
+            if (!CreateWindowExW(0,window_class,L"Scan controller",0,0,0,0,0,HWND_MESSAGE,nullptr,instance,this))
+                win::fail("Cannot start scan controller");
+            const bool ran=runFluent(*this);
+            if (!idle()) cancel();
+            DestroyWindow(window);
+            window=nullptr;
+            if (ran) return 0;
+            modern=false;
+        }
+#endif
         auto dpi = GetDpiForSystem();
         RECT frame{0, 0, px(850, dpi), px(560, dpi)};
         AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
@@ -477,6 +655,7 @@ public:
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     try {
+        if (sodium_init()<0) throw std::runtime_error("Cannot initialize archive integrity checks");
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize HTTP");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
         return Window().run(instance);

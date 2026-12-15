@@ -1,5 +1,6 @@
 """A native-window smoke test against an isolated report directory and local site."""
 import ctypes
+import json
 from ctypes import wintypes
 import os
 from pathlib import Path
@@ -90,7 +91,7 @@ def desktop_test(executable):
     try:
         with tempfile.TemporaryDirectory() as temporary:
             reports = Path(temporary) / "reports"
-            env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary)
+            env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary, SITE_AUDIT_CLASSIC="1")
             def launch():
                 return subprocess.Popen([executable], env=env)
             def window():
@@ -107,10 +108,10 @@ def desktop_test(executable):
                 assert not enabled(compare)
                 set_text(edit, base)
                 post(hwnd, 0x0111, 201, 0)
-                until(lambda: len(list(reports.glob("*/report.json"))) == 1 and label(scan) == "Scan", "First report was not committed")
+                until(lambda: len(list(reports.glob("*/archive.json"))) == 1 and label(scan) == "Scan", "First report was not committed")
                 assert not enabled(compare)
                 post(hwnd, 0x0111, 201, 0)
-                until(lambda: len(list(reports.glob("*/report.json"))) == 2 and enabled(compare), "Second report did not enable comparison")
+                until(lambda: len(list(reports.glob("*/archive.json"))) == 2 and enabled(compare), "Second report did not enable comparison")
                 assert send(history, 0x1004, 0, 0) == 2
                 post(hwnd, 0x0111, 206, 0)
                 comparisons = Path(temporary) / "comparisons"
@@ -120,24 +121,48 @@ def desktop_test(executable):
                 until(lambda: label(scan) == "Cancel", "Scan did not enter the running state")
                 post(hwnd, 0x0111, 201, 0)
                 until(lambda: label(scan) == "Scan" and label(stopped) == "Scan cancelled.", "Cancellation did not settle")
-                assert len(list(reports.glob("*/report.json"))) == 2
+                assert len(list(reports.glob("*/archive.json"))) == 2
                 post(hwnd, 0x0010, 0, 0)
                 assert process.wait(timeout=10) == 0
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait()
+            settings = {"sites": {base + "/": {"schedule":"daily","max_pages":1}}}
+            (Path(temporary)/"settings.json").write_text(json.dumps(settings))
             process = launch()
             try:
                 hwnd = window()
+                until(lambda: len(list(reports.glob("*/archive.json"))) == 3, "Scheduled scan missing")
+                assert not list(reports.glob("*/report.json"))
+                assert not list(reports.glob("*/report.html"))
                 compare = until(lambda: item(hwnd, 206), "Compare control missing after reopening")
                 until(lambda: enabled(compare), "Previous reports were not restored")
+                assert len(list(Path(temporary).glob("*.schedule.json"))) == 1
                 post(hwnd, 0x0010, 0, 0)
                 assert process.wait(timeout=10) == 0
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait()
+            if os.environ.get("SITE_AUDIT_TEST_WINUI"):
+                env.pop("SITE_AUDIT_CLASSIC")
+                env["SITE_AUDIT_WINUI_TEST"]="1"
+                process=launch()
+                try:
+                    def ready():
+                        if process.poll() is not None:
+                            raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
+                        return find_window(None, "Site Audit report ready")
+                    hwnd=until(ready, "WinUI could not render the saved report", seconds=25)
+                    post(hwnd, 0x0010, 0, 0)
+                    assert process.wait(timeout=10)==0
+                finally:
+                    log = Path(temporary)/"winui.log"
+                    print("WinUI stages:", log.read_text(errors="replace") if log.exists() else "no startup log")
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
     finally:
         server.shutdown()
         server.server_close()
