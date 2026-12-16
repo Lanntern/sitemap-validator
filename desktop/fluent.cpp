@@ -311,7 +311,7 @@ struct Workspace {
                 throw std::runtime_error("Enter whole numbers for scan limits and browser workers.");
             return static_cast<unsigned>(value);
         };
-        defaults["max_pages"]=number(L"DefaultMaxPages",0,100000);
+        defaults["max_pages"]=number(L"DefaultMaxPages",0,250000);
         defaults["browser_jobs"]=number(L"DefaultBrowserJobs",1,4);
         defaults["quality_pages"]=number(L"DefaultQualityPages",1,20);
         defaults["browser"]=get<c::ToggleSwitch>(L"DefaultBrowser").IsOn();
@@ -1479,15 +1479,7 @@ struct Workspace {
         }
         if (running) {
             auto event=engine.progress();
-            auto stage=event.get("stage","preparing").asString();
-            static const std::map<string,string> actions{
-                {"pages","Checking pages"},{"sitemaps","Reading sitemaps"},{"browser","Testing in browser"},
-                {"browser-start","Starting browser"},{"robots","Reading robots.txt"},{"page-policy","Checking page policies"},
-                {"reachability","Following internal links"},{"pagespeed","Requesting PageSpeed measurements"}
-            };
-            if (auto match=actions.find(stage);match!=actions.end()) stage=match->second;
-            std::replace(stage.begin(),stage.end(),'-',' ');
-            if (!stage.empty()) stage[0]=static_cast<char>(std::toupper(static_cast<unsigned char>(stage[0])));
+            auto stage=event.get("message","Preparing scan").asString();
             auto done=event["completed"].asUInt64(),total=event["total"].asUInt64();
             auto bar=get<c::ProgressBar>(L"Bar");
             bar.IsIndeterminate(!total);

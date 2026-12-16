@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "components": {
+    "application": {
+      "macos": "MacOS/SiteAudit",
+      "windows": "site-audit-desktop.exe"
+    },
+    "launcher": {
+      "windows": "Site Audit.exe"
+    },
+    "engine": {
+      "macos": "Helpers/site-audit",
+      "windows": "site-audit.exe"
+    },
+    "accessibility_rules": {
+      "macos": "Resources/axe.min.js",
+      "windows": "axe.min.js"
+    },
+    "icon": {
+      "macos": "Resources/AuditLens.icns"
+    },
+    "app_metadata": {
+      "macos": "Info.plist"
+    },
+    "windows_runtime_bootstrap": {
+      "windows": "Microsoft.WindowsAppRuntime.Bootstrap.dll"
+    },
+    "windows_ui_resources": {
+      "windows": "resources.pri"
+    }
+  }
+}

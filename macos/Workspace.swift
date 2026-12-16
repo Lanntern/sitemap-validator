@@ -273,11 +273,11 @@ final class Workspace: ObservableObject {
         self.defaults = defaults
         engine.executableOverride = engineOverride
         if let data = defaults.data(forKey: "SavedSites"),
-           let sites = try? JSONDecoder().decode([SavedSite].self, from: data) {
+           let sites = try? decodePreference([SavedSite].self, from: data) {
             self.sites = sites
         }
         if let data = defaults.data(forKey: "ScanPresets"),
-           let saved = try? JSONDecoder().decode([String: ScanOptions].self, from: data) {
+           let saved = try? decodePreference([String: ScanOptions].self, from: data) {
             presets = saved
         }
         options = lastOptions
@@ -329,7 +329,7 @@ final class Workspace: ObservableObject {
 
     var lastOptions: ScanOptions {
         if let data = defaults.data(forKey: "LastScanOptions"),
-           let saved = try? JSONDecoder().decode(ScanOptions.self, from: data) { return saved }
+           let saved = try? decodePreference(ScanOptions.self, from: data) { return saved }
         return defaultOptions
     }
 
@@ -352,7 +352,7 @@ final class Workspace: ObservableObject {
     }
 
     private func persistPresets() {
-        if let data = try? JSONEncoder().encode(presets) {
+        if let data = try? encodePreference(presets) {
             defaults.set(data, forKey: "ScanPresets")
         }
     }
@@ -414,7 +414,7 @@ final class Workspace: ObservableObject {
     }
 
     private func persistSites() {
-        if let data = try? JSONEncoder().encode(sites) { defaults.set(data, forKey: "SavedSites") }
+        if let data = try? encodePreference(sites) { defaults.set(data, forKey: "SavedSites") }
     }
 
     func setSchedule(_ frequency: ScanFrequency?, for site: SavedSite, now: Date = Date()) {
@@ -511,8 +511,14 @@ final class Workspace: ObservableObject {
         guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             let target = try ScanTarget.parse(text)
-            var audit = try options.arguments(browserPath: configuredBrowser())
-            if audit.contains("--quality") || audit.contains("--deep"),
+            let profile = try options.scanProfile()
+            let profileData = try JSONSerialization.data(withJSONObject: profile)
+            var audit: [String] = []
+            if options.requiresBrowser {
+                guard let browser = configuredBrowser() else { throw AppError.browserMissing }
+                audit += ["--browser", browser.path]
+            }
+            if profile["quality"] as? Bool == true,
                let script = Bundle.main.url(forResource: "axe.min", withExtension: "js") {
                 audit += ["--axe-script", script.path]
             }
@@ -523,15 +529,15 @@ final class Workspace: ObservableObject {
             } else {
                 searchConsoleToken = nil
             }
-            let pageSpeedKey = audit.contains("--pagespeed") ? try AuditKeychain.token(.pageSpeed) : nil
-            let cruxKey = audit.contains("--crux") ? try AuditKeychain.token(.crux) : nil
+            let pageSpeedKey = profile["pagespeed"] != nil ? try AuditKeychain.token(.pageSpeed) : nil
+            let cruxKey = profile["crux"] as? Bool == true ? try AuditKeychain.token(.crux) : nil
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
             let startingSelection = selection
             if !scheduled {
                 completedInBackground = nil
                 self.options = options
-                if options.focusedRule == nil, let data = try? JSONEncoder().encode(options) {
+                if options.focusedRule == nil, let data = try? encodePreference(options) {
                     defaults.set(data, forKey: "LastScanOptions")
                 }
             }
@@ -547,8 +553,11 @@ final class Workspace: ObservableObject {
             run(.scan, onFailure: failure) { [self] in
                 let stage = try disk.createWork()
                 defer { try? FileManager.default.removeItem(at: stage) }
+                let scanProfile = stage.appendingPathComponent("scan-profile.json")
+                try profileData.write(to: scanProfile)
                 let json = stage.appendingPathComponent("report.json")
                 try await engine.run([target.absoluteString, "--progress", "--json", json.path,
+                                      "--scan-profile", scanProfile.path,
                                       "--cache-dir", disk.cache.path] + audit, in: stage, findingsAreSuccess: true,
                                      searchConsoleToken: searchConsoleToken, cruxKey: cruxKey, pageSpeedKey: pageSpeedKey) { [weak self] event in
                     guard let self, self.phase.isScan else { return }

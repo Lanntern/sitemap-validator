@@ -6,53 +6,13 @@ struct ScanProgress: Equatable, Decodable {
     var completed: Int = 0
     var total: Int? = nil
 
+    var message: String? = nil
+
     var title: String {
         switch stage {
         case "preparing": "Preparing scan"
-        case "source": "Reading source history"
-        case "robots": "Checking robots.txt"
-        case "llms": "Checking llms.txt"
-        case "llms-links": "Checking llms.txt links"
-        case "discovery": "Finding sitemaps"
-        case "sitemaps": "Reading sitemaps"
-        case "alternates": "Checking alternate URLs"
-        case "page-policy": "Reading page crawl rules"
-        case "pages": "Checking pages"
-        case "browser-start": "Starting browser"
-        case "experiment": "Testing optimizations"
-        case "quality": "Measuring page quality"
-        case "accessibility": "Running axe accessibility rules"
-        case "retired": "Checking previous build assets"
-        case "journeys": "Testing marked staging controls"
-        case "experience": "Checking images, controls and text spacing"
-        case "controls": "Timing interactions"
-        case "slow-controls": "Timing interactions on a slow device"
-        case "review": "Checking rendered content"
-        case "warm-timings": "Measuring warm visits"
-        case "fallbacks": "Testing API failures"
-        case "scroll": "Checking layout while scrolling"
-        case "keyboard": "Checking keyboard focus"
-        case "interactions": "Testing page controls"
-        case "layout": "Checking themes and narrow layouts"
-        case "pagespeed": "Running Google PageSpeed"
-        case "app-offline": "Checking offline app launch"
-        case "site-setup": "Checking icons, sharing and app setup"
-        case "frontend": "Checking CSS and design tokens"
-        case "coverage": "Checking script and stylesheet use"
-        case "navigation": "Testing back navigation"
-        case "repeats": "Repeating cold browser measurements"
-        case "warm-cache": "Checking repeat-visit caching"
-        case "cross-browser": "Checking the additional browser"
-        case "site-graph": "Checking internal links and indexing signals"
-        case "browser": "Checking browser console"
-        case "delivery": "Checking delivery variants"
-        case "reachability": "Checking internal links"
-        case "migration": "Checking migration and redirects"
-        case "evidence": "Checking search and crawler evidence"
-        case "media": "Checking sitemap media"
-        case "writing": "Writing report"
         case "saving": "Saving scan to history"
-        default: "Scanning"
+        default: message ?? "Scanning"
         }
     }
 

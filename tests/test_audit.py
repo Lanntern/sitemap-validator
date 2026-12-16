@@ -298,6 +298,31 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(status, result.returncode, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def test_shared_scan_profile_and_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile.json"
+            profile.write_text(json.dumps({"schema_version": 1, "kind": "sitemap",
+                                           "sitemap_structure_only": True}))
+            report = self.audit("--scan-profile", profile, "--fail-on", "never")
+            direct = self.audit("--sitemap-only", "--fail-on", "never")
+            self.assertEqual(direct["coverage_complete"], report["coverage_complete"])
+            self.assertEqual(direct["findings"], report["findings"])
+            report["target"] = "https://private.example/?access_token=secret"
+            source = Path(tmp) / "report.json"
+            source.write_text(json.dumps(report))
+            output = Path(tmp) / "diagnostics.json"
+            subprocess.run([BINARY, "report", source, "--diagnostics", output],
+                           check=True, timeout=15)
+            summary = json.loads(output.read_text())
+            self.assertEqual(len(report["findings"]), summary["findings"])
+            self.assertNotIn("private.example", output.read_text())
+            version = (PROJECT / "macos/VERSION").read_text().strip()
+            self.assertEqual(version, summary["engine_version"])
+            profile.write_text('{"schema_version": 999}')
+            result = subprocess.run([BINARY, self.base, "--scan-profile", profile],
+                                    capture_output=True, timeout=10)
+            self.assertEqual(2, result.returncode)
+
     def test_live_output_aliases_are_rejected_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp)/"baseline.json"

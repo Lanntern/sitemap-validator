@@ -22,6 +22,10 @@ PREFIX ?= /usr/local
 all: $(BUILD_DIR)/site-audit
 $(BUILD_DIR)/site-audit: $(OBJECTS)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+$(BUILD_DIR)/main.o: CPPFLAGS += -DSITE_AUDIT_VERSION='"$(shell cat macos/VERSION)"'
+$(BUILD_DIR)/main.o: src/main.cpp macos/VERSION
+	@mkdir -p "$(BUILD_DIR)"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 $(BUILD_DIR)/%.o: src/%.cpp
 	@mkdir -p "$(BUILD_DIR)"
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@

@@ -397,7 +397,7 @@ class Window final : public desktop::Shell {
         auto opts=scheduled.empty() && modern && interactiveOptions.isObject()
             ? std::exchange(interactiveOptions,Value{}) : profiles::options(config,target->absolute);
         if (!rule.empty()) opts.removeMember("focused_rule");
-        if (opts.get("diagnostics",true).asBool()) args.push_back(L"--diagnose");
+        if (!opts.isMember("diagnostics")) opts["diagnostics"]=true;
         if (!headless) {
             args.push_back(L"--progress");
             offset=0;
@@ -423,7 +423,15 @@ class Window final : public desktop::Shell {
             }
             if (!selectedBrowser) throw std::runtime_error("Install Chrome or Edge, or choose another Chromium browser in Settings.");
         }
-        profiles::arguments(args,opts,useBrowser,executable_directory());
+        opts["browser"]=useBrowser;
+        opts["schema_version"]=1;
+        const auto profile=path/"scan-profile.json";
+        write_json_atomic(profile,opts);
+        args.insert(args.end(),{L"--scan-profile",profile.wstring()});
+        if (useBrowser && (opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool())) {
+            const auto script=executable_directory()/"axe.min.js";
+            if (fs::is_regular_file(script)) args.insert(args.end(),{L"--axe-script",script.wstring()});
+        }
         if (useBrowser) {
             args.insert(args.end(), {L"--browser", selectedBrowser->wstring()});
             for (const auto& route:routes) args.insert(args.end(),{L"--browser-url",win::wide(route)});
@@ -516,6 +524,7 @@ class Window final : public desktop::Shell {
                 }
                 archive::seal(directory,prior);
                 fs::remove(directory / "execution.log");
+                fs::remove(directory / "scan-profile.json");
                 json_file(directory / L"scan.json", metadata);
                 auto id = directory.filename().wstring();
                 current.files.publish(reports / id);

@@ -138,7 +138,9 @@ jobs:
           cmake --install build-windows --config Release --prefix site-audit-windows
       - name: Bundle verified accessibility checks
         if: inputs.package
-        run: python macos/fetch-axe.py site-audit-windows
+        run: |
+          python macos/fetch-axe.py site-audit-windows
+          python packaging/check_components.py windows site-audit-windows
       - name: Test signed Windows package and rollback
         if: inputs.package
         shell: pwsh
