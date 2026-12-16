@@ -67,7 +67,10 @@ jobs:
           SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
         shell: pwsh
         run: |
-          cmake -S . -B build-windows -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DSITE_AUDIT_UI_SMOKE=ON
+          if ($env:GITHUB_REF -eq 'refs/heads/release/macos' -and !$env:SITE_AUDIT_SPARKLE_PUBLIC_KEY) {
+            throw 'Missing public key for the stable update channel.'
+          }
+          cmake -S . -B build-windows -A x64 "-DSITE_AUDIT_UPDATE_PUBLIC_KEY=$env:SITE_AUDIT_SPARKLE_PUBLIC_KEY" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DSITE_AUDIT_UI_SMOKE=ON
       - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -136,6 +139,24 @@ jobs:
           cmake --build build-windows --config Release --target site-audit-desktop --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --install build-windows --config Release --prefix site-audit-windows
+      - name: Verify the staged update channel
+        if: inputs.package
+        env:
+          SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
+        shell: pwsh
+        run: |
+          $key = $env:SITE_AUDIT_SPARKLE_PUBLIC_KEY
+          if (!$key) {
+            if ($env:GITHUB_REF -eq 'refs/heads/release/macos') { throw 'Missing stable update channel key.' }
+            exit 0
+          }
+          foreach ($name in 'Site Audit.exe', 'site-audit-desktop.exe') {
+            $file = Join-Path site-audit-windows $name
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file).Path)
+            if (![System.Text.Encoding]::ASCII.GetString($bytes).Contains($key)) {
+              throw "The staged $name is missing the signed update channel."
+            }
+          }
       - name: Bundle verified accessibility checks
         if: inputs.package
         run: |
