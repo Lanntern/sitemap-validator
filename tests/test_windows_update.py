@@ -159,8 +159,10 @@ def test_update(build, test_launcher, work, feed):
     subprocess.run([managed / "Site Audit.exe","--check-updates"],env=env,timeout=20,check=True)
     assert feed.requests[before:] == [("channel", "/windows-x64.channel")], "Renamed installed files should be reused"
     staged = managed_data / "installed-updates" / "v0.0.1"
-    assert (staged / "resources.pri").read_bytes() == (runtime / "resources.pri").read_bytes()
-    assert not os.path.samefile(staged / "resources.pri",managed / "resources.pri")
+    installed_resources = runtime / "resources.pri"
+    staged_resources = staged / "resources.pri"
+    assert staged_resources.read_bytes() == installed_resources.read_bytes()
+    assert not os.path.samefile(staged_resources, installed_resources)
     assert not (managed / "updates").exists()
 
 
