@@ -91,7 +91,14 @@ jobs:
             build-windows/winui/resources.pri
           key: ${{ steps.winui.outputs.cache-primary-key }}
       - name: Build native executables
-        run: cmake --build build-windows --config Release --parallel
+        shell: pwsh
+        run: |
+          $targets = @()
+          if ('${{ inputs.checks }}' -eq 'installer') {
+            $targets = @('--target', 'site-audit', 'site-audit-launcher', 'site-audit-desktop', 'desktop-test-launcher')
+          }
+          cmake --build build-windows --config Release --parallel @targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install Microsoft Windows App Runtime for UI tests
         shell: pwsh
         run: |

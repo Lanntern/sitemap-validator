@@ -261,6 +261,15 @@ struct Workspace {
         const auto previous=show?L"CloseSettings":get<c::Grid>(L"Side").Visibility()==shown?L"OpenSettings":L"Menu";
         button(previous).Focus(x::FocusState::Programmatic);
     }
+    void orderScanLimits() {
+        const std::map<std::string_view,c::NumberBox> controls{
+            {"max_pages",get<c::NumberBox>(L"DefaultMaxPages")},
+            {"browser_jobs",get<c::NumberBox>(L"DefaultBrowserJobs")},
+            {"quality_pages",get<c::NumberBox>(L"DefaultQualityPages")}
+        };
+        int row=0;
+        for (const auto key:scan_profiles::desktop_limits) c::Grid::SetRow(controls.at(key),row++);
+    }
     void showScanLimit(const wchar_t* name,const char* key,const Value& defaults) {
         const auto& field=scan_profiles::setting(key);
         auto box=get<c::NumberBox>(name);
@@ -1685,6 +1694,7 @@ struct Workspace {
         settings=x::Markup::XamlReader::Load(to_hstring(settings_xaml)).as<x::FrameworkElement>();
         reportView=x::Markup::XamlReader::Load(to_hstring(report_xaml)).as<x::FrameworkElement>();
         get<c::Grid>(L"SettingsHost").Children().Append(settings);
+        orderScanLimits();
         get<c::Grid>(L"ReportHost").Children().Append(reportView);
         window.Content(root);
         using namespace winrt::Windows::ApplicationModel::DataTransfer;

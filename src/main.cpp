@@ -506,6 +506,7 @@ int run_cli(int argc, char** argv) {
             }
             const bool uncertain = !found && (!observed || !report.complete || !report.incomplete_urls.empty());
             report.diagnostics["retest_status"] = found ? "reproduced" : uncertain ? "inconclusive" : "passed";
+            const bool inspection_failed=!report.complete || !report.incomplete_urls.empty();
             if (uncertain) {
                 report.complete = false;
                 report.add("error","retest.inconclusive",report.target,
@@ -513,9 +514,10 @@ int run_cli(int argc, char** argv) {
                     "Check the selected URLs, audit mode and measurement coverage before closing this issue.");
             }
             std::erase_if(report.findings,[&](const Finding& f){
-                return f.code!=options.retest && !(f.severity=="error" && !report.complete) &&
+                return f.code!=options.retest && !(f.severity=="error" && (focused?inspection_failed:!report.complete)) &&
                        f.code!="scenario.incomplete" && f.code!="browser.unavailable" && f.code!="browser.scan_failed";
             });
+            if (focused) report.complete=false;
         }
         if (!options.deployment.empty()) report.diagnostics["deployment"]=options.deployment;
         options.step("writing");

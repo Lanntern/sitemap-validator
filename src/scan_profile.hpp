@@ -60,6 +60,8 @@ inline constexpr Field reporting[]{
     {"pagespeed_pages","Pages sent to PageSpeed","--pagespeed-pages",FieldKind::whole,1,20}
 };
 
+inline constexpr std::string_view desktop_limits[]{"max_pages","browser_jobs","quality_pages"};
+
 inline const Field& setting(std::string_view key) {
     for (const auto fields:{std::span<const Field>(checks),std::span<const Field>(browserFields),
                             std::span<const Field>(reporting)})
@@ -106,6 +108,7 @@ inline Value schema() {
     add(checks,"checks",{});
     add(browserFields,"browser","chromium");
     add(reporting,"reporting",{});
+    for (const auto key:desktop_limits) result["desktop_limits"].append(string(key));
     result["fields"]["gsc_property"]["capability"]="search-console-credential";
     result["fields"]["gsc_inspect"]["capability"]="search-console-credential";
     result["fields"]["webdriver"]["capability"]="local-webdriver";

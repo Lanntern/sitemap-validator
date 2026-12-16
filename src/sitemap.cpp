@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "retest.hpp"
 #include "robots.hpp"
 
 #include <algorithm>
@@ -213,7 +214,9 @@ public:
     std::optional<Report> focused() {
         const auto& rule=options.retest;
         const bool http=rule=="page.redirect" || rule=="page.fetch";
-        const bool browser=rule=="browser.console_error" || rule=="browser.console_warning" ||
+        const bool metric=retests::metric(rule)!=nullptr;
+        const bool axe=retests::axe_rule(rule) && !options.axe_script.empty();
+        const bool browser=metric || axe || rule=="browser.console_error" || rule=="browser.console_warning" ||
             rule=="browser.exception" || rule=="browser.csp" || rule=="browser.hydration_mismatch" ||
             rule=="browser.http_error";
         if (!http && !browser) return std::nullopt;
@@ -229,7 +232,7 @@ public:
             if (seen.insert(target->absolute).second) targets.push_back(std::move(*target));
         }
         if (targets.size()>20) throw std::runtime_error("Retest at most 20 URLs at a time");
-        report.diagnostics["retest_strategy"]=http?"http":"browser";
+        report.diagnostics["retest_strategy"]=http?"http":metric?"cold timings":axe?"axe rule":"browser";
         report.diagnostics["retest_requested"]=Json::UInt(targets.size());
         if (http) {
             auto responses=fetch_batch(targets,origins,options.timeout,64*1024,options.jobs,false,{},
@@ -250,12 +253,16 @@ public:
             report.diagnostics["retest_observed"]=Json::UInt(targets.size()-report.incomplete_urls.size());
         } else {
             auto narrow=options;
-            narrow.quality=narrow.deep=narrow.experiments=narrow.test_journeys=narrow.crux=false;
+            narrow.focused_retest=true;
+            narrow.quality=metric || axe;
+            narrow.deep=narrow.experiments=narrow.test_journeys=narrow.crux=false;
+            narrow.browser_wait=std::max(750u,narrow.browser_wait);
+            if (!axe) narrow.axe_script.clear();
             narrow.webdriver.clear();
             run_browser(narrow,targets,origins,report);
             unsigned observed=0;
             for (const auto& page:report.browsers)
-                if (page["retest_document_success"].asBool()) ++observed;
+                if (page["retest_observed"].asBool()) ++observed;
             report.diagnostics["retest_observed"]=observed;
         }
         return std::move(report);

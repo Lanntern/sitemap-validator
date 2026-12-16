@@ -59,7 +59,8 @@ jobs:
           echo 'skip_linux=false' >> "$GITHUB_OUTPUT"
           echo 'skip_windows=false' >> "$GITHUB_OUTPUT"
           windows_package_paths='any(.[]; . == "CMakeLists.txt" or . == "vcpkg.json" or . == "macos/VERSION" or
-            . == "macos/fetch-axe.py" or startswith(".github/workflows/") or
+            . == "macos/fetch-axe.py" or startswith(".github/workflows/") or startswith("packaging/") or
+            startswith("src/report_archive.") or . == "desktop/archive.hpp" or
             test("^desktop/(app[.]cpp|launcher[.]cpp|update[^/]*|release[.]py|delta[.]py|installer[.]iss|prepare-winui[.]ps1|windows_shell[.](cpp|hpp)|[^/]+[.](manifest|rc|ico))$") or
             test("^tests/test_windows_(update[.]py|installer[.]ps1)$"))'
           windows_unaffected='all(.[]; (startswith("macos/") and . != "macos/VERSION" and

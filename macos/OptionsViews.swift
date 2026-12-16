@@ -34,28 +34,12 @@ struct AuditOptionsView: View {
                 Toggle(ScanProfileLimits.title("browser", "Browser checks"), isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
                             "Pick an installed Chromium browser in Settings.")
-                if options.browser && options.strictQuality != true {
-                    let workers = ScanProfileLimits.number("browser_jobs", 1)
-                    let title = ScanProfileLimits.title("browser_jobs", "Browser workers")
-                    Stepper("\(title): \(options.browserWorkers ?? workers)", value: Binding(
-                        get: { options.browserWorkers ?? workers },
-                        set: { options.browserWorkers = $0 == workers ? nil : $0 }
-                    ), in: ScanProfileLimits.range("browser_jobs", 1...4))
-                    .help("Uses one worker in Low Power Mode or under thermal pressure.")
-                }
                 Toggle(ScanProfileLimits.title("quality", "Strict page audit"), isOn: Binding(
                     get: { options.strictQuality ?? false },
                     set: { options.strictQuality = $0 ? true : nil }
                 ))
                 .help("Measure browser performance, inspect cache headers, run axe, and check visible copy.")
                 if options.strictQuality == true {
-                    let pageDefault = ScanProfileLimits.number("quality_pages", 3)
-                    let title = ScanProfileLimits.title("quality_pages", "Pages for strict checks")
-                    let pages = Binding(
-                        get: { options.qualityPages ?? pageDefault },
-                        set: { options.qualityPages = $0 == pageDefault ? nil : $0 }
-                    )
-                    Stepper("\(title): \(pages.wrappedValue)", value: pages, in: ScanProfileLimits.range("quality_pages", 1...20))
                     Toggle(ScanProfileLimits.title("experiments", "Test optimizations on the first page"), isOn: Binding(
                         get: { options.experiments == true },
                         set: { options.experiments = $0 ? true : nil }
@@ -92,6 +76,39 @@ struct AuditOptionsView: View {
                     fileRow("Extra typo dictionary", $options.typoDictionary, types: [.plainText])
                     Text("Only known English misspellings are flagged by default.").font(.caption).foregroundStyle(.secondary)
                     fileRow("Editorial style", $options.copyStyle, types: [.json])
+                }
+                ForEach(ScanProfileLimits.desktopLimits, id: \.self) { key in
+                    switch key {
+                    case "max_pages":
+                        Toggle("Limit page checks", isOn: $options.limitPages)
+                        if options.limitPages {
+                            Stepper(value: $options.pageBudget, in: ScanProfileLimits.range("max_pages", 1...250_000)) {
+                                LabeledContent(ScanProfileLimits.title("max_pages", "Maximum URL checks"), value: options.pageBudget.formatted())
+                            }
+                        }
+                    case "browser_jobs":
+                        if options.browser && options.strictQuality != true {
+                            let workers = ScanProfileLimits.number("browser_jobs", 1)
+                            let title = ScanProfileLimits.title("browser_jobs", "Browser workers")
+                            Stepper("\(title): \(options.browserWorkers ?? workers)", value: Binding(
+                                get: { options.browserWorkers ?? workers },
+                                set: { options.browserWorkers = $0 == workers ? nil : $0 }
+                            ), in: ScanProfileLimits.range("browser_jobs", 1...4))
+                            .help("Uses one worker in Low Power Mode or under thermal pressure.")
+                        }
+                    case "quality_pages":
+                        if options.strictQuality == true {
+                            let pageDefault = ScanProfileLimits.number("quality_pages", 3)
+                            let title = ScanProfileLimits.title("quality_pages", "Pages for strict checks")
+                            let pages = Binding(
+                                get: { options.qualityPages ?? pageDefault },
+                                set: { options.qualityPages = $0 == pageDefault ? nil : $0 }
+                            )
+                            Stepper("\(title): \(pages.wrappedValue)", value: pages, in: ScanProfileLimits.range("quality_pages", 1...20))
+                        }
+                    default:
+                        EmptyView()
+                    }
                 }
                 if (options.browser || options.strictQuality == true) && !browserAvailable {
                     Text("Select an installed browser in Settings → General.").foregroundStyle(.secondary)
@@ -157,12 +174,6 @@ struct AuditOptionsView: View {
                     if options.followLinks {
                         Stepper(value: $options.crawlBudget, in: ScanProfileLimits.range("crawl", 1...250_000)) {
                             LabeledContent("Crawl limit", value: options.crawlBudget.formatted())
-                        }
-                    }
-                    Toggle("Limit page checks", isOn: $options.limitPages)
-                    if options.limitPages {
-                        Stepper(value: $options.pageBudget, in: ScanProfileLimits.range("max_pages", 1...250_000)) {
-                            LabeledContent("Page limit", value: options.pageBudget.formatted())
                         }
                     }
                     if options.focusedRule == nil {

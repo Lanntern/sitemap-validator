@@ -51,6 +51,7 @@ enum ScanProfileLimits {
         let schema_version: Int
         let report_cache_entries: Int
         let fields: [String: Field]
+        let desktop_limits: [String]?
     }
     private static let schema: Schema? = {
         guard let url = Bundle.main.url(forResource: "scan-profile-schema", withExtension: "json"),
@@ -59,6 +60,8 @@ enum ScanProfileLimits {
               schema.schema_version == 1 else { return nil }
         return schema
     }()
+
+    static var desktopLimits: [String] { schema?.desktop_limits ?? ["max_pages", "browser_jobs", "quality_pages"] }
 
     static var reportCacheEntries: Int { max(1, schema?.report_cache_entries ?? 4) }
 

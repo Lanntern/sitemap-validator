@@ -384,6 +384,25 @@ class AuditTest(unittest.TestCase):
             self.assertEqual(2, result.returncode)
             self.assertEqual(payload, output.read_bytes())
 
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for focused browser coverage")
+    def test_focused_browser_retests_skip_unrelated_checks(self):
+        for route, rule, strategy in (
+            ("/quality-csp-blocked", "browser.csp", "browser"),
+            ("/quality", "performance.ttfb_ms", "cold timings"),
+        ):
+            with self.subTest(rule=rule):
+                report = self.audit("--deep", "--browser", os.environ["SITE_AUDIT_CHROME"], "--browser-url", route,
+                                    "--retest", rule, "--fail-on", "never")
+                self.assertEqual(strategy, report["diagnostics"]["retest_strategy"])
+                self.assertEqual(1, report["diagnostics"]["retest_observed"])
+                self.assertFalse(report["sitemaps"])
+                page = report["browser_pages"][0]
+                self.assertNotIn("deep", page)
+                if rule == "browser.csp":
+                    self.assertEqual("reproduced", report["diagnostics"]["retest_status"])
+                else:
+                    self.assertGreaterEqual(page["retest_evidence"]["samples"], 3)
+
     def test_unmeasured_retest_is_inconclusive(self):
         r=self.audit("--sitemap-only","--retest","performance.scroll_stalls",status=3)
         self.assertFalse(r["coverage_complete"])
@@ -1497,6 +1516,12 @@ class AuditTest(unittest.TestCase):
         self.assertIsNotNone(quality["lab"]["ttfb_ms"])
         self.assertIsNotNone(quality["lab"]["cls"])
         self.assertTrue(quality["accessibility"]["version"].startswith("4."))
+        focused = self.audit("--browser", os.environ["SITE_AUDIT_CHROME"], "--browser-url", "/quality-csp",
+                             "--quality", "--retest", "a11y.button-name", "--axe-script", os.environ["SITE_AUDIT_AXE_PATH"],
+                             "--fail-on", "never")
+        self.assertEqual("axe rule", focused["diagnostics"]["retest_strategy"])
+        self.assertEqual("reproduced", focused["diagnostics"]["retest_status"])
+        self.assertEqual({"a11y.button-name"}, {f["code"] for f in focused["findings"]})
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
     def test_real_site_csp_is_reported(self):

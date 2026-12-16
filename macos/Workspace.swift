@@ -489,8 +489,8 @@ final class Workspace: ObservableObject {
         // Never import a report's local file paths, credentials or staging permissions.
         let prior = record.metadata.options
         var draft = ScanOptions()
-        draft.browser = prior?.browser ?? false
-        draft.strictQuality = prior?.strictQuality
+        draft.browser = rule.hasPrefix("browser.") || (prior?.browser ?? false)
+        draft.strictQuality = rule.hasPrefix("a11y.") || rule.hasPrefix("performance.") ? true : prior?.strictQuality
         draft.browserScenarios = prior?.browserScenarios
         draft.deliveryHeaders = prior?.deliveryHeaders
         draft.requireIndexable = prior?.requireIndexable ?? false
