@@ -868,7 +868,7 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
  }
 }
 @media print{.filters,.jump,#copy-agent,.priority{display:none}.dial b{color:inherit}}
-.asset-link{display:flex;align-items:center;gap:.65rem}
+)HTML" << R"HTML(.asset-link{display:flex;align-items:center;gap:.65rem}
 .asset-link a{min-width:0;overflow-wrap:anywhere}
 .asset-link img,.asset-popover{border-radius:.6rem;background-color:Canvas;background-image:repeating-conic-gradient(var(--line) 0 25%,transparent 0 50%);background-size:16px 16px}
 .media-preview{display:inline-grid;position:relative;max-width:100%;vertical-align:middle}

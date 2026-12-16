@@ -632,7 +632,7 @@ class Window final : public desktop::Shell {
         add(status, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX);
         auto list = add(history, WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, WS_EX_CLIENTEDGE);
         ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        const wchar_t* headers[] = {L"URL", L"Scanned (UTC)", L"Findings"};
+        const wchar_t* headers[] = {L"URL", L"Scanned", L"Findings"};
         for (int i = 0; i < 3; ++i) {
             LVCOLUMNW column{};
             column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
@@ -897,7 +897,7 @@ public:
         const auto complete=info["complete"].asUInt64();
         const auto next=std::max(attempt+ticks_per_hour,complete+(frequency=="daily"?24:168)*ticks_per_hour);
         return win::wide(info.get("result","Last result unavailable").asString())+
-            L"  ·  Next due "+utc_display(next)+L" UTC";
+            L"  ·  Next scan "+local_scan_time(utc_display(next),next);
     }
 
     void retest(const string& rule,const std::set<string>& urls) override {

@@ -93,6 +93,12 @@ IconPixels site_icon(const string& origin,const fs::path& cache,bool refresh,std
         if (!cached.empty() && fs::file_time_type::clock::now()-fs::last_write_time(file)<std::chrono::days(7))
             return cached;
     } catch (const std::exception&) {}
+    if (cached.empty()) {
+        try {
+            auto previous=archive::bytes(cache/(archive::digest(origin)+".icon"),limit);
+            cached=decode(previous,*factory.get()).pixels;
+        } catch (const std::exception&) {}
+    }
     if (!refresh || cancel.stop_requested()) return cached;
     auto site=parse_url(origin+"/");
     if (!site || site->origin!=origin) return cached;

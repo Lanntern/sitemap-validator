@@ -24,7 +24,8 @@ final class FaviconStore: ObservableObject {
     func load(_ target: URL) {
         let key = Self.key(target)
         guard images[key] == nil else { return }
-        if let image = NSImage(contentsOf: cacheFile(key)) { images[key] = image }
+        let existing = root.appendingPathComponent(ReportArchive.digest(Data(key.utf8)) + ".png")
+        if let image = NSImage(contentsOf: cacheFile(key)) ?? NSImage(contentsOf: existing) { images[key] = image }
     }
 
     func refresh(_ target: URL) {
