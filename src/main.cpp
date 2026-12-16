@@ -1,4 +1,7 @@
 #include "audit.hpp"
+#include "scan_profile.hpp"
+#include "scan_progress.hpp"
+#include "scan_diagnostics.hpp"
 #include "project_report.hpp"
 #include "mcp.hpp"
 #include "win_process.hpp"
@@ -13,12 +16,13 @@
 #include <stdexcept>
 
 namespace {
-constexpr auto help = R"HELP(site-audit 0.4.2
+constexpr auto help = "site-audit " SITE_AUDIT_VERSION R"HELP(
 
 Usage: site-audit SITE [options]
        site-audit mcp SITE [options]
+       site-audit profile-schema
        site-audit report INPUT [--baseline JSON] [--html PATH] [--csv PATH]
-                         [--field-samples FILE] [--policy FILE] [--sarif PATH] [--new-only] [--fail-on error|warning|never]
+                         [--diagnostics FILE] [--field-samples FILE] [--policy FILE] [--sarif PATH] [--new-only] [--fail-on error|warning|never]
 
 Options
   --sitemap URL         Override discovery. Repeat for multiple sitemaps.
@@ -85,6 +89,7 @@ Options
   --retest CODE          Keep one rule plus scan errors. Combine with --changed-only for selected URLs.
   --rule CODE            Filter the CSV to one exact finding code.
   --fail-on LEVEL       error (default), warning, or never.
+  --scan-profile FILE   Apply a versioned desktop scan profile.
   --progress            Write newline-delimited progress events to stderr.
   --version             Print the version.
   --help                Show this help.
@@ -313,7 +318,9 @@ Options parse_args(int argc, char** argv) {
                 stage = name;
                 last = now;
                 Value event;
+                event["schema_version"] = 1;
                 event["stage"] = string(name);
+                event["message"] = string(scan_progress::title(name));
                 if (!item.empty()) event["item"] = string(item.substr(0, 2048));
                 event["completed"] = static_cast<Json::UInt64>(completed);
                 if (total) event["total"] = static_cast<Json::UInt64>(total);
@@ -328,7 +335,7 @@ Options parse_args(int argc, char** argv) {
 int render_saved_report(int argc, char** argv) {
     if (argc < 3) throw std::runtime_error("report requires an input JSON path");
     const auto input = utf8_path(argv[2]);
-    std::filesystem::path html, csv, baseline, agent, sarif, policy, samples;
+    std::filesystem::path html, csv, baseline, agent, sarif, policy, samples, diagnostics;
     bool changes=false;
     string fail="never";
     for (int i = 3; i < argc; ++i) {
@@ -336,6 +343,7 @@ int render_saved_report(int argc, char** argv) {
         if (option=="--new-only") { changes=true; continue; }
         if (++i >= argc || !*argv[i]) throw std::runtime_error("Missing value for " + option);
         if (option == "--html") html = utf8_path(argv[i]);
+        else if (option == "--diagnostics") diagnostics = utf8_path(argv[i]);
         else if (option == "--field-samples") samples=utf8_path(argv[i]);
         else if (option == "--policy") policy = utf8_path(argv[i]);
         else if (option == "--sarif") sarif = utf8_path(argv[i]);
@@ -347,9 +355,9 @@ int render_saved_report(int argc, char** argv) {
     }
     if (changes && baseline.empty()) throw std::runtime_error("--new-only requires --baseline");
     if (fail!="never" && fail!="warning" && fail!="error") throw std::runtime_error("Invalid failure threshold");
-    if (html.empty() && csv.empty() && agent.empty() && sarif.empty())
-        throw std::runtime_error("report requires --html, --csv, --sarif or --agent");
-    distinct_paths({input,baseline,policy,samples},{html,csv,agent,sarif});
+    if (html.empty() && csv.empty() && agent.empty() && sarif.empty() && diagnostics.empty())
+        throw std::runtime_error("report requires an output such as --html or --diagnostics");
+    distinct_paths({input,baseline,policy,samples},{html,csv,agent,sarif,diagnostics});
     auto report = report_from_json(read_json(input));
     if (!samples.empty()) {
         if (html.empty()) throw std::runtime_error("--field-samples requires --html");
@@ -367,6 +375,7 @@ int render_saved_report(int argc, char** argv) {
         }
         report.compare(previous);
     }
+    if (!diagnostics.empty()) write_json_atomic(diagnostics,diagnostic_summary(report,SITE_AUDIT_VERSION));
     if (!sarif.empty()) write_json_atomic(sarif,project::sarif(report,changes));
     if (!html.empty()) publish_file(html, [&](const auto& file) { write_html(file, report); });
     if (!csv.empty()) publish_file(csv, [&](const auto& file) { write_csv(file, report, {}); });
@@ -397,8 +406,12 @@ int run_cli(int argc, char** argv) {
         std::cout << help;
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "profile-schema") {
+        std::cout << scan_profiles::schema() << '\n';
+        return 0;
+    }
     if (argc == 2 && string(argv[1]) == "--version") {
-        std::cout << "site-audit 0.4.2\n";
+        std::cout << "site-audit " SITE_AUDIT_VERSION "\n";
         return 0;
     }
 #ifndef _WIN32
@@ -407,7 +420,29 @@ int run_cli(int argc, char** argv) {
     try {
         if (argc > 1 && string(argv[1]) == "report") return render_saved_report(argc, argv);
         const bool mcp=argc>1 && string(argv[1])=="mcp";
-        auto options = parse_args(argc-int(mcp), argv+int(mcp));
+        std::vector<string> arguments{argv[int(mcp)]};
+        bool have_profile=false;
+        for (int i=1+int(mcp);i<argc;++i) {
+            if (std::string_view(argv[i])!="--scan-profile") {
+                arguments.emplace_back(argv[i]);
+                continue;
+            }
+            if (have_profile || ++i==argc) throw scan_profiles::ProfileError("Supply one scan profile file");
+            have_profile=true;
+            const auto path=utf8_path(argv[i]);
+            Value profile;
+            try {
+                if (std::filesystem::file_size(path)>262144)
+                    throw scan_profiles::ProfileError("Scan profile exceeds 256 KiB");
+                profile=read_json(path);
+            } catch (const scan_profiles::ProfileError&) { throw; }
+            catch (const std::exception&) { throw scan_profiles::ProfileError("Cannot read scan profile"); }
+            auto settings=scan_profiles::arguments(profile,scan_profiles::wants_browser(profile));
+            arguments.insert(arguments.end(),settings.begin(),settings.end());
+        }
+        std::vector<char*> values;
+        for (auto& argument:arguments) values.push_back(argument.data());
+        auto options = parse_args(static_cast<int>(values.size()),values.data());
         options.step("preparing");
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) throw std::runtime_error("Cannot initialize libcurl");
         struct CurlCleanup { ~CurlCleanup() { curl_global_cleanup(); } } cleanup;
@@ -483,6 +518,22 @@ int run_cli(int argc, char** argv) {
         if (!options.retest.empty() && report.diagnostics["retest_status"] == "inconclusive") return 3;
         return report.failed(options.fail_on, options.new_only) ? 1 : 0;
     } catch (const std::exception& error) {
+        const auto progress=std::find_if(argv+1,argv+argc,[](const char* value){
+            return std::string_view(value)=="--progress";
+        });
+        if (progress!=argv+argc) {
+            const bool profile=dynamic_cast<const scan_profiles::ProfileError*>(&error)!=nullptr;
+            Value event;
+            event["schema_version"]=1;
+            event["stage"]="failed";
+            event["message"]="Scan failed";
+            event["error"]["code"]=profile?"scan.profile_invalid":"scan.engine_failed";
+            event["error"]["detail"]=error.what();
+            event["error"]["remedy"]=profile?"Review the scan settings and try again":"Review the scan details and try again";
+            Json::StreamWriterBuilder writer;
+            writer["indentation"]="";
+            std::cerr << Json::writeString(writer,event) << '\n';
+        }
         std::cerr << "site-audit: " << error.what() << '\n';
         return 2;
     }

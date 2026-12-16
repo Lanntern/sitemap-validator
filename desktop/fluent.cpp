@@ -45,6 +45,7 @@
 #include "markup.hpp"
 #include "site_icon.hpp"
 #include "report_files.hpp"
+#include "scan_diagnostics.hpp"
 #include "credentials.hpp"
 
 namespace desktop {
@@ -112,7 +113,10 @@ struct Workspace {
         fs::path file;
         ReportRetests retests;
     };
+    using ReportKey=std::pair<std::wstring,std::wstring>;
     std::optional<ReportView> report;
+    ReportKey reportViewKey;
+    std::deque<std::pair<ReportKey,ReportView>> recentReports;
     std::future<ReportView> pending;
     struct FileResult { std::wstring imported; string clipboard; };
     std::future<FileResult> reportFile;
@@ -311,7 +315,7 @@ struct Workspace {
                 throw std::runtime_error("Enter whole numbers for scan limits and browser workers.");
             return static_cast<unsigned>(value);
         };
-        defaults["max_pages"]=number(L"DefaultMaxPages",0,100000);
+        defaults["max_pages"]=number(L"DefaultMaxPages",0,250000);
         defaults["browser_jobs"]=number(L"DefaultBrowserJobs",1,4);
         defaults["quality_pages"]=number(L"DefaultQualityPages",1,20);
         defaults["browser"]=get<c::ToggleSwitch>(L"DefaultBrowser").IsOn();
@@ -499,13 +503,15 @@ struct Workspace {
         winrt::check_hresult(CoCreateInstance(extension?CLSID_FileSaveDialog:CLSID_FileOpenDialog,nullptr,
                                                CLSCTX_INPROC_SERVER,__uuidof(IFileDialog),picker.put_void()));
         COMDLG_FILTERSPEC types[]{{L"Site Audit reports",L"*.siteaudit;*.json"},
-                                   {L"HTML report",L"*.html"},{L"Findings CSV",L"*.csv"}};
+                                   {L"HTML report",L"*.html"},{L"Findings CSV",L"*.csv"},
+                                   {L"Redacted diagnostics",L"*.json"}};
         if (extension) {
-            const size_t index=std::wstring_view(extension)==L"html"?1:std::wstring_view(extension)==L"csv"?2:0;
+            const size_t index=std::wstring_view(extension)==L"html"?1:std::wstring_view(extension)==L"csv"?2:
+                               std::wstring_view(extension)==L"json"?3:0;
             const COMDLG_FILTERSPEC format{types[index].pszName,index?types[index].pszSpec:L"*.siteaudit"};
             winrt::check_hresult(picker->SetFileTypes(1,&format));
             winrt::check_hresult(picker->SetDefaultExtension(extension));
-            winrt::check_hresult(picker->SetFileName(L"Site Audit Report"));
+            winrt::check_hresult(picker->SetFileName(index==3?L"Site Audit Diagnostics":L"Site Audit Report"));
         } else winrt::check_hresult(picker->SetFileTypes(1,types));
         const auto result=picker->Show(hwnd());
         if (result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;
@@ -534,7 +540,7 @@ struct Workspace {
         if (command==L"reveal") { openLocation((folder/row->id).c_str()); return; }
         std::optional<fs::path> destination;
         if (command!=L"copy") {
-            destination=reportPicker(command.data());
+            destination=reportPicker(command==L"diagnostics"?L"json":command.data());
             if (!destination || engine.busy() || reportFile.valid()) return;
         }
         reportFile=std::async(std::launch::async,[folder,id,baseline,
@@ -542,6 +548,10 @@ struct Workspace {
             auto payload=archive::restore(folder/id);
             if (kind==L"siteaudit") { write_json_atomic(*destination,payload); return FileResult{}; }
             auto report=report_from_json(std::move(payload));
+            if (kind==L"diagnostics") {
+                write_json_atomic(*destination,diagnostic_summary(report,SITE_AUDIT_VERSION));
+                return FileResult{};
+            }
             if (!baseline.empty()) report.compare(archive::restore(folder/baseline));
             if (kind==L"copy") return FileResult{{},agent_findings(report)};
             auto temp=win::temporary_directory(destination->parent_path());
@@ -1237,11 +1247,21 @@ struct Workspace {
         get<c::TextBlock>(L"ReportStatus").Text(status);
         display(L"ReportStatus",*status!=L'\0');
     }
+    void showReportView(ReportKey key,ReportView view) {
+        reportViewKey=std::move(key);
+        report=std::move(view);
+        button(L"Open").IsEnabled(true);
+        prepareBrowser();
+    }
     void resetReport() {
         if (report) {
-            std::error_code ec;
-            fs::remove(report->file,ec);
+            recentReports.emplace_front(std::move(reportViewKey),std::move(*report));
             report.reset();
+            if (recentReports.size()>=scan_profiles::desktop_report_cache_entries) {
+                std::error_code ec;
+                fs::remove(recentReports.back().second.file,ec);
+                recentReports.pop_back();
+            }
         }
         reportUri.clear();
         reportReady=false;
@@ -1280,7 +1300,11 @@ struct Workspace {
     }
     void onMessage(web::CoreWebView2WebMessageReceivedEventArgs const& event) {
         if (!reportReady || !report || engine.busy() || !isReportUri(event.Source().c_str())) return;
-        const auto value=to_string(event.TryGetWebMessageAsString());
+        const auto message=to_string(event.TryGetWebMessageAsString());
+        std::string_view value=message;
+        constexpr std::string_view prefix="retest:";
+        if (!value.starts_with(prefix)) return;
+        value.remove_prefix(prefix.size());
         size_t index=0;
         auto [end,error]=std::from_chars(value.data(),value.data()+value.size(),index);
         if (error!=std::errc{} || end!=value.data()+value.size() || index>=report->retests.size()) return;
@@ -1479,15 +1503,7 @@ struct Workspace {
         }
         if (running) {
             auto event=engine.progress();
-            auto stage=event.get("stage","preparing").asString();
-            static const std::map<string,string> actions{
-                {"pages","Checking pages"},{"sitemaps","Reading sitemaps"},{"browser","Testing in browser"},
-                {"browser-start","Starting browser"},{"robots","Reading robots.txt"},{"page-policy","Checking page policies"},
-                {"reachability","Following internal links"},{"pagespeed","Requesting PageSpeed measurements"}
-            };
-            if (auto match=actions.find(stage);match!=actions.end()) stage=match->second;
-            std::replace(stage.begin(),stage.end(),'-',' ');
-            if (!stage.empty()) stage[0]=static_cast<char>(std::toupper(static_cast<unsigned char>(stage[0])));
+            auto stage=event.get("message","Preparing scan").asString();
             auto done=event["completed"].asUInt64(),total=event["total"].asUInt64();
             auto bar=get<c::ProgressBar>(L"Bar");
             bar.IsIndeterminate(!total);
@@ -1498,19 +1514,26 @@ struct Workspace {
             get<c::TextBlock>(L"Item").Text(label(event["item"].asString()));
         }
         if (pending.valid() && pending.wait_for(0ms)==std::future_status::ready) {
-            const bool wanted=loading==requested && loadingBaseline==requestedBaseline;
+            const bool wanted=!report && loading==requested && loadingBaseline==requestedBaseline;
             try {
                 auto result=pending.get();
                 if (wanted) {
-                    report=std::move(result);
-                    button(L"Open").IsEnabled(true);
-                    prepareBrowser();
+                    showReportView({loading,loadingBaseline},std::move(result));
                 } else {
                     std::error_code ec;
                     fs::remove(result.file,ec);
                 }
             } catch (...) {
                 if (wanted) throw;
+            }
+        }
+        if (!requested.empty() && !report) {
+            ReportKey key{requested,requestedBaseline};
+            auto cached=std::ranges::find(recentReports,key,&std::pair<ReportKey,ReportView>::first);
+            if (cached!=recentReports.end()) {
+                auto view=std::move(cached->second);
+                recentReports.erase(cached);
+                showReportView(std::move(key),std::move(view));
             }
         }
         if (!requested.empty() && !pending.valid() && !report &&
@@ -1731,7 +1754,7 @@ struct Workspace {
         c::MenuFlyout reportMenu;
         for (const auto& [title,command]:std::initializer_list<std::pair<const wchar_t*,const wchar_t*>>{
                 {L"Copy findings for agent",L"copy"},{L"Export Site Audit report…",L"siteaudit"},
-                {L"Export HTML…",L"html"},{L"Export CSV…",L"csv"},{L"Open report folder",L"reveal"}}) {
+                {L"Export HTML…",L"html"},{L"Export CSV…",L"csv"},{L"Export redacted diagnostics…",L"diagnostics"},{L"Open report folder",L"reveal"}}) {
             c::MenuFlyoutItem item;
             item.Text(title);
             item.Click([this,command](auto&&,auto&&){guard([&]{reportCommand(command);});});

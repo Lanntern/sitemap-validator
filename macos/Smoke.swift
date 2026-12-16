@@ -28,25 +28,30 @@ struct MacSmoke {
         } catch AppError.invalidAddress {}
         var remote = ScanOptions()
         remote.pageSpeed = "both"
-        try check(Array(try remote.arguments(browserPath: nil).suffix(2)) == ["--pagespeed-pages", "1"],
+        try check((try remote.scanProfile()["pagespeed_pages"] as? Int) == 1,
                   "Bulk PageSpeed queries must be opt-in")
         remote.pageSpeedPages = 8
-        try check(try remote.arguments(browserPath: nil).last == "8", "PageSpeed limit was ignored")
+        try check((try remote.scanProfile()["pagespeed_pages"] as? Int) == 8, "PageSpeed limit was ignored")
         try check(AuditKeychain.Credential.pageSpeed.query[kSecAttrService as String] as? String !=
                   AuditKeychain.Credential.crux.query[kSecAttrService as String] as? String, "API keys must be separate")
         var robots = ScanOptions()
         robots.mode = .robots
         robots.browser = true
         robots.diagnostics = true
-        try check(try robots.arguments(browserPath: nil) == ["--only", "robots"],
+        try check((try robots.scanProfile()["kind"] as? String) == "robots",
                   "Mode-specific options must not leak")
+
+        let legacyPreferences = try JSONEncoder().encode(remote)
+        try check(try decodePreference(ScanOptions.self, from: legacyPreferences) == remote, "Legacy scan preferences were lost")
+        let current = try encodePreference(remote)
+        try check(try decodePreference(ScanOptions.self, from: current) == remote, "Scan preferences did not round-trip")
 
         var focused = ScanOptions()
         focused.changedRoutes = "/docs/"
         focused.focusedRule = "page.redirect"
-        let focusedArgs = try focused.arguments(browserPath: nil)
-        try check(focusedArgs.contains("--changed-only") && focusedArgs.contains("--retest") &&
-                  focusedArgs.contains("page.redirect"), "Retest did not narrow the page sample")
+        let focusedProfile = try focused.scanProfile()
+        try check(focusedProfile["changes"] as? String == "/docs/" &&
+                  focusedProfile["focused_rule"] as? String == "page.redirect", "Retest did not narrow the page sample")
         let fixtures = root.appendingPathComponent("TestingBrowsers", isDirectory: true)
         func fakeBrowser(_ name: String, identifier: String) throws -> (URL, URL) {
             let app = fixtures.appendingPathComponent(name + ".app", isDirectory: true)

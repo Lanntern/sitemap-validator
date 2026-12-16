@@ -548,6 +548,7 @@ struct WorkspaceView: View {
         switch workspace.exportFormat {
         case .html: panel.allowedContentTypes = [.html]
         case .csv: panel.allowedContentTypes = [.commaSeparatedText]
+        case .diagnostics: panel.allowedContentTypes = [.json]
         case .siteaudit: panel.allowedContentTypes = [.siteAuditReport]
         }
         panel.begin { response in

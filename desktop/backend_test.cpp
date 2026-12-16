@@ -44,9 +44,8 @@ int main() {
     config["profiles"]["slow"]["deep"]=true;
     config["sites"]["https://test/"]["profile"]="slow";
     config["sites"]["https://test/"]["max_pages"]=2;
-    std::vector<std::wstring> args;
-    profiles::arguments(args,profiles::options(config,"https://test/"),true,folder);
-    check(args==std::vector<std::wstring>{L"--max-pages",L"2",L"--deep"});
+    const auto args=scan_profiles::arguments(profiles::options(config,"https://test/"),true);
+    check(args==std::vector<string>{"--max-pages","2","--deep"});
     unsigned char pk[crypto_sign_PUBLICKEYBYTES],sk[crypto_sign_SECRETKEYBYTES];
     crypto_sign_keypair(pk,sk);
     char encoded[48];

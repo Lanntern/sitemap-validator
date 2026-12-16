@@ -110,18 +110,6 @@ struct LocalReportView: NSViewRepresentable {
         configuration.userContentController.addUserScript(WKUserScript(
             source: """
             document.documentElement.dataset.embedded = 'true';
-            const root = document.querySelector('main > header code')?.textContent;
-            for (const row of document.querySelectorAll('#findings > details[data-rule]')) {
-                const code = row.dataset.rule;
-                if (!root || !/^(performance|browser|page|a11y|html|forms|layout|copy|css|dom|i18n|headers|http)[.]/.test(code)) continue;
-                if (/^(performance[.]asset_|performance[.]repeat_regression|browser[.]first_click|browser[.]search_)/.test(code)) continue;
-                const urls = [...row.querySelectorAll('.affected a')].map(a=>a.href);
-                if (!urls.length || urls.length>20 || urls.some(u=>new URL(u).origin!==new URL(root).origin)) continue;
-                const b=document.createElement('button');
-                b.type='button'; b.textContent='Prepare retest';
-                b.onclick=e=>{if(e.isTrusted)window.webkit.messageHandlers.prepareRetest.postMessage([code,...urls])};
-                row.append(b);
-            }
             const style = document.createElement('style');
             style.textContent = 'main > header{display:none}body{margin-top:0;padding-top:0}';
             document.head.append(style);

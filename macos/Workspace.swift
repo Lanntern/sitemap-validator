@@ -104,7 +104,8 @@ final class Engine {
     var executableOverride: URL?
 
     func run(_ arguments: [String], in directory: URL, findingsAreSuccess: Bool,
-             searchConsoleToken: String? = nil, cruxKey: String? = nil, pageSpeedKey: String? = nil, progress: ((ScanProgress) -> Void)? = nil) async throws {
+             searchConsoleToken: String? = nil, cruxKey: String? = nil, pageSpeedKey: String? = nil, usesPageSpeed: Bool = false,
+             progress: ((ScanProgress) -> Void)? = nil) async throws {
         try Task.checkCancellation()
         guard child == nil else { throw AppError.launchFailed }
         let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/site-audit")
@@ -123,7 +124,7 @@ final class Engine {
         environment["SITE_AUDIT_GSC_TOKEN"] = searchConsoleToken
         environment["SITE_AUDIT_CRUX_KEY"] = cruxKey
         if let pageSpeedKey { environment["SITE_AUDIT_PAGESPEED_KEY"] = pageSpeedKey }
-        if !arguments.contains("--pagespeed") { environment.removeValue(forKey: "SITE_AUDIT_PAGESPEED_KEY") }
+        if !usesPageSpeed { environment.removeValue(forKey: "SITE_AUDIT_PAGESPEED_KEY") }
         environment["SITE_AUDIT_MAC_SYSTEM_CA"] = "1"
         process.environment = environment
         process.standardOutput = FileHandle.nullDevice
@@ -172,8 +173,14 @@ final class Engine {
                 try? input?.seek(toOffset: end > 8192 ? end - 8192 : 0)
             }
             let tail = (try? input?.read(upToCount: 8192)) ?? Data()
-            let detail = String(decoding: tail, as: UTF8.self)
-                .split(whereSeparator: \.isNewline).last(where: { !$0.hasPrefix("{") }).map(String.init)
+            let lines = String(decoding: tail, as: UTF8.self).split(whereSeparator: \.isNewline)
+            for line in lines.reversed() where line.hasPrefix("{") {
+                if let event = try? JSONDecoder().decode(ScanProgress.self, from: Data(line.utf8)),
+                   let failure = event.error {
+                    throw AppError.processFailed(failure.detail + "\n" + failure.remedy)
+                }
+            }
+            let detail = lines.last(where: { !$0.hasPrefix("{") }).map(String.init)
             throw AppError.processFailed(detail ?? "The audit engine exited with status \(status).")
         }
     }
@@ -273,11 +280,11 @@ final class Workspace: ObservableObject {
         self.defaults = defaults
         engine.executableOverride = engineOverride
         if let data = defaults.data(forKey: "SavedSites"),
-           let sites = try? JSONDecoder().decode([SavedSite].self, from: data) {
+           let sites = try? decodePreference([SavedSite].self, from: data) {
             self.sites = sites
         }
         if let data = defaults.data(forKey: "ScanPresets"),
-           let saved = try? JSONDecoder().decode([String: ScanOptions].self, from: data) {
+           let saved = try? decodePreference([String: ScanOptions].self, from: data) {
             presets = saved
         }
         options = lastOptions
@@ -329,7 +336,7 @@ final class Workspace: ObservableObject {
 
     var lastOptions: ScanOptions {
         if let data = defaults.data(forKey: "LastScanOptions"),
-           let saved = try? JSONDecoder().decode(ScanOptions.self, from: data) { return saved }
+           let saved = try? decodePreference(ScanOptions.self, from: data) { return saved }
         return defaultOptions
     }
 
@@ -352,7 +359,7 @@ final class Workspace: ObservableObject {
     }
 
     private func persistPresets() {
-        if let data = try? JSONEncoder().encode(presets) {
+        if let data = try? encodePreference(presets) {
             defaults.set(data, forKey: "ScanPresets")
         }
     }
@@ -414,7 +421,7 @@ final class Workspace: ObservableObject {
     }
 
     private func persistSites() {
-        if let data = try? JSONEncoder().encode(sites) { defaults.set(data, forKey: "SavedSites") }
+        if let data = try? encodePreference(sites) { defaults.set(data, forKey: "SavedSites") }
     }
 
     func setSchedule(_ frequency: ScanFrequency?, for site: SavedSite, now: Date = Date()) {
@@ -511,8 +518,14 @@ final class Workspace: ObservableObject {
         guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
             let target = try ScanTarget.parse(text)
-            var audit = try options.arguments(browserPath: configuredBrowser())
-            if audit.contains("--quality") || audit.contains("--deep"),
+            let profile = try options.scanProfile()
+            let profileData = try JSONSerialization.data(withJSONObject: profile)
+            var audit: [String] = []
+            if options.requiresBrowser {
+                guard let browser = configuredBrowser() else { throw AppError.browserMissing }
+                audit += ["--browser", browser.path]
+            }
+            if profile["quality"] as? Bool == true,
                let script = Bundle.main.url(forResource: "axe.min", withExtension: "js") {
                 audit += ["--axe-script", script.path]
             }
@@ -523,15 +536,16 @@ final class Workspace: ObservableObject {
             } else {
                 searchConsoleToken = nil
             }
-            let pageSpeedKey = audit.contains("--pagespeed") ? try AuditKeychain.token(.pageSpeed) : nil
-            let cruxKey = audit.contains("--crux") ? try AuditKeychain.token(.crux) : nil
+            let usesPageSpeed = profile["pagespeed"] != nil
+            let pageSpeedKey = usesPageSpeed ? try AuditKeychain.token(.pageSpeed) : nil
+            let cruxKey = profile["crux"] as? Bool == true ? try AuditKeychain.token(.crux) : nil
             let disk = self.disk
             let metadata = ReportMetadata(id: UUID(), created: Date(), title: title, options: options, note: nil)
             let startingSelection = selection
             if !scheduled {
                 completedInBackground = nil
                 self.options = options
-                if options.focusedRule == nil, let data = try? JSONEncoder().encode(options) {
+                if options.focusedRule == nil, let data = try? encodePreference(options) {
                     defaults.set(data, forKey: "LastScanOptions")
                 }
             }
@@ -547,10 +561,14 @@ final class Workspace: ObservableObject {
             run(.scan, onFailure: failure) { [self] in
                 let stage = try disk.createWork()
                 defer { try? FileManager.default.removeItem(at: stage) }
+                let scanProfile = stage.appendingPathComponent("scan-profile.json")
+                try profileData.write(to: scanProfile)
                 let json = stage.appendingPathComponent("report.json")
                 try await engine.run([target.absoluteString, "--progress", "--json", json.path,
+                                      "--scan-profile", scanProfile.path,
                                       "--cache-dir", disk.cache.path] + audit, in: stage, findingsAreSuccess: true,
-                                     searchConsoleToken: searchConsoleToken, cruxKey: cruxKey, pageSpeedKey: pageSpeedKey) { [weak self] event in
+                                     searchConsoleToken: searchConsoleToken, cruxKey: cruxKey, pageSpeedKey: pageSpeedKey,
+                                     usesPageSpeed: usesPageSpeed) { [weak self] event in
                     guard let self, self.phase.isScan else { return }
                     self.updateProgress(event)
                 }
@@ -715,6 +733,7 @@ final class Workspace: ObservableObject {
             guard selectedReport?.id == record.id, previous(for: record).contains(where: { $0.id == other.id }) else { return }
             comparisonWork.append(stage)
             comparison = Comparison(currentID: record.id, previousID: other.id, html: html)
+            trimReportWork()
             retained = true
         }
     }
@@ -722,6 +741,7 @@ final class Workspace: ObservableObject {
     func removeComparison() {
         if let comparison { dismissedAutomaticComparison.insert(comparison.currentID) }
         comparison = nil
+        trimReportWork()
     }
 
     func updateNote(_ record: ReportRecord, note: String) {
@@ -743,6 +763,9 @@ final class Workspace: ObservableObject {
             if selection == .report(record.id) ||
                 (selection == .history(record.siteKey) && selectedReport == nil) { selection = .compose }
             if comparison?.currentID == record.id || comparison?.previousID == record.id { comparison = nil }
+            recentReports.removeAll { $0.id == record.id || $0.baselineID == record.id }
+            if displayedReport?.id == record.id { displayedReport = nil }
+            trimReportWork()
         } catch { issue = error.localizedDescription }
     }
 
@@ -784,7 +807,7 @@ final class Workspace: ObservableObject {
             let stage = try disk.createTemporaryWork()
             var retained = false
             defer { if !retained { try? FileManager.default.removeItem(at: stage) } }
-            let candidate = stage.appendingPathComponent("export." + format.rawValue)
+            let candidate = stage.appendingPathComponent("export." + (format == .diagnostics ? "json" : format.rawValue))
             switch format {
             case .siteaudit:
                 _ = try await restore(record, in: stage, name: candidate.lastPathComponent)
@@ -792,6 +815,10 @@ final class Workspace: ObservableObject {
                 if let source = comparison?.html {
                     try await Task.detached { try FileManager.default.copyItem(at: source, to: candidate) }.value
                 }
+            case .diagnostics:
+                let json = try await restore(record, in: stage, name: "current.json")
+                try await engine.run(["report", json.path, "--diagnostics", candidate.path],
+                                     in: stage, findingsAreSuccess: false)
             case .html, .csv:
                 let json = try await restore(record, in: stage, name: "current.json")
                 let flag = format == .csv ? "--csv" : "--html"
@@ -828,12 +855,47 @@ final class Workspace: ObservableObject {
         return try? displayedReport?.content.get()
     }
 
+    private struct CachedReport {
+        let id: UUID
+        let baselineID: UUID?
+        let html: URL
+        let automatic: Comparison?
+    }
+    private var recentReports: [CachedReport] = []
     private var renderID = UUID()
+
+    private func show(_ report: CachedReport) {
+        if let automatic = report.automatic, !dismissedAutomaticComparison.contains(report.id),
+           comparison?.currentID != report.id, records.contains(where: { $0.id == automatic.previousID }) {
+            comparison = automatic
+        }
+        displayedReport = DisplayedReport(id: report.id, content: .success(report.html))
+        trimReportWork()
+    }
+
+    private func trimReportWork() {
+        let liveComparison = comparison?.html.deletingLastPathComponent()
+        let cached = Set(recentReports.map { $0.html.deletingLastPathComponent() })
+        comparisonWork.removeAll { folder in
+            guard folder != liveComparison, !cached.contains(folder) else { return false }
+            try? FileManager.default.removeItem(at: folder)
+            return true
+        }
+    }
 
     func display(_ record: ReportRecord) async {
         renderID = UUID()
         let request = renderID
-        if availableHTML(record) != nil { return }
+        let earlier: ReportRecord? = record.metadata.options.flatMap { options in
+            dismissedAutomaticComparison.contains(record.id) ? nil :
+                previous(for: record).first(where: { $0.metadata.options == options })
+        }
+        if let index = recentReports.firstIndex(where: { $0.id == record.id && $0.baselineID == earlier?.id }) {
+            let cached = recentReports.remove(at: index)
+            recentReports.insert(cached, at: 0)
+            show(cached)
+            return
+        }
         var stage: URL?
         var retained = false
         defer { if !retained, let stage { try? FileManager.default.removeItem(at: stage) } }
@@ -846,8 +908,7 @@ final class Workspace: ObservableObject {
             let json = try await restore(record, in: folder, name: "current.json")
             try await renderer.run(["report", json.path, "--html", html.path], in: folder, findingsAreSuccess: false)
             var automatic: Comparison?
-            if let options = record.metadata.options, !dismissedAutomaticComparison.contains(record.id),
-               let earlier = previous(for: record).first(where: { $0.metadata.options == options }) {
+            if let earlier {
                 do {
                     let baseline = try await restore(earlier, in: folder, name: "baseline.json")
                     defer { try? FileManager.default.removeItem(at: baseline) }
@@ -866,11 +927,10 @@ final class Workspace: ObservableObject {
             guard renderID == request, selectedReport?.id == record.id else { return }
             comparisonWork.append(folder)
             retained = true
-            if let automatic, !dismissedAutomaticComparison.contains(record.id), comparison?.currentID != record.id,
-               records.contains(where: { $0.id == automatic.previousID }) {
-                comparison = automatic
-            }
-            displayedReport = DisplayedReport(id: record.id, content: .success(html))
+            let cached = CachedReport(id: record.id, baselineID: earlier?.id, html: html, automatic: automatic)
+            recentReports.insert(cached, at: 0)
+            if recentReports.count > ScanProfileLimits.reportCacheEntries { recentReports.removeLast() }
+            show(cached)
         } catch is CancellationError {
         } catch {
             if !Task.isCancelled, renderID == request, selectedReport?.id == record.id { displayedReport = DisplayedReport(id: record.id, content: .failure(error)) }

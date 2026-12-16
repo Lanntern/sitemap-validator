@@ -397,7 +397,7 @@ class Window final : public desktop::Shell {
         auto opts=scheduled.empty() && modern && interactiveOptions.isObject()
             ? std::exchange(interactiveOptions,Value{}) : profiles::options(config,target->absolute);
         if (!rule.empty()) opts.removeMember("focused_rule");
-        if (opts.get("diagnostics",true).asBool()) args.push_back(L"--diagnose");
+        if (!opts.isMember("diagnostics")) opts["diagnostics"]=true;
         if (!headless) {
             args.push_back(L"--progress");
             offset=0;
@@ -423,7 +423,15 @@ class Window final : public desktop::Shell {
             }
             if (!selectedBrowser) throw std::runtime_error("Install Chrome or Edge, or choose another Chromium browser in Settings.");
         }
-        profiles::arguments(args,opts,useBrowser,executable_directory());
+        opts["browser"]=useBrowser;
+        opts["schema_version"]=1;
+        const auto profile=path/"scan-profile.json";
+        write_json_atomic(profile,opts);
+        args.insert(args.end(),{L"--scan-profile",profile.wstring()});
+        if (useBrowser && (opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool())) {
+            const auto script=executable_directory()/"axe.min.js";
+            if (fs::is_regular_file(script)) args.insert(args.end(),{L"--axe-script",script.wstring()});
+        }
         if (useBrowser) {
             args.insert(args.end(), {L"--browser", selectedBrowser->wstring()});
             for (const auto& route:routes) args.insert(args.end(),{L"--browser-url",win::wide(route)});
@@ -492,9 +500,23 @@ class Window final : public desktop::Shell {
             DWORD result = current.worker.wait();
             if (stopped) notice = L"Scan cancelled.";
             else if (result>1 && !(current.focused && result==3)) {
-                std::ifstream log(current.files.get() / L"execution.log");
-                string message;
-                while (std::getline(log,message) && message.starts_with("{")) message.clear();
+                std::ifstream log(current.files.get() / L"execution.log",std::ios::binary|std::ios::ate);
+                const auto length=log.tellg();
+                if (length>=0) log.seekg(length>65536?length-std::streamoff(65536):std::streampos(0));
+                string line,message,detail;
+                Json::CharReaderBuilder builder;
+                std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+                while (std::getline(log,line)) {
+                    if (line.starts_with("site-audit: ")) message=line.substr(12);
+                    if (!line.starts_with("{")) continue;
+                    Value event;
+                    if (reader->parse(line.data(),line.data()+line.size(),&event,nullptr) &&
+                        event["stage"]=="failed" && event["error"].isObject()) {
+                        const auto& failure=event["error"];
+                        detail=failure["detail"].asString()+"\n"+failure["remedy"].asString();
+                    }
+                }
+                if (!detail.empty()) message=std::move(detail);
                 notice = message.empty() ? L"Scan failed." : win::wide(message.substr(0, 500));
             } else {
                 const auto& directory = current.files.get();
@@ -516,6 +538,7 @@ class Window final : public desktop::Shell {
                 }
                 archive::seal(directory,prior);
                 fs::remove(directory / "execution.log");
+                fs::remove(directory / "scan-profile.json");
                 json_file(directory / L"scan.json", metadata);
                 auto id = directory.filename().wstring();
                 current.files.publish(reports / id);
@@ -652,6 +675,7 @@ public:
         if (!task) {
             Value event;
             event["stage"]="cancelling";
+            event["message"]="Cancelling scan";
             return event;
         }
         auto file=task->files.get()/"execution.log";
