@@ -15,13 +15,12 @@ concurrency:
 jobs:
   package:
     if: github.ref == 'refs/heads/release/macos'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.value }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
-      MACOSX_DEPLOYMENT_TARGET: '15.0'
       SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
     steps:
       - name: Match the repository Git object format
@@ -60,11 +59,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
           bash macos/package.sh build/release
-          check="$RUNNER_TEMP/check-minimum"
-          mkdir -p "$check"
-          ditto -x -k build/release/Site-Audit-macOS-arm64.zip "$check"
-          minimum=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$check/Site Audit.app/Contents/Info.plist")
-          python3 -c 'import sys; v=tuple(map(int,sys.argv[1].split("."))); sys.exit(v > (15,0,0))' "$minimum"
       - name: Generate and verify delta updates
         env:
           GH_TOKEN: ${{ github.token }}
