@@ -500,9 +500,23 @@ class Window final : public desktop::Shell {
             DWORD result = current.worker.wait();
             if (stopped) notice = L"Scan cancelled.";
             else if (result>1 && !(current.focused && result==3)) {
-                std::ifstream log(current.files.get() / L"execution.log");
-                string message;
-                while (std::getline(log,message) && message.starts_with("{")) message.clear();
+                std::ifstream log(current.files.get() / L"execution.log",std::ios::binary|std::ios::ate);
+                const auto length=log.tellg();
+                if (length>=0) log.seekg(length>65536?length-std::streamoff(65536):std::streampos(0));
+                string line,message,detail;
+                Json::CharReaderBuilder builder;
+                std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+                while (std::getline(log,line)) {
+                    if (line.starts_with("site-audit: ")) message=line.substr(12);
+                    if (!line.starts_with("{")) continue;
+                    Value event;
+                    if (reader->parse(line.data(),line.data()+line.size(),&event,nullptr) &&
+                        event["stage"]=="failed" && event["error"].isObject()) {
+                        const auto& failure=event["error"];
+                        detail=failure["detail"].asString()+"\n"+failure["remedy"].asString();
+                    }
+                }
+                if (!detail.empty()) message=std::move(detail);
                 notice = message.empty() ? L"Scan failed." : win::wide(message.substr(0, 500));
             } else {
                 const auto& directory = current.files.get();
@@ -661,6 +675,7 @@ public:
         if (!task) {
             Value event;
             event["stage"]="cancelling";
+            event["message"]="Cancelling scan";
             return event;
         }
         auto file=task->files.get()/"execution.log";

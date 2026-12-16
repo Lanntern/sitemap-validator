@@ -2,6 +2,11 @@
 #include "audit.hpp"
 
 namespace scan_profiles {
+inline constexpr size_t desktop_report_cache_entries=4;
+struct ProfileError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 enum class FieldKind { toggle, whole, text, lines, file, folder };
 struct Field {
     const char* key;
@@ -54,6 +59,37 @@ inline constexpr Field reporting[]{
     {"pagespeed_pages",L"Pages sent to PageSpeed","--pagespeed-pages",FieldKind::whole,1,20}
 };
 
+inline Value schema() {
+    Value result;
+    result["schema_version"]=1;
+    result["report_cache_entries"]=Json::UInt64(desktop_report_cache_entries);
+    auto add=[&](const auto& group,std::string_view capability) {
+        for (const auto& field:group) {
+            auto& out=result["fields"][field.key];
+            switch(field.kind) {
+            case FieldKind::toggle: out["type"]="boolean"; break;
+            case FieldKind::whole:
+                out["type"]="integer";
+                out["minimum"]=field.low;
+                out["maximum"]=field.high;
+                break;
+            case FieldKind::text: out["type"]="text"; break;
+            case FieldKind::lines: out["type"]="lines"; break;
+            case FieldKind::file: out["type"]="file"; break;
+            case FieldKind::folder: out["type"]="folder"; break;
+            }
+            if (!capability.empty()) out["capability"]=string(capability);
+        }
+    };
+    add(checks,{});
+    add(browserFields,"chromium");
+    add(reporting,{});
+    result["fields"]["gsc_property"]["capability"]="search-console-credential";
+    result["fields"]["gsc_inspect"]["capability"]="search-console-credential";
+    result["fields"]["webdriver"]["capability"]="local-webdriver";
+    return result;
+}
+
 inline bool policy_only(const Value& options) {
     auto kind=options.get("kind","").asString();
     return kind=="sitemap" || kind=="robots" || kind=="llms";
@@ -66,10 +102,10 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
     std::vector<string> args;
     if (!options.isObject() ||
         (options.isMember("schema_version") && (!options["schema_version"].isInt() || options["schema_version"].asInt()!=1)))
-        throw std::runtime_error("Unsupported scan profile");
+        throw ProfileError("Unsupported scan profile");
     const auto kind=options.get("kind","").asString();
     if (!kind.empty() && kind!="full" && !policy_only(options))
-        throw std::runtime_error("Unknown scan scope");
+        throw ProfileError("Unknown scan scope");
     if (options["diagnostics"].asBool()) args.push_back("--diagnose");
     if (kind=="full") args.push_back("--full");
     else if (kind=="sitemap" && options["sitemap_structure_only"].asBool()) args.push_back("--sitemap-only");
@@ -83,7 +119,7 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
         }
         if (field.kind==FieldKind::whole) {
             if (!value.isUInt() || value.asUInt()<field.low || value.asUInt()>field.high)
-                throw std::runtime_error(string("Invalid scan setting: ")+field.key);
+                throw ProfileError(string("Invalid scan setting: ")+field.key);
             args.insert(args.end(),{field.flag,std::to_string(value.asUInt())});
             return;
         }
@@ -112,7 +148,7 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
     auto pageSpeed=options.get("pagespeed","").asString();
     if (!pageSpeed.empty()) {
         if (pageSpeed!="mobile" && pageSpeed!="desktop" && pageSpeed!="both")
-            throw std::runtime_error("Choose a supported PageSpeed mode");
+            throw ProfileError("Choose a supported PageSpeed mode");
         args.insert(args.end(),{"--pagespeed",pageSpeed});
     }
     auto gsc=options.get("gsc_property","").asString();
@@ -125,7 +161,7 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
     const auto focused=trim(options.get("focused_rule","").asString());
     const auto changes=trim(options.get("changes","").asString());
     if (!focused.empty()) {
-        if (changes.empty()) throw std::runtime_error("Add the URLs to retest in Changed routes.");
+        if (changes.empty()) throw ProfileError("Add the URLs to retest in Changed routes.");
         args.insert(args.end(),{"--changed-only","--retest",focused});
         if (browser) emit({"changes",L"","--browser-url",FieldKind::lines});
     }

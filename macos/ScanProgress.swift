@@ -7,6 +7,7 @@ struct ScanProgress: Equatable, Decodable {
     var total: Int? = nil
 
     var message: String? = nil
+    var error: ScanFailure? = nil
 
     var title: String {
         switch stage {
@@ -23,6 +24,15 @@ struct ScanProgress: Equatable, Decodable {
         guard let url = URL(string: item), let host = url.host else { return nil }
         return host + url.path
     }
+}
+
+struct ScanFailure: Equatable, Decodable, LocalizedError {
+    let code: String
+    let detail: String
+    let remedy: String
+
+    var errorDescription: String? { detail }
+    var recoverySuggestion: String? { remedy }
 }
 
 // Read the engine's append-only stream off disk without mixing it with stdout.

@@ -27,6 +27,33 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var supportsBrowser: Bool { self == .standard || self == .deep }
 }
 
+enum ScanProfileLimits {
+    private struct Field: Decodable {
+        let minimum: Int?
+        let maximum: Int?
+    }
+    private struct Schema: Decodable {
+        let schema_version: Int
+        let report_cache_entries: Int
+        let fields: [String: Field]
+    }
+    private static let schema: Schema? = {
+        guard let url = Bundle.main.url(forResource: "scan-profile-schema", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let schema = try? JSONDecoder().decode(Schema.self, from: data),
+              schema.schema_version == 1 else { return nil }
+        return schema
+    }()
+
+    static var reportCacheEntries: Int { max(1, schema?.report_cache_entries ?? 4) }
+
+    static func range(_ key: String, _ fallback: ClosedRange<Int>) -> ClosedRange<Int> {
+        guard let field = schema?.fields[key], let lo = field.minimum, let hi = field.maximum,
+              lo <= hi else { return fallback }
+        return max(fallback.lowerBound, lo)...max(fallback.lowerBound, hi)
+    }
+}
+
 struct ScanOptions: Codable, Equatable, Sendable {
     var mode: ScanMode = .standard
     var browser = false
@@ -90,8 +117,8 @@ struct ScanOptions: Codable, Equatable, Sendable {
         profile["delivery"] = deliveryHeaders
         profile["indexable"] = requireIndexable
         profile["media"] = checkMedia
-        if followLinks { profile["crawl"] = max(1, min(crawlBudget, 250_000)) }
-        if limitPages { profile["max_pages"] = max(1, min(pageBudget, 250_000)) }
+        if followLinks { profile["crawl"] = crawlBudget.clamped(to: ScanProfileLimits.range("crawl", 1...250_000)) }
+        if limitPages { profile["max_pages"] = pageBudget.clamped(to: ScanProfileLimits.range("max_pages", 1...250_000)) }
         profile["changes"] = changedRoutes
         profile["focused_rule"] = focusedRule
         if let sourceMap, !sourceMap.isEmpty {
@@ -107,24 +134,24 @@ struct ScanOptions: Codable, Equatable, Sendable {
             let property = searchConsoleProperty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !property.isEmpty else { throw AppError.missingProperty }
             profile["gsc_property"] = property
-            profile["gsc_inspect"] = max(0, min(inspectURLs ?? 0, 200))
+            profile["gsc_inspect"] = (inspectURLs ?? 0).clamped(to: ScanProfileLimits.range("gsc_inspect", 0...200))
         } else {
             profile["gsc_export"] = searchConsoleExport
         }
         if let pageSpeed, !pageSpeed.isEmpty {
             profile["pagespeed"] = pageSpeed
-            profile["pagespeed_pages"] = max(1, min(pageSpeedPages ?? 1, 20))
+            profile["pagespeed_pages"] = (pageSpeedPages ?? 1).clamped(to: ScanProfileLimits.range("pagespeed_pages", 1...20))
         }
         if strictQuality == true {
             profile["quality"] = true
             profile["experiments"] = experiments
             profile["deep"] = browserScenarios
-            if let qualityPages { profile["quality_pages"] = max(1, min(qualityPages, 20)) }
+            if let qualityPages { profile["quality_pages"] = qualityPages.clamped(to: ScanProfileLimits.range("quality_pages", 1...20)) }
             profile["copy_style"] = copyStyle
             profile["date_format"] = qualityDateFormat
             profile["dictionary"] = typoDictionary
             if browserScenarios == true {
-                profile["repeat"] = max(3, min(qualityRepeats ?? 3, 9))
+                profile["repeat"] = (qualityRepeats ?? 3).clamped(to: ScanProfileLimits.range("repeat", 3...9))
                 profile["journeys"] = stagingJourneys
                 profile["crux"] = cruxFieldData
                 profile["webdriver"] = webDrivers
@@ -132,7 +159,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
         } else if requiresBrowser, let browserWorkers, browserWorkers > 1,
                   !ProcessInfo.processInfo.isLowPowerModeEnabled,
                   ProcessInfo.processInfo.thermalState == .nominal {
-            profile["browser_jobs"] = min(browserWorkers, 4)
+            profile["browser_jobs"] = browserWorkers.clamped(to: ScanProfileLimits.range("browser_jobs", 1...4))
         }
         return profile
     }
@@ -265,13 +292,14 @@ enum ScanTarget {
 }
 
 enum ReportFormat: String, CaseIterable, Identifiable {
-    case siteaudit, html, csv
+    case siteaudit, html, csv, diagnostics
     var id: Self { self }
     var title: String {
         switch self {
         case .siteaudit: "Site Audit Report"
         case .html: "HTML Report"
         case .csv: "Findings as CSV"
+        case .diagnostics: "Redacted diagnostics"
         }
     }
 }
@@ -316,4 +344,10 @@ func decodePreference<Value: Codable>(_ type: Value.Type, from data: Data) throw
 
 func encodePreference<Value: Codable>(_ value: Value) throws -> Data {
     try JSONEncoder().encode(PreferenceEnvelope(schemaVersion: 1, value: value))
+}
+
+private extension Int {
+    func clamped(to range: ClosedRange<Int>) -> Int {
+        Swift.max(range.lowerBound, Swift.min(self, range.upperBound))
+    }
 }

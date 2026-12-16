@@ -31,6 +31,7 @@ make -C "$root" -j"$(sysctl -n hw.logicalcpu)" BUILD_DIR="$work/engine" LDFLAGS=
 cp "$work/engine/site-audit" "$contents/Helpers/site-audit"
 python3 "$root/macos/bundle-dependencies.py" "$contents/Helpers/site-audit" "$contents/Frameworks"
 python3 "$root/macos/fetch-axe.py" "$contents/Resources"
+"$contents/Helpers/site-audit" profile-schema > "$contents/Resources/scan-profile-schema.json"
 
 core_sources=(
     "$root/macos/Models.swift"

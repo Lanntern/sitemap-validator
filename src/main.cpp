@@ -1,6 +1,7 @@
 #include "audit.hpp"
 #include "scan_profile.hpp"
 #include "scan_progress.hpp"
+#include "scan_diagnostics.hpp"
 #include "project_report.hpp"
 #include "mcp.hpp"
 #include "win_process.hpp"
@@ -19,6 +20,7 @@ constexpr auto help = "site-audit " SITE_AUDIT_VERSION R"HELP(
 
 Usage: site-audit SITE [options]
        site-audit mcp SITE [options]
+       site-audit profile-schema
        site-audit report INPUT [--baseline JSON] [--html PATH] [--csv PATH]
                          [--diagnostics FILE] [--field-samples FILE] [--policy FILE] [--sarif PATH] [--new-only] [--fail-on error|warning|never]
 
@@ -373,17 +375,7 @@ int render_saved_report(int argc, char** argv) {
         }
         report.compare(previous);
     }
-    if (!diagnostics.empty()) {
-        Value summary;
-        summary["schema_version"]=1;
-        summary["engine_version"]=SITE_AUDIT_VERSION;
-        summary["coverage_complete"]=report.complete;
-        summary["sitemaps"]=Json::UInt64(report.sitemaps.size());
-        summary["http_checks"]=Json::UInt64(report.pages.size());
-        summary["browser_checks"]=Json::UInt64(report.browsers.size());
-        summary["findings"]=Json::UInt64(report.findings.size());
-        write_json_atomic(diagnostics,summary);
-    }
+    if (!diagnostics.empty()) write_json_atomic(diagnostics,diagnostic_summary(report,SITE_AUDIT_VERSION));
     if (!sarif.empty()) write_json_atomic(sarif,project::sarif(report,changes));
     if (!html.empty()) publish_file(html, [&](const auto& file) { write_html(file, report); });
     if (!csv.empty()) publish_file(csv, [&](const auto& file) { write_csv(file, report, {}); });
@@ -414,6 +406,10 @@ int run_cli(int argc, char** argv) {
         std::cout << help;
         return 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "profile-schema") {
+        std::cout << scan_profiles::schema() << '\n';
+        return 0;
+    }
     if (argc == 2 && string(argv[1]) == "--version") {
         std::cout << "site-audit " SITE_AUDIT_VERSION "\n";
         return 0;
@@ -431,11 +427,16 @@ int run_cli(int argc, char** argv) {
                 arguments.emplace_back(argv[i]);
                 continue;
             }
-            if (have_profile || ++i==argc) throw std::runtime_error("Supply one scan profile file");
+            if (have_profile || ++i==argc) throw scan_profiles::ProfileError("Supply one scan profile file");
             have_profile=true;
             const auto path=utf8_path(argv[i]);
-            if (std::filesystem::file_size(path)>262144) throw std::runtime_error("Scan profile exceeds 256 KiB");
-            const auto profile=read_json(path);
+            Value profile;
+            try {
+                if (std::filesystem::file_size(path)>262144)
+                    throw scan_profiles::ProfileError("Scan profile exceeds 256 KiB");
+                profile=read_json(path);
+            } catch (const scan_profiles::ProfileError&) { throw; }
+            catch (const std::exception&) { throw scan_profiles::ProfileError("Cannot read scan profile"); }
             auto settings=scan_profiles::arguments(profile,scan_profiles::wants_browser(profile));
             arguments.insert(arguments.end(),settings.begin(),settings.end());
         }
@@ -517,6 +518,22 @@ int run_cli(int argc, char** argv) {
         if (!options.retest.empty() && report.diagnostics["retest_status"] == "inconclusive") return 3;
         return report.failed(options.fail_on, options.new_only) ? 1 : 0;
     } catch (const std::exception& error) {
+        const auto progress=std::find_if(argv+1,argv+argc,[](const char* value){
+            return std::string_view(value)=="--progress";
+        });
+        if (progress!=argv+argc) {
+            const bool profile=dynamic_cast<const scan_profiles::ProfileError*>(&error)!=nullptr;
+            Value event;
+            event["schema_version"]=1;
+            event["stage"]="failed";
+            event["message"]="Scan failed";
+            event["error"]["code"]=profile?"scan.profile_invalid":"scan.engine_failed";
+            event["error"]["detail"]=error.what();
+            event["error"]["remedy"]=profile?"Review the scan settings and try again":"Review the scan details and try again";
+            Json::StreamWriterBuilder writer;
+            writer["indentation"]="";
+            std::cerr << Json::writeString(writer,event) << '\n';
+        }
         std::cerr << "site-audit: " << error.what() << '\n';
         return 2;
     }

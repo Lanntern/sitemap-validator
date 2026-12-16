@@ -319,9 +319,12 @@ class AuditTest(unittest.TestCase):
             version = (PROJECT / "macos/VERSION").read_text().strip()
             self.assertEqual(version, summary["engine_version"])
             profile.write_text('{"schema_version": 999}')
-            result = subprocess.run([BINARY, self.base, "--scan-profile", profile],
+            result = subprocess.run([BINARY, self.base, "--progress", "--scan-profile", profile],
                                     capture_output=True, timeout=10)
             self.assertEqual(2, result.returncode)
+            failure = json.loads(result.stderr.splitlines()[-2])["error"]
+            self.assertEqual("scan.profile_invalid", failure["code"])
+            self.assertTrue(failure["remedy"])
 
     def test_live_output_aliases_are_rejected_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,6 +12,9 @@
       "macos": "Helpers/site-audit",
       "windows": "site-audit.exe"
     },
+    "scan_profile_schema": {
+      "macos": "Resources/scan-profile-schema.json"
+    },
     "accessibility_rules": {
       "macos": "Resources/axe.min.js",
       "windows": "axe.min.js"

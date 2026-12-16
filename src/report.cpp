@@ -2160,9 +2160,35 @@ document.addEventListener('DOMContentLoaded',()=>{
     }
     out << R"HTML(</section></main>
 <script nonce=")HTML" << nonce << R"HTML(">
-if(window.chrome?.webview)for(const button of document.querySelectorAll('button[data-retest]')){
-    button.hidden=false;
-    button.addEventListener('click',()=>window.chrome.webview.postMessage(button.dataset.retest));
+const reportHost=window.chrome?.webview??window.webkit?.messageHandlers;
+if(reportHost?.postMessage){
+    for(const button of document.querySelectorAll('button[data-retest]')){
+        button.hidden=false;
+        button.addEventListener('click',event=>{
+            if(event.isTrusted)reportHost.postMessage('retest:'+button.dataset.retest)
+        });
+    }
+}
+if(reportHost?.prepareRetest){
+    const target=document.querySelector('main > header code')?.textContent;
+    let origin;
+    try{origin=new URL(target).origin}catch{}
+    for(const row of document.querySelectorAll('#findings > details[data-rule]')){
+        const code=row.dataset.rule;
+        if(!origin||!/^(performance|browser|page|a11y|html|forms|layout|copy|css|dom|i18n|headers|http)[.]/.test(code))continue;
+        if(/^(performance[.]asset_|performance[.]repeat_regression|browser[.]first_click|browser[.]search_)/.test(code))continue;
+        const urls=[...row.querySelectorAll('.affected a')].map(link=>link.href);
+        if(!urls.length||urls.length>20||urls.some(url=>new URL(url).origin!==origin))continue;
+        const actions=row.querySelector('.finding-actions');
+        if(!actions)continue;
+        const button=document.createElement('button');
+        button.type='button';
+        button.textContent='Retest finding';
+        button.addEventListener('click',event=>{
+            if(event.isTrusted)reportHost.prepareRetest.postMessage([code,...urls])
+        });
+        actions.prepend(button);
+    }
 }
 for(const link of document.querySelectorAll('.share-card a')){
    const img=[...document.querySelectorAll('.asset-link img')].find(i=>i.parentElement.querySelector('a')?.href===link.href);

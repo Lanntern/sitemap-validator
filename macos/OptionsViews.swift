@@ -38,7 +38,7 @@ struct AuditOptionsView: View {
                     Stepper("Browser workers: \(options.browserWorkers ?? 1)", value: Binding(
                         get: { options.browserWorkers ?? 1 },
                         set: { options.browserWorkers = $0 == 1 ? nil : $0 }
-                    ), in: 1...4)
+                    ), in: ScanProfileLimits.range("browser_jobs", 1...4))
                     .help("Uses one worker in Low Power Mode or under thermal pressure.")
                 }
                 Toggle("Strict page audit", isOn: Binding(
@@ -51,7 +51,7 @@ struct AuditOptionsView: View {
                         get: { options.qualityPages ?? 3 },
                         set: { options.qualityPages = $0 == 3 ? nil : $0 }
                     )
-                    Stepper("Browser pages: \(pages.wrappedValue)", value: pages, in: 1...20)
+                    Stepper("Browser pages: \(pages.wrappedValue)", value: pages, in: ScanProfileLimits.range("quality_pages", 1...20))
                     Toggle("Test optimizations on the first page", isOn: Binding(
                         get: { options.experiments == true },
                         set: { options.experiments = $0 ? true : nil }
@@ -73,7 +73,7 @@ struct AuditOptionsView: View {
                             get: { max(3, options.qualityRepeats ?? 3) },
                             set: { options.qualityRepeats = $0 }
                         )) {
-                            ForEach(3...9, id: \.self) { Text(String($0)).tag($0) }
+                            ForEach(ScanProfileLimits.range("repeat", 3...9), id: \.self) { Text(String($0)).tag($0) }
                         }
                     }
                     Picker("Date format", selection: Binding(
@@ -125,7 +125,7 @@ struct AuditOptionsView: View {
                         let count = max(1, min(20, options.pageSpeedPages ?? 1))
                         Stepper("Page limit: \(count)", value: Binding(
                             get: { count }, set: { options.pageSpeedPages = $0 }
-                        ), in: 1...20)
+                        ), in: ScanProfileLimits.range("pagespeed_pages", 1...20))
                         let requests = count * (mode == "both" ? 2 : 1)
                         Text("Sends public URLs to Google. API request limit per scan: \(requests). Add a key in Settings → General for frequent scans.")
                             .font(.callout).foregroundStyle(.secondary)
@@ -151,13 +151,13 @@ struct AuditOptionsView: View {
                     Toggle("Check media URLs from sitemaps", isOn: $options.checkMedia)
                     Toggle("Compare internal links with the sitemap", isOn: $options.followLinks)
                     if options.followLinks {
-                        Stepper(value: $options.crawlBudget, in: 1...250_000) {
+                        Stepper(value: $options.crawlBudget, in: ScanProfileLimits.range("crawl", 1...250_000)) {
                             LabeledContent("Crawl limit", value: options.crawlBudget.formatted())
                         }
                     }
                     Toggle("Limit page checks", isOn: $options.limitPages)
                     if options.limitPages {
-                        Stepper(value: $options.pageBudget, in: 1...250_000) {
+                        Stepper(value: $options.pageBudget, in: ScanProfileLimits.range("max_pages", 1...250_000)) {
                             LabeledContent("Page limit", value: options.pageBudget.formatted())
                         }
                     }
@@ -178,7 +178,7 @@ struct AuditOptionsView: View {
                     if options.liveSearchConsole == true {
                         TextField("Search Console property", text: value($options.searchConsoleProperty))
                         Stepper(value: Binding(get: { options.inspectURLs ?? 0 }, set: { options.inspectURLs = $0 }),
-                                in: 0...200) {
+                                in: ScanProfileLimits.range("gsc_inspect", 0...200)) {
                             LabeledContent("URL inspections", value: (options.inspectURLs ?? 0).formatted())
                         }
                     } else {

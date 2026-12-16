@@ -41,8 +41,8 @@ struct MacSmoke {
         try check((try robots.scanProfile()["kind"] as? String) == "robots",
                   "Mode-specific options must not leak")
 
-        let legacy = try JSONEncoder().encode(remote)
-        try check(try decodePreference(ScanOptions.self, from: legacy) == remote, "Legacy scan preferences were lost")
+        let legacyPreferences = try JSONEncoder().encode(remote)
+        try check(try decodePreference(ScanOptions.self, from: legacyPreferences) == remote, "Legacy scan preferences were lost")
         let current = try encodePreference(remote)
         try check(try decodePreference(ScanOptions.self, from: current) == remote, "Scan preferences did not round-trip")
 
