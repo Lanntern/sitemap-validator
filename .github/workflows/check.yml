@@ -40,6 +40,7 @@ jobs:
     outputs:
       mac_app: ${{ steps.scope.outputs.mac_app }}
       windows_app: ${{ steps.scope.outputs.windows_app }}
+      windows_package: ${{ steps.scope.outputs.windows_package }}
       updater: ${{ steps.scope.outputs.updater }}
       skip_linux: ${{ steps.scope.outputs.skip_linux }}
       skip_windows: ${{ steps.scope.outputs.skip_windows }}
@@ -54,6 +55,10 @@ jobs:
           echo 'windows_app=true' >> "$GITHUB_OUTPUT"
           echo 'skip_linux=false' >> "$GITHUB_OUTPUT"
           echo 'skip_windows=false' >> "$GITHUB_OUTPUT"
+          windows_package_paths='any(.[]; . == "CMakeLists.txt" or . == "vcpkg.json" or . == "macos/VERSION" or
+            . == "macos/fetch-axe.py" or startswith(".github/workflows/") or
+            test("^desktop/(app[.]cpp|launcher[.]cpp|update[^/]*|release[.]py|delta[.]py|installer[.]iss|prepare-winui[.]ps1|windows_shell[.](cpp|hpp)|[^/]+[.](manifest|rc|ico))$") or
+            test("^tests/test_windows_(update[.]py|installer[.]ps1)$"))'
           windows_unaffected='all(.[]; (startswith("macos/") and . != "macos/VERSION" and
             . != "macos/fetch-axe.py") or . == "README.md" or . == "desktop/invariants.md")'
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -68,6 +73,9 @@ jobs:
               flatten(1) | select(length == $count and length > 0) |
               [.[] | .filename, (.previous_filename // .filename)] | unique
             ' <<< "$pages") || exit 0
+            if jq -e "$windows_package_paths | not" <<< "$paths" >/dev/null; then
+              echo 'windows_package=false' >> "$GITHUB_OUTPUT"
+            fi
             if jq -e "$windows_unaffected" <<< "$paths" >/dev/null; then
               echo 'windows_app=false' >> "$GITHUB_OUTPUT"
             fi
@@ -97,7 +105,12 @@ jobs:
           if jq -e "$windows_unaffected" <<< "$paths" >/dev/null; then
             echo 'skip_windows=true' >> "$GITHUB_OUTPUT"
           fi
-          # Trust only completed jobs from this repository's PR workflow for the same source tree.
+          windows_package=true
+          if jq -e "$windows_package_paths | not" <<< "$paths" >/dev/null; then
+            windows_package=false
+            echo 'windows_package=false' >> "$GITHUB_OUTPUT"
+          fi
+          # Each job can be reused independently when the PR and merge have the same tree.
           jq -e 'all(.[]; . != ".github/workflows/check.yml" and . != ".github/workflows/windows.yml")' <<< "$paths" >/dev/null || exit 0
           prs=$(gh api --paginate --slurp "$api/commits/$after/pulls?per_page=100") || exit 0
           head=$(jq -er --arg after "$after" --arg repo "$GITHUB_REPOSITORY" '
@@ -108,15 +121,15 @@ jobs:
           merged_tree=$(gh api "$api/git/commits/$after" --jq .tree.sha) || exit 0
           head_tree=$(gh api "$api/git/commits/$head" --jq .tree.sha) || exit 0
           [[ -n "$merged_tree" && "$merged_tree" == "$head_tree" ]] || exit 0
-          runs=$(gh api "$api/actions/workflows/check.yml/runs?event=pull_request&status=success&head_sha=$head&per_page=10") || exit 0
+          runs=$(gh api "$api/actions/workflows/check.yml/runs?event=pull_request&head_sha=$head&per_page=10") || exit 0
           ids=$(jq -r --arg head "$head" --arg repo "$GITHUB_REPOSITORY" '
             .workflow_runs[] | select(.head_sha == $head and .event == "pull_request" and
-              .head_repository.full_name == $repo and .conclusion == "success") |
+              .head_repository.full_name == $repo) |
             .id | select(type == "number")
           ' <<< "$runs") || exit 0
           for run in $ids; do
             jobs=$(gh api "$api/actions/runs/$run/jobs?filter=latest&per_page=30") || continue
-            checks=$(jq -er --arg head "$head" '
+            checks=$(jq -er --arg head "$head" --argjson package "$windows_package" '
               def passed($name; $steps):
                 any(.jobs[];
                   (.steps | map(select(.conclusion == "success") | .name)) as $passed |
@@ -124,15 +137,15 @@ jobs:
                   all($steps[]; . as $step | $passed | index($step) != null));
               [
                 if passed("linux"; ["Build and test (optimized)"]) then "skip_linux=true" else empty end,
-                if passed("windows / native"; ["Test native build and window",
-                    "Test signed Windows package and rollback", "Build and verify the all-users installer"])
+                if passed("windows / native"; ["Test native build and window"] +
+                    (if $package then ["Test signed Windows package and rollback", "Build and verify the all-users installer"]
+                     else [] end))
                   then "skip_windows=true" else empty end
               ] | select(length > 0) | .[]
             ' <<< "$jobs") || continue
             printf '%s\n' "$checks" >> "$GITHUB_OUTPUT"
-            echo "Reusing checks from successful PR run $run for the identical source tree:"
+            echo "Reusing completed jobs from PR run $run for the identical source tree:"
             printf '%s\n' "$checks"
-            break
           done
 
   linux:
@@ -171,6 +184,8 @@ jobs:
           EXPECTED_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash -n .github/scripts/publish_release.sh
+          python3 .github/scripts/test_update_feeds.py
           if git ls-files --error-unmatch macos/fetch-axe.py >/dev/null 2>&1; then
             python3 macos/fetch-axe.py "$RUNNER_TEMP/site-audit-axe"
             export SITE_AUDIT_AXE_PATH="$RUNNER_TEMP/site-audit-axe/axe.min.js"
@@ -233,3 +248,5 @@ jobs:
        (github.event_name == 'push' && needs.scope.outputs.skip_windows != 'true') ||
        (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'full')))
     uses: ./.github/workflows/windows.yml
+    with:
+      package: ${{ needs.scope.outputs.windows_package != 'false' }}

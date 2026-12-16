@@ -109,8 +109,14 @@ if(BUILD_TESTING)
         add_executable(desktop-backend desktop/backend_test.cpp)
         target_link_libraries(desktop-backend PRIVATE desktop_support)
         add_test(NAME desktop-backend COMMAND desktop-backend)
-        add_test(NAME desktop-smoke COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_windows.py $<TARGET_FILE:site-audit-desktop>)
+        add_test(NAME desktop-smoke COMMAND ${CMAKE_COMMAND} -E env --unset=SITE_AUDIT_TEST_WINUI
+            ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_windows.py $<TARGET_FILE:site-audit-desktop>)
+        set_tests_properties(desktop-smoke PROPERTIES RESOURCE_LOCK desktop_window)
         set_tests_properties(audit-integration desktop-smoke PROPERTIES TIMEOUT 210)
+        if(SITE_AUDIT_WINUI AND SITE_AUDIT_UI_SMOKE)
+            add_test(NAME desktop-winui COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_windows.py $<TARGET_FILE:site-audit-desktop> --winui-only)
+            set_tests_properties(desktop-winui PROPERTIES TIMEOUT 150 RESOURCE_LOCK desktop_window)
+        endif()
     endif()
 endif()

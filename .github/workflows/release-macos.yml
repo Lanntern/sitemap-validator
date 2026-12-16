@@ -4,6 +4,19 @@ on:
   push:
     branches: [release/macos]
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Platforms in this release
+        type: choice
+        options: [both, windows, macos]
+        default: both
+      prepare_only:
+        description: Build and verify packages without publishing
+        type: boolean
+        default: false
+      candidate_run:
+        description: Successful candidate run ID for this exact release commit
+        type: string
 
 permissions:
   contents: read
@@ -13,12 +26,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  package:
+  plan:
     if: github.ref == 'refs/heads/release/macos'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      platform: ${{ steps.plan.outputs.platform }}
+      version: ${{ steps.plan.outputs.version }}
+      artifact_run: ${{ steps.plan.outputs.artifact_run }}
+    steps:
+      - name: Match the repository Git object format
+        run: |
+          if [ "${#GITHUB_SHA}" -eq 64 ]; then
+            echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate release plan and artifact source
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform || 'both' }}
+          CANDIDATE_RUN: ${{ inputs.candidate_run }}
+          PREPARE_ONLY: ${{ inputs.prepare_only || false }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          version=$(cat macos/VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          case "$PLATFORM" in both|windows|macos) ;; *) exit 1 ;; esac
+          python3 .github/scripts/update_feeds.py preflight "$PLATFORM" "$version"
+          if [[ -n "$CANDIDATE_RUN" ]]; then
+            [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$PREPARE_ONLY" != true ]]
+            metadata=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN")
+            workflow=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release-macos.yml" --jq .id)
+            jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson workflow "$workflow" '
+              .workflow_id == $workflow and .head_branch == "release/macos" and .head_sha == $sha and
+              .head_repository.full_name == $repo and .event == "workflow_dispatch" and .conclusion == "success"
+            ' <<< "$metadata" >/dev/null
+            jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CANDIDATE_RUN/jobs?filter=latest")
+            jq -e --arg platform "$PLATFORM" '
+              ($platform == "windows" or any(.jobs[]; .name == "package" and .conclusion == "success")) and
+              ($platform == "macos" or any(.jobs[]; .name == "windows / native" and .conclusion == "success"))
+            ' <<< "$jobs" >/dev/null
+          fi
+          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "artifact_run=${CANDIDATE_RUN:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: plan
+    if: inputs.candidate_run == '' && needs.plan.outputs.platform != 'windows'
     runs-on: macos-15
     timeout-minutes: 15
-    outputs:
-      version: ${{ steps.version.outputs.value }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
       SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
@@ -31,12 +93,6 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Read version
-        id: version
-        run: |
-          version=$(cat macos/VERSION)
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "value=$version" >> "$GITHUB_OUTPUT"
       - name: Prepare native build
         run: brew install pkgconf curl expat jsoncpp zlib openssl@3
       - name: Fetch and verify Sparkle
@@ -50,10 +106,10 @@ jobs:
           framework=$(find "$RUNNER_TEMP/sparkle" -type d -name Sparkle.framework -print -quit)
           test -d "$framework"
           echo "SITE_AUDIT_SPARKLE_FRAMEWORK=$framework" >> "$GITHUB_ENV"
-          echo "SITE_AUDIT_SPARKLE_FEED=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/appcast-arm64.xml" >> "$GITHUB_ENV"
+          echo "SITE_AUDIT_SPARKLE_FEED=https://raw.githubusercontent.com/$GITHUB_REPOSITORY/update-feeds/appcast-arm64.xml" >> "$GITHUB_ENV"
       - name: Package and smoke test
         env:
-          SITE_AUDIT_MAC_VERSION: ${{ steps.version.outputs.value }}
+          SITE_AUDIT_MAC_VERSION: ${{ needs.plan.outputs.version }}
           SITE_AUDIT_MAC_SMOKE: '1'
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -86,14 +142,20 @@ jobs:
           compression-level: 0
 
   windows:
-    if: github.ref == 'refs/heads/release/macos'
+    needs: plan
+    if: inputs.candidate_run == '' && needs.plan.outputs.platform != 'macos'
     uses: ./.github/workflows/windows.yml
   publish:
-    needs: [package, windows]
+    needs: [plan, package, windows]
+    if: >-
+      ${{ !cancelled() && !inputs.prepare_only && needs.plan.result == 'success' &&
+      (inputs.candidate_run != '' || ((needs.plan.outputs.platform == 'windows' || needs.package.result == 'success') &&
+      (needs.plan.outputs.platform == 'macos' || needs.windows.result == 'success'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: read
     steps:
       - name: Match the repository Git object format
         run: |
@@ -104,47 +166,31 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        if: needs.plan.outputs.platform != 'windows'
         with:
           name: macos-package
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.artifact_run }}
           path: dist
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        if: needs.plan.outputs.platform != 'macos'
         with:
           name: site-audit-windows-x64
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.artifact_run }}
           path: windows
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        if: needs.plan.outputs.platform != 'macos'
         with:
           name: site-audit-windows-installer
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.plan.outputs.artifact_run }}
           path: dist
       - name: Sign, checksum, and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.package.outputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PLATFORM: ${{ needs.plan.outputs.platform }}
           SITE_AUDIT_SPARKLE_PUBLIC_KEY: ${{ vars.SITE_AUDIT_SPARKLE_PUBLIC_KEY }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: |
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          tag="v$VERSION"
-          archive=dist/Site-Audit-macOS-arm64.zip
-          test -n "$SPARKLE_PRIVATE_KEY" || { echo "The Sparkle signing secret is missing." >&2; exit 1; }
-          shopt -s nullglob
-          patches=(dist/Site-Audit-arm64-*.delta)
-          python3 macos/release.py appcast "$archive" dist/appcast-arm64.xml "$VERSION" "${patches[@]}"
-          previous_windows=()
-          for previous in $(gh release list --exclude-drafts --exclude-pre-releases --limit 4 --json tagName --jq '.[].tagName'); do
-            [[ "$previous" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
-            folder="$RUNNER_TEMP/windows-delta/$previous"
-            mkdir -p "$folder"
-            if gh release download "$previous" --pattern Site-Audit-Windows-x64.zip --dir "$folder"; then
-              previous_windows+=("$folder/Site-Audit-Windows-x64.zip")
-            fi
-          done
-          python3 desktop/release.py "${previous_windows[@]}"
-          (cd dist && sha256sum * > SHA256SUMS)
-          assets=(dist/*)
-          if gh release view "$tag" --json isDraft --jq '.isDraft' >/dev/null 2>&1; then
-            echo "Release $tag already exists. Inspect it before publishing again." >&2
-            exit 1
-          fi
-          gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --draft \
-            --title "Site Audit $VERSION" --notes-file macos/ReleaseNotes.md
-          gh release edit "$tag" --draft=false --latest
+        run: bash .github/scripts/publish_release.sh
