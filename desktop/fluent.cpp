@@ -258,7 +258,8 @@ struct Workspace {
         display(L"SettingsHost",show);
         get<c::ListView>(L"History").IsEnabled(!running);
         button(L"New").IsEnabled(!running);
-        button(show?L"CloseSettings":L"OpenSettings").Focus(x::FocusState::Programmatic);
+        const auto previous=show?L"CloseSettings":get<c::Grid>(L"Side").Visibility()==shown?L"OpenSettings":L"Menu";
+        button(previous).Focus(x::FocusState::Programmatic);
     }
     void openSettings() {
         const auto config=profiles::settings(engine.storage());
@@ -1577,10 +1578,17 @@ struct Workspace {
                     throw std::runtime_error("Integrated title bar is missing");
                 if (get<c::Grid>(L"ReportHost").Visibility()!=shown)
                     throw std::runtime_error("Report surface is missing");
+                if (!get<c::TextBlock>(L"ReportStatus").Text().empty() || !get<c::TextBlock>(L"Notice").Text().empty())
+                    throw std::runtime_error("Report loading remained visible after navigation");
+                resizeSidebar(312);
+                if (get<c::Grid>(L"Side").Width()!=std::clamp(root.ActualWidth()-400,184.0,312.0))
+                    throw std::runtime_error("History sidebar did not resize");
                 trace("testing settings and baseline selection");
                 smokeStep=1;
                 window.AppWindow().Resize({730,680});
                 openSettings();
+                if (to_string(get<c::TextBlock>(L"AppVersion").Text())!="Version " SITE_AUDIT_VERSION)
+                    throw std::runtime_error("Settings does not show the running version");
                 combo(L"Theme").SelectedIndex(2);
                 get<c::NumberBox>(L"DefaultMaxPages").Value(77);
                 saveSettings();

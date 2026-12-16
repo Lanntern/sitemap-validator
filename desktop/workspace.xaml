@@ -90,8 +90,18 @@
               <ComboBox x:Name="Frequency" SelectedIndex="0" MinWidth="118" AutomationProperties.Name="Schedule">
                 <ComboBoxItem Content="Schedule off"/><ComboBoxItem Content="Daily"/><ComboBoxItem Content="Weekly"/>
               </ComboBox>
-              <Button x:Name="EditScanOptions" Content="Scan options" Style="{ThemeResource SubtleButtonStyle}"/>
-              <Button x:Name="Save" Content="Save site" Style="{ThemeResource SubtleButtonStyle}"/>
+              <Button x:Name="EditScanOptions" AutomationProperties.Name="Scan options" Style="{ThemeResource SubtleButtonStyle}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <FontIcon Glyph="&#xE9E9;" FontSize="14"/>
+                  <TextBlock Text="Scan options"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="Save" AutomationProperties.Name="Save site" Style="{ThemeResource SubtleButtonStyle}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <FontIcon Glyph="&#xE74E;" FontSize="14"/>
+                  <TextBlock Text="Save site"/>
+                </StackPanel>
+              </Button>
               <Button x:Name="RemoveSavedSite" ToolTipService.ToolTip="Remove saved site"
                       AutomationProperties.Name="Remove saved site" Style="{ThemeResource SubtleButtonStyle}">
                 <FontIcon Glyph="&#xE74D;" FontSize="14"/>

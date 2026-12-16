@@ -134,6 +134,13 @@ def test_update(build, test_launcher, work, feed):
     managed = work / "all-users"
     shutil.copytree(build,managed)
     shutil.copyfile(test_launcher,managed / "Site Audit.exe")
+    runtime = managed / "Runtime"
+    runtime.mkdir()
+    for path in managed.iterdir():
+        if path.is_file() and path.name != "Site Audit.exe":
+            filename = {"site-audit.exe": "Site Audit CLI.exe",
+                        "site-audit-desktop.exe": "Site Audit Desktop.exe"}.get(path.name,path.name)
+            path.rename(runtime / filename)
     (managed / "installed-mode.txt").touch()
     managed_data = work / "managed-data"
     managed_data.mkdir()
@@ -150,9 +157,9 @@ def test_update(build, test_launcher, work, feed):
     # A Windows-only release may be newer than the combined GitHub release.
     feed.latest = "unavailable"
     subprocess.run([managed / "Site Audit.exe","--check-updates"],env=env,timeout=20,check=True)
-    assert ("channel", "/windows-x64.channel") in feed.requests
+    assert feed.requests[before:] == [("channel", "/windows-x64.channel")], "Renamed installed files should be reused"
     staged = managed_data / "installed-updates" / "v0.0.1"
-    assert (staged / "resources.pri").read_bytes() == (managed / "resources.pri").read_bytes()
+    assert (staged / "resources.pri").read_bytes() == (runtime / "resources.pri").read_bytes()
     assert not os.path.samefile(staged / "resources.pri",managed / "resources.pri")
     assert not (managed / "updates").exists()
 

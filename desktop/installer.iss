@@ -43,6 +43,7 @@ Name: "{autoprograms}\Site Audit"; Filename: "{app}\Site Audit.exe"; WorkingDir:
 Name: "{autodesktop}\Site Audit"; Filename: "{app}\Site Audit.exe"; WorkingDir: "{app}"; AppUserModelID: "Lanntern.SiteAudit"; Tasks: desktopicon
 
 [Registry]
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\Site Audit.exe"; ValueType: string; ValueData: "{app}\Site Audit.exe"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Lanntern\Site Audit"; ValueType: string; ValueName: "InstallDirectory"; ValueData: "{app}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\site-audit"; ValueType: string; ValueData: "URL:Site Audit"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\site-audit"; ValueType: string; ValueName: "URL Protocol"

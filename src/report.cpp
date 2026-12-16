@@ -2210,7 +2210,7 @@ if(reportHost?.prepareRetest){
 }
 for(const link of document.querySelectorAll('.share-card a')){
    const img=[...document.querySelectorAll('.asset-link img')].find(i=>i.parentElement.querySelector('a')?.href===link.href);
-   if(img){const clone=img.cloneNode();clone.removeAttribute('width');clone.removeAttribute('height');link.replaceChildren(clone);clone.alt='Social preview'}
+   if(img){const clone=img.cloneNode();clone.removeAttribute('width');clone.removeAttribute('height');clone.alt='Social preview';link.before(clone);link.textContent='Source image'}
 }
 const traffic=document.getElementById('traffic');
 if(traffic)traffic.oninput=()=>{
