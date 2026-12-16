@@ -126,7 +126,10 @@ struct Workspace {
     winrt::Windows::Foundation::IAsyncOperation<winrt::Windows::Foundation::Uri> droppedUri{nullptr};
     std::future<bool> updateCheck;
     std::stop_source updateCancel;
-    bool updateReady=false;
+    bool updateReady=false,interactiveUpdate=false;
+    const bool manageUpdates=!GetEnvironmentVariableW(L"SITE_AUDIT_LAUNCHER_MANAGES_UPDATES",nullptr,0) &&
+        !GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0);
+    std::chrono::steady_clock::time_point nextUpdate=std::chrono::steady_clock::now()+15s;
     c::WebView2 browser{nullptr};
     winrt::Windows::Foundation::IAsyncAction initializing{nullptr};
     fs::path reportDirectory, webRuntimeDirectory;
@@ -1414,25 +1417,41 @@ struct Workspace {
         display(L"CancelUpdate",cancellable);
         button(L"ReleasePage").IsEnabled(!active);
     }
-    void checkForUpdates() {
-        if (updateCheck.valid() || updateReady) return;
+    void checkForUpdates(bool interactive=true) {
+        if (updateReady) return;
+        if (!interactive && updateCheck.valid()) return;
+        if (interactive) {
+            interactiveUpdate=true;
+            updateStatus(L"Checking for updates and downloading signed changes…",true,true);
+        }
+        if (updateCheck.valid()) return;
         try {
             updateCancel=std::stop_source{};
             updateCheck=engine.checkForUpdates(updateCancel.get_token());
-            updateStatus(L"Checking for updates and downloading signed changes…",true,true);
         } catch (const std::exception& e) {
-            updateStatus(label(e.what()));
+            if (interactive) updateStatus(label(e.what()));
         }
     }
     void advanceUpdate() {
+        if (manageUpdates && std::chrono::steady_clock::now()>=nextUpdate) {
+            nextUpdate=std::chrono::steady_clock::now()+6h;
+            const auto settings=profiles::settings(engine.storage());
+            if (settings["desktop"].get("automatic_updates",true).asBool() &&
+                !fs::exists(engine.installLocation()/"disable-updates")) checkForUpdates(false);
+        }
         if (updateCheck.valid() && updateCheck.wait_for(0ms)==std::future_status::ready) {
             try {
-                updateReady=updateCheck.get() && !updateCancel.stop_requested();
-                if (!updateReady)
-                    updateStatus(updateCancel.stop_requested()?L"Update check cancelled.":L"Site Audit is up to date.");
+                const auto staged=updateCheck.get();
+                if (interactiveUpdate) {
+                    updateReady=staged && !updateCancel.stop_requested();
+                    if (!updateReady)
+                        updateStatus(updateCancel.stop_requested()?L"Update check cancelled.":L"Site Audit is up to date.");
+                }
             } catch (const std::exception& e) {
-                updateStatus(updateCancel.stop_requested()?hstring(L"Update check cancelled."):label(e.what()));
+                if (interactiveUpdate)
+                    updateStatus(updateCancel.stop_requested()?hstring(L"Update check cancelled."):label(e.what()));
             }
+            interactiveUpdate=false;
         }
         if (!updateReady) return;
         if (engine.busy() || reportFile.valid() || trendSamples.valid() || dialog) {

@@ -18,7 +18,7 @@ endif
 .DEFAULT_GOAL := all
 PREFIX ?= /usr/local
 
-.PHONY: all clean install test
+.PHONY: all clean install test test-report
 all: $(BUILD_DIR)/site-audit
 $(BUILD_DIR)/site-audit: $(OBJECTS)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
@@ -31,6 +31,12 @@ test: all $(BUILD_DIR)/desktop-invariants $(BUILD_DIR)/text-ops-test
 	$(BUILD_DIR)/text-ops-test
 	$(BUILD_DIR)/desktop-invariants
 	SITE_AUDIT_BINARY="$(abspath $(BUILD_DIR)/site-audit)" python3 tests/test_audit.py
+
+test-report: all
+	SITE_AUDIT_BINARY="$(abspath $(BUILD_DIR)/site-audit)" python3 tests/test_audit.py \
+		AuditTest.test_render_saved_report_offline \
+		AuditTest.test_report_summarizes_console_messages_and_rounds_timings \
+		AuditTest.test_clean_report_has_no_empty_findings_filters
 
 $(BUILD_DIR)/text-ops-test: tests/text_ops.cpp src/text_ops.hpp
 	@mkdir -p "$(BUILD_DIR)"

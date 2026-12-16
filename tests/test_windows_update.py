@@ -1,4 +1,5 @@
 """Verify the ZIP, signed staged activation, and rollback through the launcher."""
+import base64
 import hashlib
 import json
 import os
@@ -29,6 +30,13 @@ class UpdateFeed(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/windows-x64.channel" and getattr(self.server, "channel", None):
+            self.server.requests.append(("channel", self.path))
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(self.server.channel)))
+            self.end_headers()
+            self.wfile.write(self.server.channel)
+            return
         route, name = self.path.rsplit("/", 1)
         version = self.server.latest if route == "/latest/download" else route.removeprefix("/download/v")
         if version not in self.server.packages or Path(name).name != name or not name:
@@ -137,7 +145,12 @@ def test_update(build, test_launcher, work, feed):
     close_window()
     assert managed_process.wait(timeout=10) == 0
     assert len(feed.requests) == before
+    feed.channel = (base64.b64encode((output / "windows-x64.txt.sig").read_bytes()) + b"\n"
+                    + (output / "windows-x64.txt").read_bytes())
+    # A Windows-only release may be newer than the combined GitHub release.
+    feed.latest = "unavailable"
     subprocess.run([managed / "Site Audit.exe","--check-updates"],env=env,timeout=20,check=True)
+    assert ("channel", "/windows-x64.channel") in feed.requests
     staged = managed_data / "installed-updates" / "v0.0.1"
     assert (staged / "resources.pri").read_bytes() == (managed / "resources.pri").read_bytes()
     assert not os.path.samefile(staged / "resources.pri",managed / "resources.pri")

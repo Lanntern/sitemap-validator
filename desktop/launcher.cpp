@@ -57,6 +57,7 @@ void update_message(const wchar_t* message,UINT flags=MB_ICONINFORMATION) {
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int) {
     try {
+        SetEnvironmentVariableW(L"SITE_AUDIT_LAUNCHER_MANAGES_UPDATES",L"1");
         if (sodium_init()<0) return 1;
         wchar_t path[32768];
         auto size=GetModuleFileNameW(nullptr,path,32768);

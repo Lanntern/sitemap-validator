@@ -11,18 +11,20 @@ namespace fs=std::filesystem;
 inline constexpr auto maximum=maximum_bytes;
 inline constexpr auto root="https://github.com/Lanntern/sitemap-validator/releases/";
 inline constexpr auto feed="windows-x64.txt";
+inline constexpr auto stable_feed="windows-x64.channel";
+inline constexpr auto feed_root="https://raw.githubusercontent.com/Lanntern/sitemap-validator/update-feeds/";
 
 inline size_t receive(char* data,size_t size,size_t n,void* context) noexcept {
     auto& out=*static_cast<string*>(context);
     if (!size || n>(maximum-out.size())/size) return 0;
     try { out.append(data,size*n); return size*n; } catch (...) { return 0; }
 }
-inline string download(const string& path,std::stop_token cancel={}) {
+inline string download(const string& path,std::stop_token cancel={},bool allow_missing=false) {
     if (cancel.stop_requested()) throw std::runtime_error("Update check cancelled.");
     string result;
     std::unique_ptr<CURL,decltype(&curl_easy_cleanup)> curl(curl_easy_init(),curl_easy_cleanup);
     auto h=curl.get();
-    string address=root+path;
+    string address=(path==stable_feed?feed_root:root)+path;
 #ifdef SITE_AUDIT_UPDATE_TEST
     char port[8]{};
     auto length=GetEnvironmentVariableA("SITE_AUDIT_UPDATE_TEST_PORT",port,sizeof port);
@@ -43,8 +45,12 @@ inline string download(const string& path,std::stop_token cancel={}) {
         curl_easy_setopt(h,CURLOPT_XFERINFOFUNCTION,+[](void* context,curl_off_t,curl_off_t,curl_off_t,curl_off_t) -> int {
             return static_cast<std::stop_token*>(context)->stop_requested()?1:0;
         }) || curl_easy_setopt(h,CURLOPT_XFERINFODATA,&cancel) ||
-        curl_easy_setopt(h,CURLOPT_WRITEFUNCTION,receive) || curl_easy_setopt(h,CURLOPT_WRITEDATA,&result) ||
-        curl_easy_perform(h)!=CURLE_OK) throw std::runtime_error("Update download failed");
+        curl_easy_setopt(h,CURLOPT_WRITEFUNCTION,receive) || curl_easy_setopt(h,CURLOPT_WRITEDATA,&result)) throw std::runtime_error("Cannot configure the update download");
+    const auto status=curl_easy_perform(h);
+    long response=0;
+    curl_easy_getinfo(h,CURLINFO_RESPONSE_CODE,&response);
+    if (allow_missing && response==404) return {};
+    if (status!=CURLE_OK) throw std::runtime_error("Update download failed");
     return result;
 }
 inline void save(const fs::path& path,const string& data) {
@@ -69,8 +75,21 @@ inline bool stage(const fs::path& base,const fs::path& active,const std::array<u
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     if (cancel.stop_requested()) return false;
-    auto manifest=download(string("latest/download/")+feed,cancel);
-    auto signature=download(string("latest/download/")+feed+".sig",cancel);
+    auto channel=download(stable_feed,cancel,true);
+    string manifest,signature;
+    if (channel.empty()) {
+        manifest=download(string("latest/download/")+feed,cancel);
+        signature=download(string("latest/download/")+feed+".sig",cancel);
+    } else {
+        const auto newline=channel.find('\n');
+        size_t decoded=0;
+        signature.resize(crypto_sign_BYTES);
+        if (newline==string::npos || channel.size()>4224 ||
+            sodium_base642bin(reinterpret_cast<unsigned char*>(signature.data()),signature.size(),
+                channel.data(),newline,nullptr,&decoded,nullptr,sodium_base64_VARIANT_ORIGINAL)!=0 ||
+            decoded!=signature.size()) throw std::runtime_error("Invalid Windows update channel");
+        manifest=channel.substr(newline+1);
+    }
     auto next=updates::verify(manifest,signature,SITE_AUDIT_KEY);
     if (next.number<=installed) return false;
     auto destination=base/("v"+next.version);
