@@ -1055,7 +1055,7 @@ document.addEventListener('DOMContentLoaded', () => {
         image.removeAttribute('src');
     }
     function show(item,thumb) {
-        if (thumb.hidden || current === item || dialog.open || !thumb.naturalWidth) return;
+        if (thumb.hidden || current === item || dialog.open) return;
         current = item;
         image.src = thumb.src;
         panel.hidden = false;
@@ -1081,18 +1081,21 @@ document.addEventListener('DOMContentLoaded', () => {
         const path=document.createElementNS(icon.namespaceURI,'path');
         path.setAttribute('d','M8 3H3v5m13-5h5v5M3 16v5h5m8 0h5v-5');
         icon.append(path);zoom.append(icon);item.append(zoom);
+        const hoverTarget=thumb.closest('.asset-link')??item;
         const unavailable=()=>{
             item.hidden=true;
-            if(current===item)hide();
+            if(current===hoverTarget)hide();
         };
         thumb.addEventListener('error',unavailable);
         if(thumb.complete&&!thumb.naturalWidth)unavailable();
-        item.addEventListener('pointerenter',event=>{if(event.pointerType!=='touch')show(item,thumb)});
-        item.addEventListener('pointerleave',()=>{if(current===item)hide()});
-        item.addEventListener('focusin',()=>show(item,thumb));
-        item.addEventListener('focusout',()=>{if(current===item)hide()});
+        hoverTarget.addEventListener('pointerenter',event=>{if(event.pointerType!=='touch')show(hoverTarget,thumb)});
+        hoverTarget.addEventListener('pointerleave',()=>{if(current===hoverTarget)hide()});
+        hoverTarget.addEventListener('focusin',()=>show(hoverTarget,thumb));
+        hoverTarget.addEventListener('focusout',event=>{
+            if(current===hoverTarget&&!hoverTarget.contains(event.relatedTarget))hide()
+        });
         const open=event=>{
-            if(!event.isTrusted||!thumb.naturalWidth)return;
+            if(!event.isTrusted||item.hidden)return;
             event.preventDefault();event.stopPropagation();hide();
             if(nativePreview){nativePreview.postMessage(thumb.src);return}
             picture.alt=thumb.alt;picture.src=thumb.src;

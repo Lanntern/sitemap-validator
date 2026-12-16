@@ -1672,10 +1672,10 @@ struct Workspace {
         backdrop.Kind(winrt::Microsoft::UI::Composition::SystemBackdrops::MicaKind::BaseAlt);
         window.SystemBackdrop(backdrop);
         trace("XAML");
-        root=x::Markup::XamlReader::Load(workspace_xaml).as<x::FrameworkElement>();
+        root=x::Markup::XamlReader::Load(to_hstring(workspace_xaml)).as<x::FrameworkElement>();
         trace("content");
-        settings=x::Markup::XamlReader::Load(settings_xaml).as<x::FrameworkElement>();
-        reportView=x::Markup::XamlReader::Load(report_xaml).as<x::FrameworkElement>();
+        settings=x::Markup::XamlReader::Load(to_hstring(settings_xaml)).as<x::FrameworkElement>();
+        reportView=x::Markup::XamlReader::Load(to_hstring(report_xaml)).as<x::FrameworkElement>();
         get<c::Grid>(L"SettingsHost").Children().Append(settings);
         get<c::Grid>(L"ReportHost").Children().Append(reportView);
         window.Content(root);
@@ -1747,8 +1747,9 @@ struct Workspace {
             using Key=winrt::Windows::System::VirtualKey;
             if (event.Key()!=Key::Left && event.Key()!=Key::Right) return;
             event.Handled(true);
-            guard([this]{
-                resizeSidebar(get<c::Grid>(L"Side").ActualWidth()+(event.Key()==Key::Left?-16:16));
+            const auto change=event.Key()==Key::Left?-16:16;
+            guard([this,change]{
+                resizeSidebar(get<c::Grid>(L"Side").ActualWidth()+change);
                 saveSidebarWidth();
             });
         });

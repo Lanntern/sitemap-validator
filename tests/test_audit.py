@@ -1094,6 +1094,7 @@ class AuditTest(unittest.TestCase):
                 if (end.getBoundingClientRect().bottom > wrap.getBoundingClientRect().bottom+1) return;
                 const item = document.querySelector('.asset-link');
                 const panel = document.querySelector('.asset-popover');
+                if (!item.querySelector('.media-zoom svg') || !item.querySelector('.media-zoom').ariaLabel) return;
                 item.dispatchEvent(new PointerEvent('pointerenter', {pointerType:'mouse'}));
                 if (!panel.offsetWidth || panel.querySelector('img').src !== item.querySelector('img').src) return;
                 item.dispatchEvent(new PointerEvent('pointerleave'));
@@ -1103,7 +1104,7 @@ class AuditTest(unittest.TestCase):
                 document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
                 if (!panel.hidden) return;
                 const row = document.querySelector('summary');
-                row.scrollIntoView({block:'center'});
+                row.scrollIntoView({block:'center',behavior:'instant'});
                 const rect = row.getBoundingClientRect();
                 const target = document.elementFromPoint(rect.right - 5, rect.top + rect.height / 2);
                 if (target.closest('summary') !== row) return;
