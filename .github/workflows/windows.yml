@@ -1,6 +1,10 @@
 name: Build Windows x64
 on:
   workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -107,13 +111,24 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "WebView2 Runtime installer: $($process.ExitCode)" }
       - name: Test native build and window
         id: native_tests
+        env:
+          SITE_AUDIT_TEST_ARTIFACTS: ${{ runner.temp }}/site-audit-smoke
         shell: pwsh
         run: |
           $env:SITE_AUDIT_CHROME = "$env:ProgramFiles/Google/Chrome/Application/chrome.exe"
           ctest --test-dir build-windows -C Release --parallel 2 --output-on-failure --no-tests=error
+      - name: Upload Windows test diagnostics
+        if: failure() && steps.native_tests.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-test-diagnostics
+          path: |
+            ${{ runner.temp }}/site-audit-smoke/
+            build-windows/Testing/Temporary/LastTest.log
+          retention-days: 7
+          if-no-files-found: warn
       - name: Stage portable Windows app
-        id: portable
-        if: ${{ !cancelled() && (success() || steps.native_tests.outcome == 'failure') }}
+        if: inputs.package
         shell: pwsh
         run: |
           cmake -S . -B build-windows -DSITE_AUDIT_UI_SMOKE=OFF
@@ -122,16 +137,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --install build-windows --config Release --prefix site-audit-windows
       - name: Bundle verified accessibility checks
-        id: accessibility
-        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        if: inputs.package
         run: python macos/fetch-axe.py site-audit-windows
       - name: Test signed Windows package and rollback
-        if: ${{ !cancelled() && steps.accessibility.outcome == 'success' }}
+        if: inputs.package
         shell: pwsh
         run: |
           $env:PATH = "$env:ProgramFiles\Git\usr\bin;$env:PATH"
           python tests/test_windows_update.py site-audit-windows build-windows/Release/desktop-test-launcher.exe
       - name: Build and verify the all-users installer
+        if: inputs.package
         shell: pwsh
         run: |
           $version = (Get-Content -Raw macos/VERSION).Trim()
@@ -143,6 +158,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & tests/test_windows_installer.ps1 (Join-Path $output 'Site-Audit-Windows-x64-Setup.exe') $version
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.package
         with:
           name: site-audit-windows-x64
           path: site-audit-windows/
@@ -150,6 +166,7 @@ jobs:
           if-no-files-found: error
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.package
         with:
           name: site-audit-windows-installer
           path: site-audit-windows-installer/Site-Audit-Windows-x64-Setup.exe

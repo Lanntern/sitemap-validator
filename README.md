@@ -188,12 +188,11 @@ A crawl checkpoint describes the current frontier. Reuse it to continue that cra
 
 ## CI
 
-- Pull requests to `main` run the optimized Linux integration suite, real Chrome and the desktop layout tests. A PR that touches only this README or `desktop/invariants.md` completes the Linux check without building. If GitHub cannot verify the changed files, the workflow runs the tests.
-- A code push to `main` runs the optimized Linux build and the Windows package build, including the native window smoke test and real Chrome. Windows caches vcpkg binary packages, and vcpkg checks their ABI before reuse.
-- Changes under `macos/` also build and test the Mac app. Use **Build and test → Run workflow** on GitHub for an individual platform package or the full Linux, Windows and macOS matrix. Manual dispatch is available once the workflow is on the default branch.
-- A merge to `main` reuses a successful optimized Linux PR result when the pushed commit and tested PR head have identical Git trees. Unverified pushes and changes to the CI workflow get a fresh Linux run. Windows builds skip macOS-only and documentation-only pushes.
-- Native HTTP batches reuse a libcurl connection cache per worker. Redirect scope, conditional request headers, and request timeouts still apply independently.
-- Starting a newer run for the same PR cancels the superseded run. For a fast local cold build, use `make -j4 BUILD_DIR=build/fast OPTIMIZE=-O0 test`. Use the default `make test` to test your regular optimized build.
+- Start report changes with `make -j4 test-report`. This builds the renderer incrementally and checks the saved report, console evidence, formatting, and empty report fixtures.
+- For a focused Windows UI check, use a configured Windows build with `SITE_AUDIT_UI_SMOKE=ON`, then build `site-audit` and `site-audit-desktop` and run `python tests/test_desktop_windows.py build-windows/Release/site-audit-desktop.exe --winui-only`. This opens the WinUI app with two local report fixtures and exercises comparison, settings, and scan cancellation.
+- Pull requests to `main` run the optimized Linux integration suite and the relevant desktop checks. Windows installer and signed rollback checks also run when packaging inputs change, on manual Windows dispatch, and for releases. A failed native Windows test uploads its CTest log and any available WinUI fixture diagnostics.
+- The main-branch workflow reuses completed Linux and Windows PR jobs independently when the tested Git tree matches the merged tree. Unverified pushes and changes to check definitions get fresh checks. Documentation-only changes can skip native builds.
+- Use **Build and test → Run workflow** on GitHub for a specific platform or the full matrix. A newer run for the same PR cancels the superseded run.
 
 ## macOS app
 

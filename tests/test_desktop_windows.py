@@ -98,7 +98,126 @@ class Fixture(BaseHTTPRequestHandler):
             pass
 
 
-def desktop_test(executable):
+def save_winui_diagnostics(temporary, pid):
+    destination = os.environ.get("SITE_AUDIT_TEST_ARTIFACTS")
+    if not destination:
+        return
+    try:
+        folder = Path(destination)
+        folder.mkdir(parents=True, exist_ok=True)
+        log = Path(temporary) / "winui.log"
+        if log.exists():
+            shutil.copyfile(log, folder / log.name)
+        env = dict(os.environ, SITE_AUDIT_SMOKE_PID=str(pid),
+                   SITE_AUDIT_SMOKE_PNG=str(folder / "winui-window.png"))
+        # Capture the fixture window while it still exists. CI owns this desktop.
+        subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", """
+            Add-Type -AssemblyName System.Drawing
+            Add-Type @'
+            using System;
+            using System.Runtime.InteropServices;
+            public static class SmokeWindow {
+                [StructLayout(LayoutKind.Sequential)]
+                public struct Rect { public int Left, Top, Right, Bottom; }
+                [DllImport("user32.dll")]
+                public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+            }
+'@
+            $app = Get-Process -Id ([int]$env:SITE_AUDIT_SMOKE_PID) -ErrorAction SilentlyContinue
+            if (!$app -or !$app.MainWindowHandle) { exit 0 }
+            $rect = New-Object SmokeWindow+Rect
+            if (![SmokeWindow]::GetWindowRect($app.MainWindowHandle, [ref]$rect)) { exit 0 }
+            $width = $rect.Right - $rect.Left
+            $height = $rect.Bottom - $rect.Top
+            if ($width -le 0 -or $height -le 0) { exit 0 }
+            $bitmap = New-Object System.Drawing.Bitmap($width, $height)
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            try {
+                $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+                $bitmap.Save($env:SITE_AUDIT_SMOKE_PNG, [System.Drawing.Imaging.ImageFormat]::Png)
+            } finally {
+                $graphics.Dispose()
+                $bitmap.Dispose()
+            }
+        """], env=env, timeout=8, check=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Could not capture WinUI diagnostics: {error}", file=sys.stderr)
+
+
+def seed_winui_reports(executable, temporary, base):
+    root = Path(temporary) / "reports"
+    for index in range(2):
+        folder = root / f"smoke-{index}"
+        folder.mkdir(parents=True)
+        report = folder / "report.json"
+        scan = subprocess.run([Path(executable).with_name("site-audit.exe"), base,
+                               "--max-pages", "1", "--diagnose", "--json", report],
+                              timeout=15, capture_output=True, text=True)
+        if scan.returncode not in (0, 1) or not report.is_file():
+            raise AssertionError(f"Could not generate the WinUI report fixture: {scan.stderr}")
+        payload = json.loads(report.read_text(encoding="utf-8"))
+        (folder / "scan.json").write_text(json.dumps({
+            "target": payload["target"], "created": f"2026-01-01T00:00:0{index}Z",
+            "started_ticks": index + 1, "findings": len(payload["findings"]),
+        }), encoding="utf-8")
+
+
+def winui_test(executable, temporary, base, *, interactions=False):
+    env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary)
+    env.pop("SITE_AUDIT_CLASSIC", None)
+    env["SITE_AUDIT_WINUI_TEST"]="1"
+    expected_title = "Site Audit report ready"
+    if interactions or os.environ.get("SITE_AUDIT_UI_SMOKE"):
+        env["SITE_AUDIT_WINUI_SMOKE_TARGET"] = base + "/slow.xml"
+        expected_title = "Site Audit interactions ready"
+    process=subprocess.Popen([executable], env=env)
+    try:
+        def ready():
+            if process.poll() is not None:
+                raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
+            if find_window(None, "Site Audit interaction test failed"):
+                raise AssertionError("WinUI interaction test failed")
+            if find_window(None, "Site Audit report viewer unavailable"):
+                raise AssertionError("WinUI could not display the shared HTML report")
+            return find_window(None, expected_title)
+        hwnd=until(ready, "WinUI did not reach " + expected_title, seconds=45)
+        log = Path(temporary) / "winui.log"
+        until(lambda: log.exists() and "site icon displayed" in log.read_text(errors="replace"),
+              "WinUI did not display the fixture's declared site icon", seconds=12)
+        post(hwnd, 0x0010, 0, 0)
+        assert process.wait(timeout=10)==0
+        profile = Path(temporary) / "report-browser"
+
+        def remove_report_profile():
+            try:
+                shutil.rmtree(profile)
+            except FileNotFoundError:
+                return not profile.exists()
+            except PermissionError:
+                return False
+            return True
+
+        until(remove_report_profile, "WebView2 did not release its test profile", seconds=25)
+    except Exception:
+        save_winui_diagnostics(temporary, process.pid)
+        raise
+    finally:
+        log = Path(temporary)/"winui.log"
+        print("WinUI stages:", log.read_text(errors="replace") if log.exists() else "no startup log")
+        if process.poll() is None:
+            hwnd = next((find_window(None, title) for title in
+                         ("Site Audit report ready", "Site Audit interaction test failed", "Site Audit")
+                         if find_window(None, title)), None)
+            if hwnd:
+                post(hwnd, 0x0010, 0, 0)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+
+def desktop_test(executable, *, winui_only=False):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
     server.slow_requested = threading.Event()
     thread = threading.Thread(target=server.serve_forever)
@@ -106,6 +225,10 @@ def desktop_test(executable):
     base = f"http://127.0.0.1:{server.server_port}"
     try:
         with tempfile.TemporaryDirectory() as temporary:
+            if winui_only:
+                seed_winui_reports(executable, temporary, base)
+                winui_test(executable, temporary, base, interactions=True)
+                return
             reports = Path(temporary) / "reports"
             env = dict(os.environ, SITE_AUDIT_DATA_DIR=temporary, SITE_AUDIT_CLASSIC="1")
             def launch(*args):
@@ -182,54 +305,7 @@ def desktop_test(executable):
                     process.kill()
                     process.wait()
             if os.environ.get("SITE_AUDIT_TEST_WINUI"):
-                env.pop("SITE_AUDIT_CLASSIC")
-                env["SITE_AUDIT_WINUI_TEST"]="1"
-                expected_title = "Site Audit report ready"
-                if os.environ.get("SITE_AUDIT_UI_SMOKE"):
-                    env["SITE_AUDIT_WINUI_SMOKE_TARGET"] = base + "/slow.xml"
-                    expected_title = "Site Audit interactions ready"
-                process=launch()
-                try:
-                    def ready():
-                        if process.poll() is not None:
-                            raise AssertionError(f"WinUI exited before render: {process.returncode:#x}")
-                        if find_window(None, "Site Audit interaction test failed"):
-                            raise AssertionError("WinUI interaction test failed")
-                        if find_window(None, "Site Audit report viewer unavailable"):
-                            raise AssertionError("WinUI could not display the shared HTML report")
-                        return find_window(None, expected_title)
-                    hwnd=until(ready, "WinUI did not reach " + expected_title, seconds=45)
-                    log = Path(temporary) / "winui.log"
-                    until(lambda: log.exists() and "site icon displayed" in log.read_text(errors="replace"),
-                          "WinUI did not display the fixture's declared site icon", seconds=12)
-                    post(hwnd, 0x0010, 0, 0)
-                    assert process.wait(timeout=10)==0
-                    profile = Path(temporary) / "report-browser"
-
-                    def remove_report_profile():
-                        try:
-                            shutil.rmtree(profile)
-                        except FileNotFoundError:
-                            return not profile.exists()
-                        except PermissionError:
-                            return False
-                        return True
-
-                    until(remove_report_profile, "WebView2 did not release its test profile", seconds=25)
-                finally:
-                    log = Path(temporary)/"winui.log"
-                    print("WinUI stages:", log.read_text(errors="replace") if log.exists() else "no startup log")
-                    if process.poll() is None:
-                        hwnd = next((find_window(None, title) for title in
-                                     ("Site Audit report ready", "Site Audit interaction test failed", "Site Audit")
-                                     if find_window(None, title)), None)
-                        if hwnd:
-                            post(hwnd, 0x0010, 0, 0)
-                        try:
-                            process.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
+                winui_test(executable, temporary, base)
     finally:
         server.shutdown()
         server.server_close()
@@ -237,4 +313,9 @@ def desktop_test(executable):
 
 
 if __name__ == "__main__":
-    desktop_test(str(Path(sys.argv[1]).resolve()))
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable", type=Path)
+    parser.add_argument("--winui-only", action="store_true", help="Run the WinUI fixture without the classic shell suite")
+    args = parser.parse_args()
+    desktop_test(str(args.executable.resolve()), winui_only=args.winui_only)
