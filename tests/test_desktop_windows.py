@@ -145,6 +145,7 @@ def save_winui_diagnostics(temporary, pid):
 
 
 def seed_winui_reports(executable, temporary, base):
+    (Path(temporary) / "settings.json").write_text(json.dumps({"sites": {}}))
     root = Path(temporary) / "reports"
     for index in range(2):
         folder = root / f"smoke-{index}"
