@@ -15,6 +15,9 @@ on:
         type: choice
         options:
           - windows
+          - windows-ui
+          - windows-installer
+          - report
           - macos
           - macos-intel
           - full
@@ -56,7 +59,8 @@ jobs:
           echo 'skip_linux=false' >> "$GITHUB_OUTPUT"
           echo 'skip_windows=false' >> "$GITHUB_OUTPUT"
           windows_package_paths='any(.[]; . == "CMakeLists.txt" or . == "vcpkg.json" or . == "macos/VERSION" or
-            . == "macos/fetch-axe.py" or startswith(".github/workflows/") or
+            . == "macos/fetch-axe.py" or startswith(".github/workflows/") or startswith("packaging/") or
+            startswith("src/report_archive.") or . == "desktop/archive.hpp" or
             test("^desktop/(app[.]cpp|launcher[.]cpp|update[^/]*|release[.]py|delta[.]py|installer[.]iss|prepare-winui[.]ps1|windows_shell[.](cpp|hpp)|[^/]+[.](manifest|rc|ico))$") or
             test("^tests/test_windows_(update[.]py|installer[.]ps1)$"))'
           windows_unaffected='all(.[]; (startswith("macos/") and . != "macos/VERSION" and
@@ -153,7 +157,7 @@ jobs:
     if: >-
       !cancelled() &&
       ((github.event_name != 'workflow_dispatch' && needs.scope.outputs.skip_linux != 'true') ||
-       (github.event_name == 'workflow_dispatch' && inputs.checks == 'full'))
+       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'full' || inputs.checks == 'report')))
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -170,7 +174,7 @@ jobs:
           persist-credentials: false
       - name: Install missing native dependencies
         run: |
-          if ! pkg-config --exists 'libcurl >= 7.85' expat zlib jsoncpp; then
+          if ! pkg-config --exists 'libcurl >= 7.85' expat zlib jsoncpp libcrypto; then
             packages=(pkg-config libcurl4-openssl-dev libexpat1-dev zlib1g-dev libjsoncpp-dev)
             sudo apt-get install -y --no-install-recommends "${packages[@]}" || {
               sudo apt-get update
@@ -184,6 +188,10 @@ jobs:
           EXPECTED_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          if [[ "${{ inputs.checks }}" == report ]]; then
+            make -j"$(nproc)" test-report
+            exit
+          fi
           bash -n .github/scripts/publish_release.sh
           python3 .github/scripts/test_update_feeds.py
           if git ls-files --error-unmatch macos/fetch-axe.py >/dev/null 2>&1; then
@@ -197,7 +205,7 @@ jobs:
     if: >-
       !cancelled() &&
       ((github.event_name == 'pull_request' && needs.scope.outputs.mac_app != 'false') ||
-       (github.event_name == 'workflow_dispatch' && inputs.checks != 'windows'))
+       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'macos' || inputs.checks == 'macos-intel' || inputs.checks == 'full')))
     runs-on: ${{ inputs.checks == 'macos-intel' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 15
     env:
@@ -229,6 +237,7 @@ jobs:
         env:
           EXPECTED_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
           SITE_AUDIT_MAC_SMOKE: '1'
+          SITE_AUDIT_MAC_ENGINE_CHECKS: ${{ github.event_name == 'pull_request' && 'test-desktop-contract' || 'test' }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
           export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
@@ -246,7 +255,8 @@ jobs:
       !cancelled() &&
       ((github.event_name == 'pull_request' && needs.scope.outputs.windows_app != 'false') ||
        (github.event_name == 'push' && needs.scope.outputs.skip_windows != 'true') ||
-       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'full')))
+       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'windows-ui' || inputs.checks == 'windows-installer' || inputs.checks == 'full')))
     uses: ./.github/workflows/windows.yml
     with:
-      package: ${{ needs.scope.outputs.windows_package != 'false' }}
+      package: ${{ needs.scope.outputs.windows_package != 'false' && inputs.checks != 'windows-ui' }}
+      checks: ${{ inputs.checks == 'windows-ui' && 'ui' || inputs.checks == 'windows-installer' && 'installer' || 'full' }}

@@ -3,6 +3,7 @@
 #include "review.hpp"
 #include "experiments.hpp"
 #include "audit.hpp"
+#include "retest.hpp"
 #include "browser_scenarios.hpp"
 #include "frontend_inspection.hpp"
 #include "child_environment.hpp"
@@ -386,7 +387,7 @@ constexpr auto quality_snapshot = R"JS((() => {
   const asset = matches.length === 1 ? matches[0] : null;
   return {lcp_start: asset?.startTime, lcp_end: asset?.responseEnd, lcp_ms: state?.lcp_ms ?? null, cls: state?.cls ?? null, blocking_ms: state?.blocking_ms ?? null,
     ttfb_ms: nav ? nav.responseStart - nav.startTime : null,
-    lcp_url: state?.lcp_url || '', page_origin: location.origin, language: document.documentElement.lang,
+    lcp_url: state?.lcp_url || '', page_origin: location.origin, page_url: location.href, language: document.documentElement.lang,
     text: (document.body?.innerText || '').slice(0, 180000)};
 })())JS";
 
@@ -418,7 +419,10 @@ constexpr auto image_previews = R"JS((() => {
 })())JS";
 
 constexpr auto axe_audit = R"JS((async () => {
-  const result = await axe.run(document, {elementRef:true});
+  const focusedRule = globalThis.__siteAuditFocusedAxe;
+  const settings = {elementRef:true};
+  if (focusedRule) settings.runOnly = {type:'rule',values:[focusedRule]};
+  const result = await axe.run(document, settings);
   const visible = node => {
     const el = node.element;
     if (!el || el.closest('[hidden],[inert],[aria-hidden=true],:disabled') ||
@@ -479,7 +483,7 @@ class PageAudit {
     std::map<string, string> requests;
     unsigned emitted = 0;
     bool limited = false, started = false;
-    bool xml = false, inline_csp = false;
+    bool xml = false, inline_csp = false, document_success = false;
     string frame_id;
     bool inspect_quality = false;
     std::map<string, Value> quality_assets;
@@ -641,6 +645,7 @@ public:
             if (field(params, "type") == "Document" && (frame_id.empty() || field(params, "frameId") == frame_id)) {
                 auto mime = lower(field(response, "mimeType"));
                 xml = mime == "application/xml" || mime == "text/xml";
+                document_success = status >= 200 && status < 300;
             }
         } else if (name == "Runtime.exceptionThrown") {
             const auto& details = params["exceptionDetails"];
@@ -788,6 +793,7 @@ public:
         lifecycle["enabled"] = true;
         call("Page.setLifecycleEventsEnabled", lifecycle);
         auto navigate = [&](const string& address) {
+            if (options.focused_retest) document_success=false;
             loads.clear();
             Value input;
             input["url"] = address;
@@ -910,6 +916,66 @@ public:
         if (inline_csp && xml) {
             finding("warning", "browser.xml_viewer_csp",
                     "An inline-style CSP violation occurred while displaying XML. Chromium’s built-in XML tree may be affected.");
+        }
+        if (options.focused_retest) {
+            metadata["requested_url"]=url.absolute;
+            const bool same_page=field(metadata,"url")==url.absolute;
+            metadata["retest_observed"]=document_success && same_page && !limited && metadata["html"].asBool();
+            const auto* metric=retests::metric(options.retest);
+            if (!metadata["retest_observed"].asBool() || (!metric && axe_source.empty())) return metadata;
+            metadata["retest_observed"]=false;
+            deadline=Clock::now()+std::chrono::seconds(options.timeout*(metric?5u:1u));
+            Value world;
+            world["frameId"]=frame_id;
+            world["worldName"]="SiteAuditQuality";
+            const auto id=call("Page.createIsolatedWorld",world)["executionContextId"];
+            auto evaluate=[&](const string& code,bool wait=false) {
+                Value input;
+                input["expression"]=code;
+                input["contextId"]=id;
+                input["awaitPromise"]=wait;
+                input["returnByValue"]=true;
+                auto output=call("Runtime.evaluate",input);
+                if (output.isMember("exceptionDetails")) throw std::runtime_error("Retest inspection failed");
+                return output["result"]["value"];
+            };
+            if (metric) {
+                evaluate(review::prepare,true);
+                const auto first=evaluate(quality_snapshot);
+                const auto timings=check_repeats(call,navigate,wait_events,set_cache,options,first,false);
+                const auto& row=timings["metrics"][metric->key];
+                if (!row["median"].isNumeric() || row["samples"].asUInt()<3) {
+                    // The focused result needs three comparable cold observations.
+                    return metadata;
+                }
+                Value proof=row;
+                proof["metric"]=metric->label;
+                proof["strict_budget"]=metric->warning;
+                proof["value"]=row["median"];
+                metadata["retest_evidence"]=proof;
+                const auto value=proof["value"].asDouble();
+                if (value>metric->warning) {
+                    const bool near_miss=metric->is_near_miss(value);
+                    report.add(near_miss?"near_miss":value>metric->error?"error":"warning",options.retest,url.absolute,
+                        string(metric->label)+(near_miss?" was within 5% above target.":" exceeded the strict lab budget."),
+                        {},0,metric->guidance,proof);
+                }
+                metadata["retest_observed"]=true;
+            } else {
+                Json::StreamWriterBuilder writer;
+                evaluate("globalThis.__siteAuditFocusedAxe="+Json::writeString(writer,Value(options.retest.substr(5))));
+                evaluate(axe_source);
+                const auto result=evaluate(axe_audit,true);
+                metadata["retest_evidence"]=result;
+                for (const auto& issue:result["violations"]) {
+                    const auto impact=field(issue,"impact");
+                    report.add(impact=="serious" || impact=="critical"?"error":"warning",options.retest,url.absolute,
+                               field(issue,"help"),{},0,"Inspect the failed selectors.",issue);
+                }
+                metadata["retest_observed"]=result["incomplete"].empty() &&
+                    (result["passes"].asUInt()>0 || !result["violations"].empty());
+            }
+            return metadata;
         }
         if (metadata["html"].asBool()) {
             check_html(metadata, options);
@@ -2031,7 +2097,9 @@ public:
             input["returnByValue"] = true;
             const auto response = call("Runtime.evaluate", input);
             const auto& sample = response["result"]["value"];
-            if (!sample.isObject()) throw std::runtime_error("Cold repeat did not produce browser timings.");
+            if (!sample.isObject() || (options.focused_retest &&
+                (!document_success || field(sample,"page_url")!=url.absolute)))
+                throw std::runtime_error("Cold repeat did not measure the requested page.");
             Value metrics;
             for (const auto* key : {"lcp_ms", "ttfb_ms", "cls", "blocking_ms"}) metrics[key] = sample[key];
             samples.push_back(std::move(metrics));

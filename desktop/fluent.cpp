@@ -261,6 +261,23 @@ struct Workspace {
         const auto previous=show?L"CloseSettings":get<c::Grid>(L"Side").Visibility()==shown?L"OpenSettings":L"Menu";
         button(previous).Focus(x::FocusState::Programmatic);
     }
+    void orderScanLimits() {
+        const std::map<std::string_view,c::NumberBox> controls{
+            {"max_pages",get<c::NumberBox>(L"DefaultMaxPages")},
+            {"browser_jobs",get<c::NumberBox>(L"DefaultBrowserJobs")},
+            {"quality_pages",get<c::NumberBox>(L"DefaultQualityPages")}
+        };
+        int row=0;
+        for (const auto key:scan_profiles::desktop_limits) c::Grid::SetRow(controls.at(key),row++);
+    }
+    void showScanLimit(const wchar_t* name,const char* key,const Value& defaults) {
+        const auto& field=scan_profiles::setting(key);
+        auto box=get<c::NumberBox>(name);
+        box.Header(winrt::box_value(to_hstring(field.label)));
+        box.Minimum(field.low);
+        box.Maximum(field.high);
+        box.Value(defaults.get(key,scan_profiles::default_value(key)).asDouble());
+    }
     void openSettings() {
         const auto config=profiles::settings(engine.storage());
         const auto& prefs=config["desktop"];
@@ -286,9 +303,9 @@ struct Workspace {
         showScheduleStatus();
         button(L"RecoverScan").IsEnabled(engine.hasRecovery() && !engine.busy());
         get<c::ToggleSwitch>(L"DefaultBrowser").IsOn(defaults.get("browser",false).asBool());
-        get<c::NumberBox>(L"DefaultMaxPages").Value(defaults.get("max_pages",100).asDouble());
-        get<c::NumberBox>(L"DefaultBrowserJobs").Value(defaults.get("browser_jobs",1).asDouble());
-        get<c::NumberBox>(L"DefaultQualityPages").Value(defaults.get("quality_pages",3).asDouble());
+        showScanLimit(L"DefaultMaxPages","max_pages",defaults);
+        showScanLimit(L"DefaultBrowserJobs","browser_jobs",defaults);
+        showScanLimit(L"DefaultQualityPages","quality_pages",defaults);
         get<c::TextBlock>(L"InstallationPath").Text(hstring(engine.installLocation().wstring()));
         get<c::TextBlock>(L"AppVersion").Text(to_hstring("Version " SITE_AUDIT_VERSION));
         get<c::ScrollViewer>(L"SettingsScroll").ScrollToVerticalOffset(0);
@@ -306,15 +323,15 @@ struct Workspace {
             if (!path.is_absolute() || lower(path.extension().string())!=".exe" || !fs::is_regular_file(path))
                 throw std::runtime_error("Choose an existing Chromium browser executable.");
         }
-        auto number=[&](const wchar_t* name,unsigned minimum,unsigned maximum) {
+        auto number=[&](const wchar_t* name,const scan_profiles::Field& field) {
             double value=get<c::NumberBox>(name).Value();
-            if (!(value>=minimum && value<=maximum) || std::floor(value)!=value)
+            if (!(value>=field.low && value<=field.high) || std::floor(value)!=value)
                 throw std::runtime_error("Enter whole numbers for scan limits and browser workers.");
             return static_cast<unsigned>(value);
         };
-        defaults["max_pages"]=number(L"DefaultMaxPages",0,250000);
-        defaults["browser_jobs"]=number(L"DefaultBrowserJobs",1,4);
-        defaults["quality_pages"]=number(L"DefaultQualityPages",1,20);
+        defaults["max_pages"]=number(L"DefaultMaxPages",scan_profiles::setting("max_pages"));
+        defaults["browser_jobs"]=number(L"DefaultBrowserJobs",scan_profiles::setting("browser_jobs"));
+        defaults["quality_pages"]=number(L"DefaultQualityPages",scan_profiles::setting("quality_pages"));
         defaults["browser"]=get<c::ToggleSwitch>(L"DefaultBrowser").IsOn();
         prefs["notifications"]=get<c::ToggleSwitch>(L"ScheduledAlerts").IsOn();
         prefs["tray"]=get<c::ToggleSwitch>(L"TrayOption").IsOn();
@@ -902,12 +919,12 @@ struct Workspace {
             for (auto field:fields) {
                 if (field.kind==Kind::toggle) {
                     c::CheckBox check;
-                    check.Content(winrt::box_value(field.label));
+                    check.Content(winrt::box_value(to_hstring(field.label)));
                     controls.Children().Append(check);
                     inputs->emplace_back(field,check);
                 } else if (field.kind==Kind::whole) {
                     c::NumberBox number;
-                    number.Header(winrt::box_value(field.label));
+                    number.Header(winrt::box_value(to_hstring(field.label)));
                     number.PlaceholderText(L"Default");
                     number.Minimum(field.low);
                     number.Maximum(field.high);
@@ -918,7 +935,7 @@ struct Workspace {
                     inputs->emplace_back(field,number);
                 } else {
                     c::TextBox edit;
-                    edit.Header(winrt::box_value(field.label));
+                    edit.Header(winrt::box_value(to_hstring(field.label)));
                     edit.MaxLength(field.kind==Kind::lines?12000:2048);
                     if (field.kind==Kind::lines) {
                         edit.AcceptsReturn(true);
@@ -1069,9 +1086,9 @@ struct Workspace {
                 config["defaults"]=value;
                 write_json_atomic(engine.storage()/"settings.json",config);
                 get<c::ToggleSwitch>(L"DefaultBrowser").IsOn(value.get("browser",false).asBool());
-                get<c::NumberBox>(L"DefaultMaxPages").Value(value.get("max_pages",100).asDouble());
-                get<c::NumberBox>(L"DefaultBrowserJobs").Value(value.get("browser_jobs",1).asDouble());
-                get<c::NumberBox>(L"DefaultQualityPages").Value(value.get("quality_pages",3).asDouble());
+                showScanLimit(L"DefaultMaxPages","max_pages",value);
+                showScanLimit(L"DefaultBrowserJobs","browser_jobs",value);
+                showScanLimit(L"DefaultQualityPages","quality_pages",value);
             } else {
                 draftOptions=std::move(value);
                 combo(L"Mode").SelectedIndex(0);
@@ -1677,6 +1694,7 @@ struct Workspace {
         settings=x::Markup::XamlReader::Load(to_hstring(settings_xaml)).as<x::FrameworkElement>();
         reportView=x::Markup::XamlReader::Load(to_hstring(report_xaml)).as<x::FrameworkElement>();
         get<c::Grid>(L"SettingsHost").Children().Append(settings);
+        orderScanLimits();
         get<c::Grid>(L"ReportHost").Children().Append(reportView);
         window.Content(root);
         using namespace winrt::Windows::ApplicationModel::DataTransfer;

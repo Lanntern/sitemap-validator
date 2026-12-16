@@ -6,11 +6,13 @@ import UserNotifications
 
 struct ReportDisk: Sendable {
     let root: URL
+    let archiveEngine: URL
     var history: URL { root.appendingPathComponent("Reports", isDirectory: true) }
     var staging: URL { root.appendingPathComponent("Work", isDirectory: true) }
     var cache: URL { root.appendingPathComponent("HTTP Cache", isDirectory: true) }
 
-    init(root: URL? = nil) {
+    init(root: URL? = nil, archiveEngine: URL? = nil) {
+        self.archiveEngine = archiveEngine ?? ReportArchive.bundledEngine
         self.root = root ?? URL.applicationSupportDirectory.appendingPathComponent("Site Audit", isDirectory: true)
     }
 
@@ -54,12 +56,9 @@ struct ReportDisk: Sendable {
             guard let snapshot = archive?.snapshot ?? (try? ReportSnapshot.read(from: json)) else { continue }
             let record = ReportRecord(metadata: metadata, snapshot: snapshot, directory: folder)
             if archive == nil {
-                // A sealed archive is the commit marker. Until it exists the
-                // previous app's JSON is still the authoritative copy.
-                let chunks = folder.appendingPathComponent("Chunks")
-                try? FileManager.default.removeItem(at: chunks)
                 do {
-                    try ReportArchive.seal(json, snapshot: snapshot, in: folder, reusing: bySite[record.siteKey, default: []])
+                    try ReportArchive.seal(snapshot: snapshot, in: folder, reusing: bySite[record.siteKey, default: []],
+                                           engine: archiveEngine)
                 } catch {
                     records.append(record)
                     continue
@@ -75,7 +74,7 @@ struct ReportDisk: Sendable {
 
     func restore(_ record: ReportRecord, to file: URL) throws {
         if FileManager.default.fileExists(atPath: record.directory.appendingPathComponent("archive.json").path) {
-            try ReportArchive.open(record.directory).restore(from: record.directory, to: file)
+            try ReportArchive.restore(from: record.directory, to: file, engine: archiveEngine)
         } else {
             try FileManager.default.copyItem(at: record.directory.appendingPathComponent("report.json"), to: file)
         }
@@ -275,7 +274,7 @@ final class Workspace: ObservableObject {
     private var exportWork: URL?
 
     init(disk: ReportDisk = ReportDisk(), defaults: UserDefaults = .standard, engineOverride: URL? = nil) {
-        self.disk = disk
+        self.disk = engineOverride.map { ReportDisk(root: disk.root, archiveEngine: $0) } ?? disk
         self.favicons = FaviconStore(root: disk.root.appendingPathComponent("Favicons"))
         self.defaults = defaults
         engine.executableOverride = engineOverride
@@ -490,8 +489,8 @@ final class Workspace: ObservableObject {
         // Never import a report's local file paths, credentials or staging permissions.
         let prior = record.metadata.options
         var draft = ScanOptions()
-        draft.browser = prior?.browser ?? false
-        draft.strictQuality = prior?.strictQuality
+        draft.browser = rule.hasPrefix("browser.") || (prior?.browser ?? false)
+        draft.strictQuality = rule.hasPrefix("a11y.") || rule.hasPrefix("performance.") ? true : prior?.strictQuality
         draft.browserScenarios = prior?.browserScenarios
         draft.deliveryHeaders = prior?.deliveryHeaders
         draft.requireIndexable = prior?.requireIndexable ?? false
@@ -617,8 +616,7 @@ final class Workspace: ObservableObject {
             let snapshot = try ReportSnapshot.read(from: json)
             let key = ReportArchive.siteKey(snapshot.target)
             let peers = candidates.compactMap { $0.0 == key ? $0.1 : nil }
-            try ReportArchive.seal(json, snapshot: snapshot, in: stage, reusing: peers)
-            try FileManager.default.removeItem(at: json)
+            try ReportArchive.seal(snapshot: snapshot, in: stage, reusing: peers, engine: disk.archiveEngine)
             try? FileManager.default.removeItem(at: stage.appendingPathComponent("execution.log"))
             try disk.write(metadata, to: stage)
             return snapshot

@@ -990,7 +990,6 @@ thead button{padding:0;background:transparent;color:inherit;border:none;text-ali
         << escape(report.target) << "</code></p><p><span class=badge>" << report.discovered << " unique URLs</span> <span class=badge>"
         << report.pages.size() << " HTTP checks</span> <span class=badge>" << report.browsers.size()
         << " browser checks</span></p>";
-    if (report.profile["retest"].isString()) out<<"<p>Retest "<<badge(report.profile["retest"].asString())<<badge(report.diagnostics["retest_status"].asString())<<"</p>";
     if (!report.complete) out << "<p class=muted>Limited coverage</p>";
     out << "<p" << (report.findings.empty()?" hidden":"") << R"HTML(><button id=copy-agent type=button><svg aria-hidden=true width=16 height=16 viewBox="0 0 24 24"
 fill=none stroke=currentColor stroke-width=2><rect x=8 y=8 width=12 height=13 rx=2></rect>
@@ -1284,6 +1283,31 @@ document.addEventListener('DOMContentLoaded',()=>{
 });
 </script>)HTML";
     out << "</header>";
+    if (report.profile["retest"].isString()) {
+        const auto status=report.diagnostics["retest_status"].asString();
+        out<<"<p>Retest "<<badge(report.profile["retest"].asString())
+            <<badge(status=="passed"?"Verified fixed":status=="reproduced"?"Still present":"Inconclusive");
+        const auto requested=report.diagnostics["retest_requested"].asUInt();
+        if (requested) out<<badge(std::to_string(report.diagnostics["retest_observed"].asUInt())+
+            " of "+std::to_string(requested)+" URLs verified");
+        out<<"</p>";
+        if (requested) {
+            out<<"<details><summary>Retest evidence</summary>";
+            for (const auto& page:report.pages) {
+                out<<"<p>";
+                report_url(out,page["url"].asString(),origin);
+                out<<"</p>";
+                readable_evidence(out,page,origin);
+            }
+            for (const auto& page:report.browsers) {
+                out<<"<p>";
+                report_url(out,page["requested_url"].asString(),origin);
+                out<<" "<<badge(page["retest_observed"].asBool()?"Observed":"Unverified")<<"</p>";
+                if (page["retest_evidence"].isObject()) readable_evidence(out,page["retest_evidence"],origin);
+            }
+            out<<"</details>";
+        }
+    }
     const auto groups = group_findings(report);
     // Only older cache records need to recover guidance from the finding.
     using AssetKey = std::pair<std::string_view, std::string_view>;

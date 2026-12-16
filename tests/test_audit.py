@@ -348,6 +348,61 @@ class AuditTest(unittest.TestCase):
                 self.assertEqual(2,result.returncode)
                 self.assertEqual("unchanged",file.read_text())
 
+    def test_focused_http_retest_skips_discovery(self):
+        for route, status in (("/jump", "reproduced"), ("/good", "passed"), ("/gone", "inconclusive")):
+            with self.subTest(route=route):
+                report = self.audit("--changed-only", "--changed", route, "--retest", "page.redirect",
+                                    "--fail-on", "never", status=3 if status=="inconclusive" else 0)
+                self.assertEqual(status, report["diagnostics"]["retest_status"])
+                self.assertEqual("http", report["diagnostics"]["retest_strategy"])
+                self.assertEqual(1, report["diagnostics"]["retest_requested"])
+                self.assertFalse(report["sitemaps"])
+                self.assertEqual(1, len(report["pages"]))
+
+    def test_shared_archive_restores_legacy_mac_and_rejects_damage(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            payload = (json.dumps({"rows": ["shared"] * 30000}) + "\n").encode()
+            (folder / "report.json").write_bytes(payload)
+            summary = folder / "summary.json"
+            summary.write_text('{"target":"https://example.test/"}')
+            subprocess.run([BINARY, "archive", "seal", folder, summary], check=True, timeout=15)
+            index = folder / "archive.json"
+            manifest = json.loads(index.read_text())
+            self.assertEqual(len(payload), manifest["size"])
+            output = folder / "out.json"
+            subprocess.run([BINARY, "archive", "restore", folder, output], check=True, timeout=15)
+            self.assertEqual(payload, output.read_bytes())
+            manifest["contentDigest"] = manifest.pop("digest")
+            index.write_text(json.dumps(manifest))
+            if not (folder / "Chunks").exists():
+                (folder / "chunks").rename(folder / "Chunks")
+            subprocess.run([BINARY, "archive", "restore", folder, output], check=True, timeout=15)
+            self.assertEqual(payload, output.read_bytes())
+            (folder / "Chunks" / manifest["chunks"][0]).write_bytes(b"damaged")
+            result = subprocess.run([BINARY, "archive", "restore", folder, output], capture_output=True, timeout=15)
+            self.assertEqual(2, result.returncode)
+            self.assertEqual(payload, output.read_bytes())
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for focused browser coverage")
+    def test_focused_browser_retests_skip_unrelated_checks(self):
+        for route, rule, strategy in (
+            ("/quality-csp-blocked", "browser.csp", "browser"),
+            ("/quality", "performance.ttfb_ms", "cold timings"),
+        ):
+            with self.subTest(rule=rule):
+                report = self.audit("--deep", "--browser", os.environ["SITE_AUDIT_CHROME"], "--browser-url", route,
+                                    "--retest", rule, "--fail-on", "never")
+                self.assertEqual(strategy, report["diagnostics"]["retest_strategy"])
+                self.assertEqual(1, report["diagnostics"]["retest_observed"])
+                self.assertFalse(report["sitemaps"])
+                page = report["browser_pages"][0]
+                self.assertNotIn("deep", page)
+                if rule == "browser.csp":
+                    self.assertEqual("reproduced", report["diagnostics"]["retest_status"])
+                else:
+                    self.assertGreaterEqual(page["retest_evidence"]["samples"], 3)
+
     def test_unmeasured_retest_is_inconclusive(self):
         r=self.audit("--sitemap-only","--retest","performance.scroll_stalls",status=3)
         self.assertFalse(r["coverage_complete"])
@@ -1461,6 +1516,12 @@ class AuditTest(unittest.TestCase):
         self.assertIsNotNone(quality["lab"]["ttfb_ms"])
         self.assertIsNotNone(quality["lab"]["cls"])
         self.assertTrue(quality["accessibility"]["version"].startswith("4."))
+        focused = self.audit("--browser", os.environ["SITE_AUDIT_CHROME"], "--browser-url", "/quality-csp",
+                             "--quality", "--retest", "a11y.button-name", "--axe-script", os.environ["SITE_AUDIT_AXE_PATH"],
+                             "--fail-on", "never")
+        self.assertEqual("axe rule", focused["diagnostics"]["retest_strategy"])
+        self.assertEqual("reproduced", focused["diagnostics"]["retest_status"])
+        self.assertEqual({"a11y.button-name"}, {f["code"] for f in focused["findings"]})
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
     def test_real_site_csp_is_reported(self):

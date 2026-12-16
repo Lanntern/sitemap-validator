@@ -31,11 +31,27 @@ enum ScanProfileLimits {
     private struct Field: Decodable {
         let minimum: Int?
         let maximum: Int?
+        let label: String?
+        let defaultNumber: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case minimum, maximum, label
+            case defaultNumber = "default"
+        }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            minimum = try fields.decodeIfPresent(Int.self, forKey: .minimum)
+            maximum = try fields.decodeIfPresent(Int.self, forKey: .maximum)
+            label = try fields.decodeIfPresent(String.self, forKey: .label)
+            defaultNumber = try? fields.decode(Int.self, forKey: .defaultNumber)
+        }
     }
     private struct Schema: Decodable {
         let schema_version: Int
         let report_cache_entries: Int
         let fields: [String: Field]
+        let desktop_limits: [String]?
     }
     private static let schema: Schema? = {
         guard let url = Bundle.main.url(forResource: "scan-profile-schema", withExtension: "json"),
@@ -45,7 +61,12 @@ enum ScanProfileLimits {
         return schema
     }()
 
+    static var desktopLimits: [String] { schema?.desktop_limits ?? ["max_pages", "browser_jobs", "quality_pages"] }
+
     static var reportCacheEntries: Int { max(1, schema?.report_cache_entries ?? 4) }
+
+    static func title(_ key: String, _ fallback: String) -> String { schema?.fields[key]?.label ?? fallback }
+    static func number(_ key: String, _ fallback: Int) -> Int { schema?.fields[key]?.defaultNumber ?? fallback }
 
     static func range(_ key: String, _ fallback: ClosedRange<Int>) -> ClosedRange<Int> {
         guard let field = schema?.fields[key], let lo = field.minimum, let hi = field.maximum,
@@ -78,7 +99,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var followLinks = false
     var crawlBudget = 100
     var limitPages = false
-    var pageBudget = 100
+    var pageBudget = ScanProfileLimits.number("max_pages", 100)
     var extraOrigins = ""
     var sitemapURLs = ""
     var crawlerPaths = ""
@@ -140,7 +161,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
         }
         if let pageSpeed, !pageSpeed.isEmpty {
             profile["pagespeed"] = pageSpeed
-            profile["pagespeed_pages"] = (pageSpeedPages ?? 1).clamped(to: ScanProfileLimits.range("pagespeed_pages", 1...20))
+            profile["pagespeed_pages"] = (pageSpeedPages ?? ScanProfileLimits.number("pagespeed_pages", 1)).clamped(to: ScanProfileLimits.range("pagespeed_pages", 1...20))
         }
         if strictQuality == true {
             profile["quality"] = true

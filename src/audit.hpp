@@ -69,6 +69,7 @@ struct Options {
     std::vector<string> redirect_maps;
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool check_retired = false, test_journeys = false, experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
+    bool focused_retest = false;
     unsigned browser_jobs = 1;
     unsigned quality_pages = 3, repeat = 3, pagespeed_pages = 3;
     string pagespeed, deployment;
