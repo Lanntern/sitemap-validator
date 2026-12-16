@@ -53,9 +53,9 @@
       <StackPanel Spacing="10">
         <TextBlock Text="Scan defaults" Style="{StaticResource SettingsHeading}"/>
         <ToggleSwitch x:Name="DefaultBrowser" Header="Enable browser checks by default"/>
-        <NumberBox x:Name="DefaultMaxPages" Header="Maximum URL checks" Minimum="0" Maximum="250000" Style="{StaticResource LimitField}"/>
-        <NumberBox x:Name="DefaultBrowserJobs" Header="Browser workers" Minimum="1" Maximum="4" Style="{StaticResource LimitField}"/>
-        <NumberBox x:Name="DefaultQualityPages" Header="Pages for strict checks" Minimum="1" Maximum="20" Style="{StaticResource LimitField}"/>
+        <NumberBox x:Name="DefaultMaxPages" Style="{StaticResource LimitField}"/>
+        <NumberBox x:Name="DefaultBrowserJobs" Style="{StaticResource LimitField}"/>
+        <NumberBox x:Name="DefaultQualityPages" Style="{StaticResource LimitField}"/>
         <Button x:Name="EditDefaults" Content="Advanced scan defaults…" Style="{ThemeResource SubtleButtonStyle}"/>
         <Button x:Name="RestoreDefaults" Content="Restore scan defaults…" Style="{ThemeResource SubtleButtonStyle}"/>
       </StackPanel>

@@ -31,52 +31,56 @@ struct AuditOptionsView: View {
                     TextField("Affected pages", text: value($options.changedRoutes), axis: .vertical)
                         .lineLimit(1...5)
                 }
-                Toggle("Browser checks", isOn: $options.browser)
+                Toggle(ScanProfileLimits.title("browser", "Browser checks"), isOn: $options.browser)
                     .help(browserAvailable ? "Capture live Chromium console and page diagnostics." :
                             "Pick an installed Chromium browser in Settings.")
                 if options.browser && options.strictQuality != true {
-                    Stepper("Browser workers: \(options.browserWorkers ?? 1)", value: Binding(
-                        get: { options.browserWorkers ?? 1 },
-                        set: { options.browserWorkers = $0 == 1 ? nil : $0 }
+                    let workers = ScanProfileLimits.number("browser_jobs", 1)
+                    let title = ScanProfileLimits.title("browser_jobs", "Browser workers")
+                    Stepper("\(title): \(options.browserWorkers ?? workers)", value: Binding(
+                        get: { options.browserWorkers ?? workers },
+                        set: { options.browserWorkers = $0 == workers ? nil : $0 }
                     ), in: ScanProfileLimits.range("browser_jobs", 1...4))
                     .help("Uses one worker in Low Power Mode or under thermal pressure.")
                 }
-                Toggle("Strict page audit", isOn: Binding(
+                Toggle(ScanProfileLimits.title("quality", "Strict page audit"), isOn: Binding(
                     get: { options.strictQuality ?? false },
                     set: { options.strictQuality = $0 ? true : nil }
                 ))
                 .help("Measure browser performance, inspect cache headers, run axe, and check visible copy.")
                 if options.strictQuality == true {
+                    let pageDefault = ScanProfileLimits.number("quality_pages", 3)
+                    let title = ScanProfileLimits.title("quality_pages", "Pages for strict checks")
                     let pages = Binding(
-                        get: { options.qualityPages ?? 3 },
-                        set: { options.qualityPages = $0 == 3 ? nil : $0 }
+                        get: { options.qualityPages ?? pageDefault },
+                        set: { options.qualityPages = $0 == pageDefault ? nil : $0 }
                     )
-                    Stepper("Browser pages: \(pages.wrappedValue)", value: pages, in: ScanProfileLimits.range("quality_pages", 1...20))
-                    Toggle("Test optimizations on the first page", isOn: Binding(
+                    Stepper("\(title): \(pages.wrappedValue)", value: pages, in: ScanProfileLimits.range("quality_pages", 1...20))
+                    Toggle(ScanProfileLimits.title("experiments", "Test optimizations on the first page"), isOn: Binding(
                         get: { options.experiments == true },
                         set: { options.experiments = $0 ? true : nil }
                     ))
                     Text("Up to 90 extra visits in isolated browser sessions. Changes stay local.")
                         .font(.caption).foregroundStyle(.secondary)
-                    Toggle("Test interactions and repeat visits", isOn: Binding(
+                    Toggle(ScanProfileLimits.title("deep", "Test interactions and repeat visits"), isOn: Binding(
                         get: { options.browserScenarios == true },
                         set: { options.browserScenarios = $0 ? true : nil }
                     ))
                     .help("Scroll pages, check keyboard focus and layout, and compare cold and warm visits.")
                     if options.browserScenarios == true {
-                        Toggle("Test marked staging controls", isOn: Binding(
+                        Toggle(ScanProfileLimits.title("journeys", "Test marked staging controls"), isOn: Binding(
                             get: { options.stagingJourneys == true },
                             set: { options.stagingJourneys = $0 ? true : nil }
                         ))
                         .help("Clicks marked controls repeatedly and tests both consent choices in separate sessions. Use a disposable test site.")
-                        Picker("Cold runs per page", selection: Binding(
+                        Picker(ScanProfileLimits.title("repeat", "Cold runs per page"), selection: Binding(
                             get: { max(3, options.qualityRepeats ?? 3) },
                             set: { options.qualityRepeats = $0 }
                         )) {
                             ForEach(ScanProfileLimits.range("repeat", 3...9), id: \.self) { Text(String($0)).tag($0) }
                         }
                     }
-                    Picker("Date format", selection: Binding(
+                    Picker(ScanProfileLimits.title("date_format", "Date format"), selection: Binding(
                         get: { options.qualityDateFormat ?? "" },
                         set: { options.qualityDateFormat = $0.isEmpty ? nil : $0 }
                     )) {
@@ -130,11 +134,11 @@ struct AuditOptionsView: View {
                         Text("Sends public URLs to Google. API request limit per scan: \(requests). Add a key in Settings → General for frequent scans.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    Toggle("Audit security and cache headers", isOn: Binding(
+                    Toggle(ScanProfileLimits.title("delivery", "Audit security and cache headers"), isOn: Binding(
                         get: { options.deliveryHeaders == true },
                         set: { options.deliveryHeaders = $0 ? true : nil }
                     ))
-                    Toggle("Compare fetch and delivery behavior", isOn: $options.diagnostics)
+                    Toggle(ScanProfileLimits.title("diagnostics", "Compare fetch and delivery behavior"), isOn: $options.diagnostics)
                     if options.strictQuality == true && options.browserScenarios == true {
                         Toggle("Include Chrome UX Report data", isOn: Binding(
                             get: { options.cruxFieldData == true },

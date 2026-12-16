@@ -26,7 +26,10 @@ archive="$output/Site-Audit-macOS-$arch.zip"
 [[ ! -e "$archive" ]] || { echo "Package already exists: $archive" >&2; exit 2; }
 
 target=all
-if [[ ${SITE_AUDIT_MAC_SMOKE:-0} == 1 ]]; then target=test; fi
+if [[ ${SITE_AUDIT_MAC_SMOKE:-0} == 1 ]]; then
+    target=${SITE_AUDIT_MAC_ENGINE_CHECKS:-test}
+    [[ "$target" == test || "$target" == test-desktop-contract ]] || exit 2
+fi
 make -C "$root" -j"$(sysctl -n hw.logicalcpu)" BUILD_DIR="$work/engine" LDFLAGS="-Wl,-headerpad_max_install_names" "$target"
 cp "$work/engine/site-audit" "$contents/Helpers/site-audit"
 python3 "$root/macos/bundle-dependencies.py" "$contents/Helpers/site-audit" "$contents/Frameworks"

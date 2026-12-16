@@ -15,6 +15,9 @@ on:
         type: choice
         options:
           - windows
+          - windows-ui
+          - windows-installer
+          - report
           - macos
           - macos-intel
           - full
@@ -153,7 +156,7 @@ jobs:
     if: >-
       !cancelled() &&
       ((github.event_name != 'workflow_dispatch' && needs.scope.outputs.skip_linux != 'true') ||
-       (github.event_name == 'workflow_dispatch' && inputs.checks == 'full'))
+       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'full' || inputs.checks == 'report')))
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -170,7 +173,7 @@ jobs:
           persist-credentials: false
       - name: Install missing native dependencies
         run: |
-          if ! pkg-config --exists 'libcurl >= 7.85' expat zlib jsoncpp; then
+          if ! pkg-config --exists 'libcurl >= 7.85' expat zlib jsoncpp libcrypto; then
             packages=(pkg-config libcurl4-openssl-dev libexpat1-dev zlib1g-dev libjsoncpp-dev)
             sudo apt-get install -y --no-install-recommends "${packages[@]}" || {
               sudo apt-get update
@@ -190,14 +193,18 @@ jobs:
             python3 macos/fetch-axe.py "$RUNNER_TEMP/site-audit-axe"
             export SITE_AUDIT_AXE_PATH="$RUNNER_TEMP/site-audit-axe/axe.min.js"
           fi
-          make -j"$(nproc)" test
+          if [[ "${{ inputs.checks }}" == report ]]; then
+            make -j"$(nproc)" test-report
+          else
+            make -j"$(nproc)" test
+          fi
 
   macos:
     needs: scope
     if: >-
       !cancelled() &&
       ((github.event_name == 'pull_request' && needs.scope.outputs.mac_app != 'false') ||
-       (github.event_name == 'workflow_dispatch' && inputs.checks != 'windows'))
+       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'macos' || inputs.checks == 'macos-intel' || inputs.checks == 'full')))
     runs-on: ${{ inputs.checks == 'macos-intel' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 15
     env:
@@ -229,6 +236,7 @@ jobs:
         env:
           EXPECTED_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
           SITE_AUDIT_MAC_SMOKE: '1'
+          SITE_AUDIT_MAC_ENGINE_CHECKS: ${{ github.event_name == 'pull_request' && 'test-desktop-contract' || 'test' }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
           export PKG_CONFIG_PATH="$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix expat)/lib/pkgconfig:$(brew --prefix jsoncpp)/lib/pkgconfig:$(brew --prefix zlib)/lib/pkgconfig"
@@ -246,7 +254,8 @@ jobs:
       !cancelled() &&
       ((github.event_name == 'pull_request' && needs.scope.outputs.windows_app != 'false') ||
        (github.event_name == 'push' && needs.scope.outputs.skip_windows != 'true') ||
-       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'full')))
+       (github.event_name == 'workflow_dispatch' && (inputs.checks == 'windows' || inputs.checks == 'windows-ui' || inputs.checks == 'windows-installer' || inputs.checks == 'full')))
     uses: ./.github/workflows/windows.yml
     with:
-      package: ${{ needs.scope.outputs.windows_package != 'false' }}
+      package: ${{ needs.scope.outputs.windows_package != 'false' && inputs.checks != 'windows-ui' }}
+      checks: ${{ inputs.checks == 'windows-ui' && 'ui' || inputs.checks == 'windows-installer' && 'installer' || 'full' }}

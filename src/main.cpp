@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "report_archive.hpp"
 #include "scan_profile.hpp"
 #include "scan_progress.hpp"
 #include "scan_diagnostics.hpp"
@@ -86,7 +87,7 @@ Options
   --crawler-log PATH     Reconcile normalized server events and Google crawler ranges.
   --csv PATH             Export actionable findings as CSV.
   --affected-by FILE    Expand changed asset paths to observed same-origin consumers in a saved scan.
-  --retest CODE          Keep one rule plus scan errors. Combine with --changed-only for selected URLs.
+  --retest CODE          Verify one finding. Supported rules skip unrelated checks on selected URLs.
   --rule CODE            Filter the CSV to one exact finding code.
   --fail-on LEVEL       error (default), warning, or never.
   --scan-profile FILE   Apply a versioned desktop scan profile.
@@ -419,6 +420,28 @@ int run_cli(int argc, char** argv) {
 #endif
     try {
         if (argc > 1 && string(argv[1]) == "report") return render_saved_report(argc, argv);
+        if (argc > 1 && string(argv[1]) == "archive") {
+            if (argc>=5 && std::string_view(argv[2])=="seal") {
+                const auto snapshot=utf8_path(argv[4]);
+                if (std::filesystem::file_size(snapshot)>(1u<<20))
+                    throw std::runtime_error("Oversized report summary");
+                std::vector<std::filesystem::path> previous;
+                for (int i=5;i<argc;++i) previous.push_back(utf8_path(argv[i]));
+                archive::seal(utf8_path(argv[3]),previous,read_json(snapshot));
+                return 0;
+            }
+            if (argc==5 && std::string_view(argv[2])=="restore") {
+                const auto contents=archive::restore_bytes(utf8_path(argv[3]));
+                publish_file(utf8_path(argv[4]),[&](const auto& path) {
+                    std::ofstream output(path,std::ios::binary);
+                    output.exceptions(std::ios::failbit|std::ios::badbit);
+                    output.write(contents.data(),static_cast<std::streamsize>(contents.size()));
+                    output.close();
+                });
+                return 0;
+            }
+            throw std::runtime_error("Usage: archive seal FOLDER SNAPSHOT [PREVIOUS...] or archive restore FOLDER OUTPUT");
+        }
         const bool mcp=argc>1 && string(argv[1])=="mcp";
         std::vector<string> arguments{argv[int(mcp)]};
         bool have_profile=false;
@@ -461,7 +484,10 @@ int run_cli(int argc, char** argv) {
             const bool found = std::ranges::any_of(report.findings, [&](const Finding& f) {
                 return f.code == options.retest;
             });
-            bool observed = false;
+            const bool focused=report.diagnostics["retest_strategy"].isString();
+            if (!focused) report.diagnostics["retest_strategy"]="configured scan";
+            bool observed = focused && report.diagnostics["retest_requested"].asUInt()>0 &&
+                report.diagnostics["retest_requested"]==report.diagnostics["retest_observed"];
             if (options.retest == "lastmod.missing" || options.retest == "lastmod.invalid")
                 observed = report.diagnostics["checked_dates"].asUInt() > 0;
             if (options.retest.starts_with("performance.") && !report.browsers.empty()) {

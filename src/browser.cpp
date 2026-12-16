@@ -479,7 +479,7 @@ class PageAudit {
     std::map<string, string> requests;
     unsigned emitted = 0;
     bool limited = false, started = false;
-    bool xml = false, inline_csp = false;
+    bool xml = false, inline_csp = false, document_success = false;
     string frame_id;
     bool inspect_quality = false;
     std::map<string, Value> quality_assets;
@@ -641,6 +641,7 @@ public:
             if (field(params, "type") == "Document" && (frame_id.empty() || field(params, "frameId") == frame_id)) {
                 auto mime = lower(field(response, "mimeType"));
                 xml = mime == "application/xml" || mime == "text/xml";
+                document_success = status >= 200 && status < 300;
             }
         } else if (name == "Runtime.exceptionThrown") {
             const auto& details = params["exceptionDetails"];
@@ -1636,6 +1637,7 @@ public:
                 metadata["quality"] = audit_quality(options, url, vitals, assets, accessibility, report);
             }
         }
+        if (!options.retest.empty()) metadata["retest_document_success"]=document_success && !limited;
         metadata["findings"] = emitted;
         metadata["requested_url"] = url.absolute;
         return metadata;

@@ -5,6 +5,9 @@ on:
       package:
         type: boolean
         default: true
+      checks:
+        type: string
+        default: full
 permissions:
   contents: read
 jobs:
@@ -114,12 +117,15 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "WebView2 Runtime installer: $($process.ExitCode)" }
       - name: Test native build and window
         id: native_tests
+        if: inputs.checks != 'installer'
         env:
           SITE_AUDIT_TEST_ARTIFACTS: ${{ runner.temp }}/site-audit-smoke
         shell: pwsh
         run: |
           $env:SITE_AUDIT_CHROME = "$env:ProgramFiles/Google/Chrome/Application/chrome.exe"
-          ctest --test-dir build-windows -C Release --parallel 2 --output-on-failure --no-tests=error
+          $filter = @()
+          if ('${{ inputs.checks }}' -eq 'ui') { $filter = @('-R', '^desktop-') }
+          ctest --test-dir build-windows -C Release --parallel 2 --output-on-failure --no-tests=error @filter
       - name: Upload Windows test diagnostics
         if: failure() && steps.native_tests.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
