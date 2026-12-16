@@ -17,7 +17,8 @@ final class ReportNavigation: ObservableObject {
 
     func showImage(_ raw: String) {
         guard preview == nil, raw.utf8.count <= 250_000, let comma = raw.firstIndex(of: ","),
-              ["data:image/jpeg;base64", "data:image/webp;base64", "data:image/png;base64"].contains(String(raw[..<comma])),
+              ["data:image/jpeg;base64", "data:image/webp;base64", "data:image/png;base64",
+               "data:image/gif;base64", "data:image/x-icon;base64"].contains(String(raw[..<comma])),
               let data = Data(base64Encoded: String(raw[raw.index(after: comma)...])),
               let image = NSImage(data: data), image.size.width <= 4096, image.size.height <= 4096,
               let tiff = image.tiffRepresentation else { return }
@@ -113,19 +114,6 @@ struct LocalReportView: NSViewRepresentable {
             const style = document.createElement('style');
             style.textContent = 'main > header{display:none}body{margin-top:0;padding-top:0}';
             document.head.append(style);
-            for (const img of document.querySelectorAll('img[src^="data:image/"]')) {
-                img.tabIndex = 0;
-                img.title = 'Quick Look';
-                img.style.cursor = 'zoom-in';
-                const open = e => {
-                    if (!e.isTrusted) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    window.webkit.messageHandlers.previewImage.postMessage(img.src);
-                };
-                img.addEventListener('click', open, true);
-                img.addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'Enter') open(e) });
-            }
             """, injectionTime: .atDocumentEnd, forMainFrameOnly: true
         ))
         let view = WKWebView(frame: .zero, configuration: configuration)

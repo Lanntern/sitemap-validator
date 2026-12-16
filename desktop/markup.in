@@ -1,4 +1,4 @@
 #pragma once
-inline constexpr wchar_t workspace_xaml[]=LR"xaml(@WORKSPACE_XAML@)xaml";
-inline constexpr wchar_t settings_xaml[]=LR"xaml(@SETTINGS_XAML@)xaml";
-inline constexpr wchar_t report_xaml[]=LR"xaml(@REPORT_XAML@)xaml";
+inline constexpr char workspace_xaml[]=R"xaml(@WORKSPACE_XAML@)xaml";
+inline constexpr char settings_xaml[]=R"xaml(@SETTINGS_XAML@)xaml";
+inline constexpr char report_xaml[]=R"xaml(@REPORT_XAML@)xaml";

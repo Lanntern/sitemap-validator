@@ -13,7 +13,7 @@ using updates::save;
 using updates::valid;
 
 win::Handle launch(const fs::path& dir, std::wstring_view arguments = {}, std::wstring_view startup = {}) {
-    auto file=dir/L"site-audit-desktop.exe";
+    auto file=updates::payload_file(dir,"site-audit-desktop.exe");
     auto cmd=win::quote(file.wstring());
     if (!arguments.empty()) cmd+=L" "+std::wstring(arguments);
     if (!startup.empty()) cmd+=L" "+win::quote(startup);
@@ -73,7 +73,11 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int) {
             update_message(L"Open Site Audit without administrator elevation to check for updates.");
             return 0;
         }
-        auto active=base;
+        auto bundled=base;
+        const auto runtime=base/updates::runtime_folder;
+        if (sharedInstallation && fs::is_regular_file(updates::payload_file(runtime,"site-audit-desktop.exe")))
+            bundled=runtime;
+        auto active=bundled;
         auto installed=updates::number(SITE_AUDIT_VERSION);
         auto newest=installed;
         std::map<std::array<unsigned,3>,fs::path,std::greater<>> candidates;
@@ -109,7 +113,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR args,int) {
             try { save(dir/"startup-failed","failed"); }
             catch (const std::exception& e) { OutputDebugStringA(e.what()); }
         }
-        if (!manual && active==base) launch(base,args);
+        if (!manual && active==bundled) launch(bundled,args);
         if (!overlayAllowed || (!manual && (fs::exists(base/"disable-updates") || !automatic_updates()))) return 0;
         if (!*SITE_AUDIT_KEY || curl_global_init(CURL_GLOBAL_DEFAULT)!=CURLE_OK) {
             if (manual) update_message(L"This build could not initialize signed updates.",MB_ICONWARNING);
