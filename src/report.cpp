@@ -1046,7 +1046,7 @@ document.addEventListener('DOMContentLoaded', () => {
     close.type='button';close.textContent='Close preview';
     close.addEventListener('click',()=>dialog.close());
     dialog.append(close,picture);
-    if(!nativePreview)document.body.append(dialog);
+    document.body.append(dialog);
     dialog.addEventListener('close',()=>picture.removeAttribute('src'));
     let current;
     function hide() {
@@ -1067,7 +1067,7 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.style.top = Math.max(8, y) + 'px';
     }
     for (const thumb of document.querySelectorAll('main img[src^="data:image/"]')) {
-        if(!/^data:image\/(?:png|webp|jpeg);base64,/.test(thumb.src))continue;
+        if(!/^data:image\/(?:png|webp|jpeg|gif|x-icon);base64,/.test(thumb.src))continue;
         const item=document.createElement('span');
         item.className='media-preview';
         thumb.before(item);
@@ -1097,7 +1097,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const open=event=>{
             if(!event.isTrusted||item.hidden)return;
             event.preventDefault();event.stopPropagation();hide();
-            if(nativePreview){nativePreview.postMessage(thumb.src);return}
+            if(nativePreview&&thumb.src.length<=250000){nativePreview.postMessage(thumb.src);return}
             picture.alt=thumb.alt;picture.src=thumb.src;
             if(!dialog.open)dialog.showModal();
         };
