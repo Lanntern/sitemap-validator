@@ -1,6 +1,7 @@
 import base64
 import binascii
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -232,7 +233,7 @@ A brief introduction.
 <button type=button data-site-audit-reject onclick="this.hidden=true">Reject</button>
 <input type=search data-site-audit-search><div data-site-audit-results data-query=old></div>
 <script>document.querySelector("input").oninput=e=>{if(e.target.value)fetch("/api-status?q="+encodeURIComponent(e.target.value))}</script></body></html>"""
-        elif self.path == "/quality":
+        elif self.path in ("/quality", "/quality-csp", "/quality-csp-blocked"):
             body = """<!doctype html><html lang=en><head><title>Quality fixture</title></head>
 <style>.same { color: red } .same { color: red } :root { --brand: red }</style>
 <body><dialog open id="notice">Welcome</dialog><main><h1>Definately test this</h1>
@@ -242,6 +243,17 @@ A brief introduction.
 <form><input type=email id=contact tabindex=2><input aria-label="Phone" autocomplete=tel></form>
 <script type="application/ld+json">{"@type":"Product","name":"Example"}</script>
 <p class=same>Existing interface</p><button></button><script src="/quality.js"></script></main></body></html>"""
+            if self.path != "/quality":
+                body = body.replace("</main>", '<p id="spacing-probe">Measured layout</p></main>')
+                body = body.replace("</style>", "#spacing-probe{font:16px/1 Arial;height:17px;overflow:hidden}</style>")
+                css = re.search(r"<style>(.*?)</style>", body).group(1)
+                hashes = " ".join(
+                    "'sha256-" + base64.b64encode(hashlib.sha256(value.encode()).digest()).decode() + "'"
+                    for value in (css, "color:#eee;background:white")
+                )
+                extra["Content-Security-Policy"] = f"default-src 'self'; style-src 'self' 'unsafe-hashes' {hashes}"
+                if self.path == "/quality-csp-blocked":
+                    body = body.replace("</head>", "<style>main{color:magenta}</style></head>")
         elif self.path == "/quality.js":
             content_type = "text/javascript"
             extra["Cache-Control"] = "no-store"
@@ -1391,10 +1403,12 @@ class AuditTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
     def test_real_deep_browser_capture(self):
         report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
-                            "--deep", "--repeat", "2", "--browser-url", "/quality",
+                            "--deep", "--repeat", "2", "--browser-url", "/quality-csp",
                             "--browser-wait", "250", "--timeout", "12", "--fail-on", "never")
         self.assertEqual(1, len(report["browser_pages"]), report["findings"])
+        self.assertNotIn("browser.csp", {item["code"] for item in report["findings"]}, report["findings"])
         steps = report["browser_pages"][0]["deep"]["observations"]
+        self.assertIn("#spacing-probe", steps["experience"]["clipped_text"])
         self.assertEqual("measured", steps["review"]["status"], steps["review"])
         self.assertEqual("measured", steps["experience"]["status"], steps["experience"])
         self.assertIn("experience", report["browser_pages"][0]["deep"]["duration_ms"])
@@ -1423,9 +1437,10 @@ class AuditTest(unittest.TestCase):
                          "Set SITE_AUDIT_CHROME and SITE_AUDIT_AXE_PATH for a real axe run")
     def test_real_strict_audit(self):
         report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
-                            "--quality", "--timeout", "20", "--browser-url", "/quality",
+                            "--quality", "--timeout", "20", "--browser-url", "/quality-csp",
                             "--axe-script", os.environ["SITE_AUDIT_AXE_PATH"], "--fail-on", "never")
         codes = {item["code"] for item in report["findings"]}
+        self.assertNotIn("browser.csp", codes, report["findings"])
         self.assertTrue({"a11y.button-name", "copy.possible_typo", "copy.date_format", "cache.asset_not_fresh"}.issubset(codes),
                         report["findings"])
         quality = report["browser_pages"][0]["quality"]
@@ -1437,6 +1452,13 @@ class AuditTest(unittest.TestCase):
         self.assertIsNotNone(quality["lab"]["ttfb_ms"])
         self.assertIsNotNone(quality["lab"]["cls"])
         self.assertTrue(quality["accessibility"]["version"].startswith("4."))
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for a real browser run")
+    def test_real_site_csp_is_reported(self):
+        report = self.audit("--sitemap-only", "--browser", os.environ["SITE_AUDIT_CHROME"],
+                            "--browser-url", "/quality-csp-blocked", "--browser-wait", "200",
+                            "--fail-on", "never")
+        self.assertIn("browser.csp", {item["code"] for item in report["findings"]}, report["findings"])
 
     def browser_report(self, browser):
         report = self.audit("--sitemap-only", "--browser", browser, "--timeout", "20",

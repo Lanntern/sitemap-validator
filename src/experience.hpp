@@ -127,17 +127,16 @@ inline constexpr auto images=R"JS((()=>{
 inline constexpr auto spacing=R"JS((async()=>{
  const nodes=[...document.querySelectorAll('h1,h2,h3,p,label,button,a[href]')].slice(0,350)
    .filter(el=>el.clientWidth&&el.scrollWidth<=el.clientWidth+2&&el.scrollHeight<=el.clientHeight+2);
- const style=document.createElement('style');
- style.textContent='*{line-height:1.5!important;letter-spacing:.12em!important;word-spacing:.16em!important}p{margin-bottom:2em!important}';
- document.head.append(style);
+ const style=new CSSStyleSheet();
+ style.replaceSync('*{line-height:1.5!important;letter-spacing:.12em!important;word-spacing:.16em!important}p{margin-bottom:2em!important}');
+ document.adoptedStyleSheets.push(style);
  try{
    await siteAudit.wait(80);
-   if(!style.sheet)return [];
    return nodes.filter(el=>{
      const s=getComputedStyle(el);
      return (el.scrollWidth>el.clientWidth+4&&['hidden','clip'].includes(s.overflowX))||
        (el.scrollHeight>el.clientHeight+4&&['hidden','clip'].includes(s.overflowY));
    }).slice(0,10).map(siteAudit.selector);
- }finally{style.remove()}
+ }finally{document.adoptedStyleSheets=document.adoptedStyleSheets.filter(sheet=>sheet!==style)}
 })())JS";
 }
