@@ -955,9 +955,9 @@ public:
                 metadata["retest_evidence"]=proof;
                 const auto value=proof["value"].asDouble();
                 if (value>metric->warning) {
-                    const bool near=metric->is_near_miss(value);
-                    report.add(near?"near_miss":value>metric->error?"error":"warning",options.retest,url.absolute,
-                        string(metric->label)+(near?" was within 5% above target.":" exceeded the strict lab budget."),
+                    const bool near_miss=metric->is_near_miss(value);
+                    report.add(near_miss?"near_miss":value>metric->error?"error":"warning",options.retest,url.absolute,
+                        string(metric->label)+(near_miss?" was within 5% above target.":" exceeded the strict lab budget."),
                         {},0,metric->guidance,proof);
                 }
                 metadata["retest_observed"]=true;

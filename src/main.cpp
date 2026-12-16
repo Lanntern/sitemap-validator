@@ -490,7 +490,7 @@ int run_cli(int argc, char** argv) {
                 report.diagnostics["retest_requested"]==report.diagnostics["retest_observed"];
             if (options.retest == "lastmod.missing" || options.retest == "lastmod.invalid")
                 observed = report.diagnostics["checked_dates"].asUInt() > 0;
-            if (options.retest.starts_with("performance.") && !report.browsers.empty()) {
+            if (!focused && options.retest.starts_with("performance.") && !report.browsers.empty()) {
                 const auto key=options.retest.substr(12);
                 if (key=="lcp_ms" || key=="blocking_ms" || key=="ttfb_ms" || key=="cls") {
                     observed=true;
@@ -515,7 +515,8 @@ int run_cli(int argc, char** argv) {
             }
             std::erase_if(report.findings,[&](const Finding& f){
                 return f.code!=options.retest && !(f.severity=="error" && (focused?inspection_failed:!report.complete)) &&
-                       f.code!="scenario.incomplete" && f.code!="browser.unavailable" && f.code!="browser.scan_failed";
+                       f.code!="retest.inconclusive" && f.code!="scenario.incomplete" &&
+                       f.code!="browser.unavailable" && f.code!="browser.scan_failed";
             });
             if (focused) report.complete=false;
         }
