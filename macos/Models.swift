@@ -27,6 +27,33 @@ enum ScanMode: String, Codable, CaseIterable, Identifiable, Sendable {
     var supportsBrowser: Bool { self == .standard || self == .deep }
 }
 
+enum ScanProfileLimits {
+    private struct Field: Decodable {
+        let minimum: Int?
+        let maximum: Int?
+    }
+    private struct Schema: Decodable {
+        let schema_version: Int
+        let report_cache_entries: Int
+        let fields: [String: Field]
+    }
+    private static let schema: Schema? = {
+        guard let url = Bundle.main.url(forResource: "scan-profile-schema", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let schema = try? JSONDecoder().decode(Schema.self, from: data),
+              schema.schema_version == 1 else { return nil }
+        return schema
+    }()
+
+    static var reportCacheEntries: Int { max(1, schema?.report_cache_entries ?? 4) }
+
+    static func range(_ key: String, _ fallback: ClosedRange<Int>) -> ClosedRange<Int> {
+        guard let field = schema?.fields[key], let lo = field.minimum, let hi = field.maximum,
+              lo <= hi else { return fallback }
+        return max(fallback.lowerBound, lo)...max(fallback.lowerBound, hi)
+    }
+}
+
 struct ScanOptions: Codable, Equatable, Sendable {
     var mode: ScanMode = .standard
     var browser = false
@@ -72,92 +99,69 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var inspectURLs: Int?
     var crawlerLog: String?
 
-    private func appendLines(_ value: String, as flag: String, to result: inout [String]) {
-        for line in value.split(whereSeparator: \.isNewline) {
-            let item = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !item.isEmpty { result += [flag, item] }
-        }
-    }
+    var requiresBrowser: Bool { mode.supportsBrowser && (browser || strictQuality == true) }
 
-    func arguments(browserPath: URL?) throws -> [String] {
-        var result: [String] = []
-        switch mode {
-        case .standard: break
-        case .deep: result += ["--full"]
-        case .sitemap: result += ["--sitemap-only"]
-        case .robots: result += ["--only", "robots"]
-        case .llms: result += ["--only", "llms"]
+    func scanProfile() throws -> [String: Any] {
+        let kinds: [ScanMode: String] = [.deep: "full", .sitemap: "sitemap", .robots: "robots", .llms: "llms"]
+        var profile: [String: Any] = ["schema_version": 1, "kind": kinds[mode] ?? "",
+                                      "origins": extraOrigins, "diagnostics": diagnostics && mode.supportsBrowser]
+        if mode == .sitemap { profile["sitemap_structure_only"] = true }
+        if mode == .robots || mode.supportsBrowser { profile["crawler_paths"] = crawlerPaths }
+        if mode != .sitemap { profile["bots"] = crawlerAgents }
+        if mode == .llms || mode.supportsBrowser { profile["llms"] = llmsURLs }
+        if mode == .sitemap || mode.supportsBrowser { profile["sitemaps"] = sitemapURLs }
+        guard mode.supportsBrowser else { return profile }
+
+        profile["browser"] = requiresBrowser
+        profile["preview_origins"] = previewOrigins
+        profile["delivery"] = deliveryHeaders
+        profile["indexable"] = requireIndexable
+        profile["media"] = checkMedia
+        if followLinks { profile["crawl"] = crawlBudget.clamped(to: ScanProfileLimits.range("crawl", 1...250_000)) }
+        if limitPages { profile["max_pages"] = pageBudget.clamped(to: ScanProfileLimits.range("max_pages", 1...250_000)) }
+        profile["changes"] = changedRoutes
+        profile["focused_rule"] = focusedRule
+        if let sourceMap, !sourceMap.isEmpty {
+            profile["source_map"] = sourceMap
+            profile["source_repo"] = sourceRepository ?? URL(fileURLWithPath: sourceMap).deletingLastPathComponent().path
+            profile["changed_since"] = changedSince
         }
-        appendLines(extraOrigins, as: "--allow-origin", to: &result)
-        if mode == .robots || mode.supportsBrowser { appendLines(crawlerPaths, as: "--robots-path", to: &result) }
-        if mode != .sitemap { appendLines(crawlerAgents, as: "--bot", to: &result) }
-        if mode == .llms || mode.supportsBrowser { appendLines(llmsURLs, as: "--llms", to: &result) }
-        if mode == .sitemap || mode.supportsBrowser { appendLines(sitemapURLs, as: "--sitemap", to: &result) }
-        if mode.supportsBrowser {
-            appendLines(previewOrigins, as: "--preview-origin", to: &result)
-            if browser || strictQuality == true {
-                guard let browserPath else { throw AppError.browserMissing }
-                result += ["--browser", browserPath.path]
-                if strictQuality != true, let count = browserWorkers, count > 1,
-                   !ProcessInfo.processInfo.isLowPowerModeEnabled,
-                   ProcessInfo.processInfo.thermalState == .nominal {
-                    result += ["--browser-jobs", String(min(count, 4))]
-                }
-            }
-            if strictQuality == true {
-                if experiments == true { result += ["--experiments"] }
-                if let qualityPages { result += ["--quality-pages", String(max(1, min(qualityPages, 20)))] }
-                if browserScenarios == true {
-                    result += ["--deep", "--repeat", String(max(3, min(qualityRepeats ?? 3, 9)))]
-                    if stagingJourneys == true { result += ["--journeys"] }
-                    if cruxFieldData == true { result += ["--crux"] }
-                    appendLines(webDrivers ?? "", as: "--webdriver", to: &result)
-                } else {
-                    result += ["--quality"]
-                }
-                if let copyStyle, !copyStyle.isEmpty { result += ["--copy-style", copyStyle] }
-                if let format = qualityDateFormat, !format.isEmpty { result += ["--date-format", format] }
-                if let dictionary = typoDictionary, !dictionary.isEmpty { result += ["--typo-dictionary", dictionary] }
-            }
-            if let pageSpeed, !pageSpeed.isEmpty {
-                result += ["--pagespeed", pageSpeed, "--pagespeed-pages", String(max(1, min(pageSpeedPages ?? 1, 20)))]
-            }
-            if deliveryHeaders == true { result += ["--delivery"] }
-            if diagnostics { result += ["--diagnose"] }
-            if requireIndexable { result += ["--expect-indexable"] }
-            if checkMedia { result += ["--extension-fetches"] }
-            if followLinks { result += ["--crawl", String(max(1, min(crawlBudget, 250_000)))] }
-            if limitPages { result += ["--max-pages", String(max(1, min(pageBudget, 250_000)))] }
-            appendLines(changedRoutes ?? "", as: "--changed", to: &result)
-            if let focusedRule, !focusedRule.isEmpty {
-                guard let changedRoutes, !changedRoutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw AppError.invalidAddress
-                }
-                result += ["--changed-only", "--retest", focusedRule]
-                if browser || strictQuality == true { appendLines(changedRoutes, as: "--browser-url", to: &result) }
-            }
-            if let sourceMap, !sourceMap.isEmpty {
-                result += ["--source-map", sourceMap, "--source-repo",
-                           sourceRepository ?? URL(fileURLWithPath: sourceMap).deletingLastPathComponent().path]
-                if let changedSince, !changedSince.isEmpty { result += ["--changed-since", changedSince] }
-            }
-            if liveSearchConsole == true {
-                let property = searchConsoleProperty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !property.isEmpty else { throw AppError.missingProperty }
-                result += ["--gsc-property", property, "--gsc-inspect", String(max(0, min(inspectURLs ?? 0, 200)))]
-            } else if let searchConsoleExport, !searchConsoleExport.isEmpty {
-                result += ["--gsc-export", searchConsoleExport]
-            }
-            for (flag, value) in [
-                ("--route-manifest", routeManifest),
-                ("--compare-site", compareSite), ("--redirect-map", redirectMap), ("--crawler-log", crawlerLog)
-            ] {
-                if let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    result += [flag, value]
-                }
-            }
+        profile["route_manifest"] = routeManifest
+        profile["baseline_site"] = compareSite
+        profile["redirect_map"] = redirectMap
+        profile["crawler_log"] = crawlerLog
+        if liveSearchConsole == true {
+            let property = searchConsoleProperty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !property.isEmpty else { throw AppError.missingProperty }
+            profile["gsc_property"] = property
+            profile["gsc_inspect"] = (inspectURLs ?? 0).clamped(to: ScanProfileLimits.range("gsc_inspect", 0...200))
+        } else {
+            profile["gsc_export"] = searchConsoleExport
         }
-        return result
+        if let pageSpeed, !pageSpeed.isEmpty {
+            profile["pagespeed"] = pageSpeed
+            profile["pagespeed_pages"] = (pageSpeedPages ?? 1).clamped(to: ScanProfileLimits.range("pagespeed_pages", 1...20))
+        }
+        if strictQuality == true {
+            profile["quality"] = true
+            profile["experiments"] = experiments
+            profile["deep"] = browserScenarios
+            if let qualityPages { profile["quality_pages"] = qualityPages.clamped(to: ScanProfileLimits.range("quality_pages", 1...20)) }
+            profile["copy_style"] = copyStyle
+            profile["date_format"] = qualityDateFormat
+            profile["dictionary"] = typoDictionary
+            if browserScenarios == true {
+                profile["repeat"] = (qualityRepeats ?? 3).clamped(to: ScanProfileLimits.range("repeat", 3...9))
+                profile["journeys"] = stagingJourneys
+                profile["crux"] = cruxFieldData
+                profile["webdriver"] = webDrivers
+            }
+        } else if requiresBrowser, let browserWorkers, browserWorkers > 1,
+                  !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                  ProcessInfo.processInfo.thermalState == .nominal {
+            profile["browser_jobs"] = browserWorkers.clamped(to: ScanProfileLimits.range("browser_jobs", 1...4))
+        }
+        return profile
     }
 }
 
@@ -288,13 +292,14 @@ enum ScanTarget {
 }
 
 enum ReportFormat: String, CaseIterable, Identifiable {
-    case siteaudit, html, csv
+    case siteaudit, html, csv, diagnostics
     var id: Self { self }
     var title: String {
         switch self {
         case .siteaudit: "Site Audit Report"
         case .html: "HTML Report"
         case .csv: "Findings as CSV"
+        case .diagnostics: "Redacted diagnostics"
         }
     }
 }
@@ -315,5 +320,34 @@ enum AppError: LocalizedError {
         case let .processFailed(message): message
         case .launchFailed: "The audit engine could not be started."
         }
+    }
+}
+
+private struct PreferenceEnvelope<Value: Codable>: Codable {
+    let schemaVersion: Int
+    let value: Value
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case value
+    }
+}
+
+func decodePreference<Value: Codable>(_ type: Value.Type, from data: Data) throws -> Value {
+    let decoder = JSONDecoder()
+    if let envelope = try? decoder.decode(PreferenceEnvelope<Value>.self, from: data) {
+        guard envelope.schemaVersion == 1 else { throw CocoaError(.coderReadCorrupt) }
+        return envelope.value
+    }
+    return try decoder.decode(type, from: data)
+}
+
+func encodePreference<Value: Codable>(_ value: Value) throws -> Data {
+    try JSONEncoder().encode(PreferenceEnvelope(schemaVersion: 1, value: value))
+}
+
+private extension Int {
+    func clamped(to range: ClosedRange<Int>) -> Int {
+        Swift.max(range.lowerBound, Swift.min(self, range.upperBound))
     }
 }

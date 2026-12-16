@@ -1,12 +1,9 @@
-## Updates
+Site Audit 0.4.12 adds shared scan profiles and report improvements for Windows and macOS.
 
-- Windows and macOS now have separate signed update feeds. This combined release moves current installations onto the new feeds so future updates can ship independently.
-- Windows updates continue to use matching binary deltas and keep the previous working build available for rollback.
+- Both desktop apps now use the same scan option limits, validation, progress labels, and error guidance.
+- Reports reopen faster during a session. The report menu can export redacted diagnostics for troubleshooting.
+- Existing saved scans and presets continue to open.
 
-## Build and release workflow
+Windows x64 uses the all-users Setup installer for new installations. The macOS build requires Apple silicon and macOS 15 or later. Existing installations can use Check for Updates.
 
-- Linux and Windows results can be reused independently when the tested source tree matches the merged tree.
-- Focused report and WinUI checks give faster feedback. Installer and rollback checks run for packaging changes and releases.
-- Verified release packages can be promoted from a candidate run on the same release commit.
-
-[Windows x64 Setup](https://github.com/Lanntern/sitemap-validator/releases/download/v0.4.11/Site-Audit-Windows-x64-Setup.exe) · [macOS for Apple silicon](https://github.com/Lanntern/sitemap-validator/releases/download/v0.4.11/Site-Audit-macOS-arm64.zip)
+Accessibility checks bundle [axe-core 4.12.1 source](https://github.com/dequelabs/axe-core/tree/v4.12.1) under the Mozilla Public License 2.0.

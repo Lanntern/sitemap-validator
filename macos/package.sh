@@ -18,9 +18,9 @@ contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Frameworks,Resources}
 cp "$root/macos/Info.plist" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist" >/dev/null
-if [[ -n ${SITE_AUDIT_MAC_VERSION:-} ]]; then
-    python3 "$root/macos/release.py" version "$contents/Info.plist" "$SITE_AUDIT_MAC_VERSION"
-fi
+version=$(cat "$root/macos/VERSION")
+[[ ${SITE_AUDIT_MAC_VERSION:-$version} == "$version" ]] || { echo "Package version differs from macos/VERSION" >&2; exit 2; }
+python3 "$root/macos/release.py" version "$contents/Info.plist" "$version"
 # Require explicit opt-in rather than silently overwrite an earlier package.
 archive="$output/Site-Audit-macOS-$arch.zip"
 [[ ! -e "$archive" ]] || { echo "Package already exists: $archive" >&2; exit 2; }
@@ -31,6 +31,7 @@ make -C "$root" -j"$(sysctl -n hw.logicalcpu)" BUILD_DIR="$work/engine" LDFLAGS=
 cp "$work/engine/site-audit" "$contents/Helpers/site-audit"
 python3 "$root/macos/bundle-dependencies.py" "$contents/Helpers/site-audit" "$contents/Frameworks"
 python3 "$root/macos/fetch-axe.py" "$contents/Resources"
+"$contents/Helpers/site-audit" profile-schema > "$contents/Resources/scan-profile-schema.json"
 
 core_sources=(
     "$root/macos/Models.swift"
@@ -85,7 +86,8 @@ fi
 codesign "${sign_args[@]}" "$contents/Helpers/site-audit"
 codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"
-"$contents/Helpers/site-audit" --version
+python3 "$root/packaging/check_components.py" macos "$contents"
+[[ $("$contents/Helpers/site-audit" --version) == "site-audit $version" ]]
 
 if [[ ${SITE_AUDIT_MAC_SMOKE:-0} == 1 ]]; then
     xcrun swiftc "${swift_flags[@]}" "${core_sources[@]}" "$root/macos/Smoke.swift" -o "$work/smoke"
