@@ -9,10 +9,10 @@
     </StackPanel>
   </Grid>
   <Grid Grid.Row="1">
-    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
     <Grid x:Name="Side" Width="236" Padding="16,12,12,16" RowSpacing="12">
       <Grid.RowDefinitions>
-        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
       <Button x:Name="New" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8">
         <StackPanel Orientation="Horizontal" Spacing="9">
@@ -20,7 +20,7 @@
           <TextBlock Text="New scan" FontWeight="SemiBold"/>
         </StackPanel>
       </Button>
-      <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search history" AutomationProperties.Name="Search history"/>
+      <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search" AutomationProperties.Name="Search history"/>
       <StackPanel Grid.Row="2" Spacing="8">
        <ComboBox x:Name="SavedSites" Visibility="Collapsed" HorizontalAlignment="Stretch"
                  PlaceholderText="Saved sites" AutomationProperties.Name="Saved sites"/>
@@ -35,8 +35,25 @@
        </Grid>
       </StackPanel>
       <ListView Grid.Row="3" x:Name="History" SelectionMode="Single" AutomationProperties.Name="Recent scans"/>
+      <Button Grid.Row="4" x:Name="OpenSettings" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+              Style="{ThemeResource SubtleButtonStyle}" AutomationProperties.Name="Settings">
+        <StackPanel Orientation="Horizontal" Spacing="8">
+          <FontIcon Glyph="&#xE713;" FontSize="16"/>
+          <TextBlock Text="Settings"/>
+        </StackPanel>
+      </Button>
     </Grid>
-    <Grid Grid.Column="1" x:Name="Main" Padding="18,12,22,18">
+    <Thumb Grid.Column="1" x:Name="SideGrip" Width="8" IsTabStop="True"
+           AutomationProperties.Name="Resize history sidebar" ToolTipService.ToolTip="Drag or use Left and Right to resize history">
+      <Thumb.Template>
+        <ControlTemplate TargetType="Thumb">
+          <Grid Background="Transparent">
+            <Border Width="1" Margin="0,8" Background="{ThemeResource DividerStrokeColorDefaultBrush}"/>
+          </Grid>
+        </ControlTemplate>
+      </Thumb.Template>
+    </Thumb>
+    <Grid Grid.Column="2" x:Name="Main" Padding="18,12,22,18">
       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
       <Border x:Name="UpdateBanner" Visibility="Collapsed" CornerRadius="8" Padding="12,8" Margin="0,0,0,8"
               BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -56,17 +73,13 @@
               Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
         <StackPanel Spacing="8">
           <Grid ColumnSpacing="8">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <Button x:Name="Menu" Style="{ThemeResource SubtleButtonStyle}" ToolTipService.ToolTip="Toggle history" AutomationProperties.Name="Toggle history">
               <FontIcon Glyph="&#xE700;" FontSize="15"/>
             </Button>
             <TextBox Grid.Column="1" x:Name="Address" AutomationProperties.AutomationId="Address"
                      PlaceholderText="Enter a website URL" AutomationProperties.Name="Website URL" MaxLength="2047"/>
             <Button Grid.Column="2" x:Name="Run" AutomationProperties.AutomationId="Run" Content="Scan" Padding="16,5" Style="{ThemeResource AccentButtonStyle}"/>
-            <Button Grid.Column="3" x:Name="OpenSettings" Style="{ThemeResource SubtleButtonStyle}"
-                    ToolTipService.ToolTip="Settings" AutomationProperties.Name="Settings">
-              <FontIcon Glyph="&#xE713;" FontSize="15"/>
-            </Button>
           </Grid>
           <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
             <StackPanel Orientation="Horizontal" Spacing="7">
@@ -77,8 +90,18 @@
               <ComboBox x:Name="Frequency" SelectedIndex="0" MinWidth="118" AutomationProperties.Name="Schedule">
                 <ComboBoxItem Content="Schedule off"/><ComboBoxItem Content="Daily"/><ComboBoxItem Content="Weekly"/>
               </ComboBox>
-              <Button x:Name="EditScanOptions" Content="Scan options" Style="{ThemeResource SubtleButtonStyle}"/>
-              <Button x:Name="Save" Content="Save site" Style="{ThemeResource SubtleButtonStyle}"/>
+              <Button x:Name="EditScanOptions" AutomationProperties.Name="Scan options" Style="{ThemeResource SubtleButtonStyle}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <FontIcon Glyph="&#xE9E9;" FontSize="14"/>
+                  <TextBlock Text="Scan options"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="Save" AutomationProperties.Name="Save site" Style="{ThemeResource SubtleButtonStyle}">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                  <FontIcon Glyph="&#xE74E;" FontSize="14"/>
+                  <TextBlock Text="Save site"/>
+                </StackPanel>
+              </Button>
               <Button x:Name="RemoveSavedSite" ToolTipService.ToolTip="Remove saved site"
                       AutomationProperties.Name="Remove saved site" Style="{ThemeResource SubtleButtonStyle}">
                 <FontIcon Glyph="&#xE74D;" FontSize="14"/>

@@ -9,6 +9,7 @@
 #include "update_paths.hpp"
 #include "task_dialog.hpp"
 #include "credentials.hpp"
+#include "time_label.hpp"
 
 #include <commctrl.h>
 #include <curl/curl.h>
@@ -283,7 +284,8 @@ class Window final : public desktop::Shell {
             item.iItem = static_cast<int>(i);
             item.pszText = target.data();
             ListView_InsertItem(control(history), &item);
-            ListView_SetItemText(control(history), static_cast<int>(i), 1, const_cast<wchar_t*>(row.time.c_str()));
+            auto local=local_scan_time(row.time,row.started);
+            ListView_SetItemText(control(history), static_cast<int>(i), 1, local.data());
             ListView_SetItemText(control(history), static_cast<int>(i), 2, const_cast<wchar_t*>(row.findings.c_str()));
         }
         if (auto index = scans.selected_index()) {
@@ -383,7 +385,7 @@ class Window final : public desktop::Shell {
         }
         auto directory = PendingDirectory(pending);
         const auto& path = directory.get();
-        std::vector<std::wstring> args{(executable_directory() / L"site-audit.exe").wstring(),
+        std::vector<std::wstring> args{updates::payload_file(executable_directory(),"site-audit.exe").wstring(),
             win::wide(target->absolute), L"--json", (path / L"report.json").wstring(),
             L"--cache-dir", (data / L"cache").wstring()};
         if (!rule.empty()) {
@@ -630,7 +632,7 @@ class Window final : public desktop::Shell {
         add(status, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX);
         auto list = add(history, WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, WS_EX_CLIENTEDGE);
         ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        const wchar_t* headers[] = {L"URL", L"Scanned (UTC)", L"Findings"};
+        const wchar_t* headers[] = {L"URL", L"Scanned", L"Findings"};
         for (int i = 0; i < 3; ++i) {
             LVCOLUMNW column{};
             column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
@@ -895,7 +897,7 @@ public:
         const auto complete=info["complete"].asUInt64();
         const auto next=std::max(attempt+ticks_per_hour,complete+(frequency=="daily"?24:168)*ticks_per_hour);
         return win::wide(info.get("result","Last result unavailable").asString())+
-            L"  ·  Next due "+utc_display(next)+L" UTC";
+            L"  ·  Next scan "+local_scan_time(utc_display(next),next);
     }
 
     void retest(const string& rule,const std::set<string>& urls) override {

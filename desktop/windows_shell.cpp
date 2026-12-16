@@ -1,6 +1,7 @@
 #include "windows_shell.hpp"
 #include "audit.hpp"
 #include "resource.h"
+#include "update_paths.hpp"
 #include <propkey.h>
 #include <shlobj.h>
 #include <shellapi.h>
@@ -145,7 +146,7 @@ Action parse_action(std::wstring_view argument) {
 }
 
 fs::path launch_path(const fs::path& directory) {
-    auto root=directory;
+    auto root=updates::installed_runtime(directory)?directory.parent_path():directory;
     if (root.parent_path().filename()==L"updates") root=root.parent_path().parent_path();
     if (root.parent_path().filename()==L"installed-updates") {
         wchar_t location[32768]{};
@@ -155,7 +156,7 @@ fs::path launch_path(const fs::path& directory) {
             root=location;
     }
     auto launcher=root/L"Site Audit.exe";
-    return fs::is_regular_file(launcher)?launcher:directory/L"site-audit-desktop.exe";
+    return fs::is_regular_file(launcher)?launcher:updates::payload_file(directory,"site-audit-desktop.exe");
 }
 
 void jump_list(const fs::path& launcher,bool can_recover) {

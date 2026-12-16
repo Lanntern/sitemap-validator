@@ -1088,22 +1088,30 @@ class AuditTest(unittest.TestCase):
             nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", page)[1]
             probe = """<script nonce="NONCE">
             window.addEventListener('load', () => {
+                document.body.dataset.previewResult = 'table';
                 const wrap=document.querySelector('#setup .icons');
                 if (!wrap || wrap.scrollHeight > wrap.clientHeight+1) return;
                 const end=wrap.querySelector('tr:last-child td:last-child');
                 if (end.getBoundingClientRect().bottom > wrap.getBoundingClientRect().bottom+1) return;
+                document.body.dataset.previewResult = 'preview controls';
                 const item = document.querySelector('.asset-link');
                 const panel = document.querySelector('.asset-popover');
+                if (!item.querySelector('.media-zoom svg') || !item.querySelector('.media-zoom').ariaLabel) return;
+                document.body.dataset.previewResult = 'hover';
                 item.dispatchEvent(new PointerEvent('pointerenter', {pointerType:'mouse'}));
                 if (!panel.offsetWidth || panel.querySelector('img').src !== item.querySelector('img').src) return;
+                document.body.dataset.previewResult = 'pointer leave';
                 item.dispatchEvent(new PointerEvent('pointerleave'));
                 if (!panel.hidden) return;
+                document.body.dataset.previewResult = 'keyboard focus';
                 item.querySelector('a').focus({preventScroll:true});
                 if (panel.hidden) return;
+                document.body.dataset.previewResult = 'escape';
                 document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
                 if (!panel.hidden) return;
+                document.body.dataset.previewResult = 'section toggle';
                 const row = document.querySelector('summary');
-                row.scrollIntoView({block:'center'});
+                row.scrollIntoView({block:'center',behavior:'instant'});
                 const rect = row.getBoundingClientRect();
                 const target = document.elementFromPoint(rect.right - 5, rect.top + rect.height / 2);
                 if (target.closest('summary') !== row) return;
@@ -1118,7 +1126,8 @@ class AuditTest(unittest.TestCase):
                                      "--disable-background-networking", "--disable-extensions",
                                      "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri()],
                                     capture_output=True, text=True, timeout=30, check=True)
-            self.assertIn('data-preview-result="pass"', result.stdout[:20000])
+            outcome = re.search(r'data-preview-result="([^"]+)"', result.stdout)
+            self.assertEqual("pass", outcome.group(1) if outcome else "probe did not start")
 
     def test_delivery_lint_distinguishes_report_only_csp_and_revalidation(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,6 +1,7 @@
 #pragma once
 #include "win_process.hpp"
 #include "update.hpp"
+#include "update_paths.hpp"
 #include <curl/curl.h>
 #include <chrono>
 #include <stop_token>
@@ -103,7 +104,7 @@ inline bool stage(const fs::path& base,const fs::path& active,const std::array<u
         for (size_t i=0;i<updates::names.size();++i) {
             const auto name=updates::names[i];
             const auto directory="download/v"+next.version+"/";
-            const auto source=active/name;
+            const auto source=payload_file(active,name);
             const auto output=work/name;
             bool patched=false;
             if (fs::is_regular_file(source)) {

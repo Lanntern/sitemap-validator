@@ -18,13 +18,14 @@ final class FaviconStore: ObservableObject {
 
     private func cacheFile(_ origin: String) -> URL {
         let name = ReportArchive.digest(Data(origin.utf8))
-        return root.appendingPathComponent(name + ".png")
+        return root.appendingPathComponent("ranked-" + name + ".png")
     }
 
     func load(_ target: URL) {
         let key = Self.key(target)
         guard images[key] == nil else { return }
-        if let image = NSImage(contentsOf: cacheFile(key)) { images[key] = image }
+        let existing = root.appendingPathComponent(ReportArchive.digest(Data(key.utf8)) + ".png")
+        if let image = NSImage(contentsOf: cacheFile(key)) ?? NSImage(contentsOf: existing) { images[key] = image }
     }
 
     func refresh(_ target: URL) {
@@ -79,19 +80,29 @@ private enum SiteIcon {
         let session = URLSession(configuration: configuration, delegate: Redirects(origin), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
+        var candidates: [URL] = []
         if let body = await read(root, using: session, limit: 64 * 1024, allowPrefix: true),
            let html = String(data: body, encoding: .utf8) {
-            for href in iconLinks(html).prefix(4) {
+            for href in iconLinks(html) {
                 guard let url = URL(string: href, relativeTo: root)?.absoluteURL,
                       ReportArchive.siteKey(url.absoluteString) == origin,
-                      url.user == nil, url.password == nil else { continue }
-                if let bytes = await read(url, using: session, limit: 256 * 1024),
-                   let icon = thumbnail(bytes) { return icon }
+                      url.user == nil, url.password == nil, url.fragment == nil,
+                      !candidates.contains(url) else { continue }
+                candidates.append(url)
+                if candidates.count == 6 { break }
             }
         }
         let fallback = root.appendingPathComponent("favicon.ico")
-        guard let bytes = await read(fallback, using: session, limit: 256 * 1024) else { return nil }
-        return thumbnail(bytes)
+        if !candidates.contains(fallback) { candidates.append(fallback) }
+        var best: (image: Data, score: Int)?
+        for url in candidates {
+            guard !Task.isCancelled,
+                  let bytes = await read(url, using: session, limit: 256 * 1024),
+                  let icon = thumbnail(bytes), icon.score > (best?.score ?? 0) else { continue }
+            best = icon
+            if icon.score == 320 { break }
+        }
+        return best?.image
     }
 
     private static func read(_ url: URL, using session: URLSession, limit: Int, allowPrefix: Bool = false) async -> Data? {
@@ -118,27 +129,36 @@ private enum SiteIcon {
                 if attr.1.lowercased() == "rel" { rel = value.lowercased() }
                 else { href = String(value).replacingOccurrences(of: "&amp;", with: "&") }
             }
-            guard !href.isEmpty, rel.split(whereSeparator: \.isWhitespace).contains("icon") else { return nil }
+            let roles = rel.split(whereSeparator: \.isWhitespace)
+            guard !href.isEmpty, roles.contains("icon") || roles.contains(where: { $0.hasPrefix("apple-touch-icon") })
+            else { return nil }
             return href
         }
     }
 
-    private static func thumbnail(_ data: Data) -> Data? {
+    private static func thumbnail(_ data: Data) -> (image: Data, score: Int)? {
         let metadata = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, metadata),
-              (1...64).contains(CGImageSourceGetCount(source)),
-              let info = CGImageSourceCopyPropertiesAtIndex(source, 0, metadata) as? [CFString: Any],
-              let width = info[kCGImagePropertyPixelWidth] as? Int,
-              let height = info[kCGImagePropertyPixelHeight] as? Int,
-              (1...2048).contains(width), (1...2048).contains(height) else { return nil }
+              (1...64).contains(CGImageSourceGetCount(source)) else { return nil }
+        var bestIndex = 0, bestScore = 0
+        for index in 0..<CGImageSourceGetCount(source) {
+            guard let info = CGImageSourceCopyPropertiesAtIndex(source, index, metadata) as? [CFString: Any],
+                  let width = info[kCGImagePropertyPixelWidth] as? Int,
+                  let height = info[kCGImagePropertyPixelHeight] as? Int,
+                  (1...2048).contains(width), (1...2048).contains(height) else { continue }
+            let size = min(min(width, height), 64)
+            let score = size * 4 + size * min(width, height) / max(width, height)
+            if score > bestScore { bestIndex = index; bestScore = score }
+        }
+        guard bestScore > 0 else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: 64
         ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, bestIndex, options as CFDictionary) else { return nil }
         let png = NSMutableData()
         guard let output = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(output, image, nil)
-        return CGImageDestinationFinalize(output) ? png as Data : nil
+        return CGImageDestinationFinalize(output) ? (png as Data, bestScore) : nil
     }
 }

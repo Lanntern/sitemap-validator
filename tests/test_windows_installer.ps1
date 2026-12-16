@@ -9,6 +9,7 @@ $DesktopLink = Join-Path ([Environment]::GetFolderPath('CommonDesktopDirectory')
 $StartLink = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'Site Audit.lnk'
 $Entry = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{CEC4D092-F815-46E5-A9F8-66C6D9EB3E8D}_is1'
 $Launch = Join-Path $Directory 'Site Audit.exe'
+$Runtime = Join-Path $Directory 'Runtime'
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -49,15 +50,23 @@ try {
         }
     }
     Assert-EmbeddedIcon $Launch
-    Assert-EmbeddedIcon (Join-Path $Directory 'site-audit-desktop.exe')
-    foreach ($file in @('Site Audit.exe','site-audit-desktop.exe','site-audit.exe',
-                        'installed-mode.txt','resources.pri','Microsoft.WindowsAppRuntime.Bootstrap.dll')) {
+    Assert-EmbeddedIcon (Join-Path $Runtime 'Site Audit Desktop.exe')
+    Assert-EmbeddedIcon (Join-Path $Runtime 'Site Audit CLI.exe')
+    foreach ($file in @('Site Audit.exe','installed-mode.txt','Runtime\Site Audit Desktop.exe','Runtime\Site Audit CLI.exe',
+                        'Runtime\resources.pri','Runtime\Microsoft.WindowsAppRuntime.Bootstrap.dll')) {
         if (!(Test-Path -LiteralPath (Join-Path $Directory $file) -PathType Leaf)) { throw "Missing $file." }
     }
-    if ((& (Join-Path $Directory 'site-audit.exe') --version) -notmatch '^site-audit \d+\.\d+\.\d+$' -or
+    if ((& (Join-Path $Runtime 'Site Audit CLI.exe') --version) -notmatch '^site-audit \d+\.\d+\.\d+$' -or
         $LASTEXITCODE -ne 0) { throw 'Installed CLI did not run.' }
 
+    # Recreate files left by the old flat installer, then upgrade in place.
+    foreach ($name in @('site-audit.exe','site-audit-desktop.exe','resources.pri','axe.min.js')) {
+        Set-Content -LiteralPath (Join-Path $Directory $name) -Value 'Old payload'
+    }
     Run-Setup 'startmenuicon'
+    foreach ($name in @('site-audit.exe','site-audit-desktop.exe','resources.pri','axe.min.js')) {
+        if (Test-Path -LiteralPath (Join-Path $Directory $name)) { throw "Legacy file retained: $name" }
+    }
     Assert-Shortcut $StartLink
     if (Test-Path -LiteralPath $DesktopLink) { throw 'Deselected desktop shortcut was retained.' }
 }
