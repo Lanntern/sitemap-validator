@@ -157,13 +157,12 @@ inline constexpr auto install=R"JS(((kind,target)=>{
      if(!el)return;
      el.style.setProperty('background-image','none','important');done();
    }else{
-     const style=document.createElement('style');
-     style.textContent=kind==='system'?'*{font-family:system-ui!important}':
+     const style=new CSSStyleSheet();
+     style.replaceSync(kind==='system'?'*{font-family:system-ui!important}':
        kind==='visibility'?'main > section,main > article{content-visibility:auto!important;contain-intrinsic-size:auto 480px}':
-       '*,*::before,*::after{'+(kind==='motion_blur'?'animation:none!important;transition:none!important;backdrop-filter:none!important':kind==='motion'?'animation:none!important;transition:none!important':'backdrop-filter:none!important')+'}';
-     document.head.append(style);
-     observer.disconnect();
-     globalThis.__trialApplied=!!style.sheet;
+       '*,*::before,*::after{'+(kind==='motion_blur'?'animation:none!important;transition:none!important;backdrop-filter:none!important':kind==='motion'?'animation:none!important;transition:none!important':'backdrop-filter:none!important')+'}');
+     document.adoptedStyleSheets.push(style);
+     done();
    }
  });
  observer.observe(document,{subtree:true,childList:true});

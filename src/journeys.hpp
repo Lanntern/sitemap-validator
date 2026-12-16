@@ -70,11 +70,10 @@ inline constexpr auto boot=R"JS(((expected,mode)=>{
          const pair={};
          for(const disabled of i%2?[true,false]:[false,true]){
            if(!visible(el)||expanded(el))break;
-           const style=document.createElement('style');
-           if(disabled){
-             style.textContent='::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation-duration:0s!important;animation-delay:0s!important}';
-             document.head.append(style);
-             if(!style.sheet){style.remove();break}
+           const style=disabled?new CSSStyleSheet():null;
+           if(style){
+             style.replaceSync('::view-transition-group(*),::view-transition-old(*),::view-transition-new(*){animation-duration:0s!important;animation-delay:0s!important}');
+             document.adoptedStyleSheets.push(style);
            }
            try{
              const start=performance.now();
@@ -87,7 +86,7 @@ inline constexpr auto boot=R"JS(((expected,mode)=>{
              }
              if(expanded(el))el.click();
              await wait(450);
-           }finally{style.remove()}
+           }finally{if(style)document.adoptedStyleSheets=document.adoptedStyleSheets.filter(sheet=>sheet!==style)}
          }
          if(pair.normal_ms&&pair.suppressed_ms)pairs.push(pair);
        }

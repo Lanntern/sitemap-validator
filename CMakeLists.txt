@@ -31,6 +31,8 @@ target_compile_definitions(site-audit PRIVATE SITE_AUDIT_VERSION="${APP_VERSION}
 target_link_libraries(site-audit PRIVATE audit_engine)
 
 if(WIN32)
+    set(SITE_AUDIT_UPDATE_PUBLIC_KEY "$ENV{SITE_AUDIT_SPARKLE_PUBLIC_KEY}" CACHE STRING
+        "Ed25519 public key for the Windows update channel")
     target_link_libraries(audit_engine PUBLIC ws2_32)
     enable_language(RC)
     find_path(SODIUM_INCLUDE sodium.h REQUIRED)
@@ -45,12 +47,12 @@ if(WIN32)
     target_link_libraries(site-audit-launcher PRIVATE desktop_support comctl32 shell32 ole32 advapi32)
     target_link_options(site-audit-launcher PRIVATE /MANIFEST:NO)
     target_compile_definitions(site-audit-launcher PRIVATE
-        SITE_AUDIT_VERSION="${APP_VERSION}" SITE_AUDIT_KEY="$ENV{SITE_AUDIT_SPARKLE_PUBLIC_KEY}")
+        SITE_AUDIT_VERSION="${APP_VERSION}" SITE_AUDIT_KEY="${SITE_AUDIT_UPDATE_PUBLIC_KEY}")
     add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     add_executable(site-audit-desktop WIN32 desktop/app.cpp desktop/windows_shell.cpp desktop/app.rc desktop/icon.rc)
     target_include_directories(site-audit-desktop PRIVATE desktop)
     target_compile_definitions(site-audit-desktop PRIVATE
-        SITE_AUDIT_VERSION="${APP_VERSION}" SITE_AUDIT_KEY="$ENV{SITE_AUDIT_SPARKLE_PUBLIC_KEY}")
+        SITE_AUDIT_VERSION="${APP_VERSION}" SITE_AUDIT_KEY="${SITE_AUDIT_UPDATE_PUBLIC_KEY}")
     option(SITE_AUDIT_WINUI "Build Windows App SDK frontend" ON)
     option(SITE_AUDIT_UI_SMOKE "Enable the WinUI test driver" OFF)
     if(SITE_AUDIT_WINUI)
