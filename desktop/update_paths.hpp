@@ -4,6 +4,22 @@
 #include <memory>
 
 namespace updates {
+inline constexpr wchar_t runtime_folder[]=L"Runtime";
+
+inline bool installed_runtime(const std::filesystem::path& directory) {
+    return directory.filename()==runtime_folder &&
+        std::filesystem::is_regular_file(directory.parent_path()/"installed-mode.txt");
+}
+
+// Signed feeds keep their existing asset names so older launchers can update.
+inline std::filesystem::path payload_file(const std::filesystem::path& directory,std::string_view name) {
+    if (installed_runtime(directory)) {
+        if (name=="site-audit.exe") return directory/L"Site Audit CLI.exe";
+        if (name=="site-audit-desktop.exe") return directory/L"Site Audit Desktop.exe";
+    }
+    return directory/name;
+}
+
 inline std::filesystem::path user_data() {
     wchar_t custom[32768]{};
     auto length=GetEnvironmentVariableW(L"SITE_AUDIT_DATA_DIR",custom,32768);

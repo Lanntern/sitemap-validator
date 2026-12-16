@@ -47,6 +47,7 @@
 #include "report_files.hpp"
 #include "scan_diagnostics.hpp"
 #include "credentials.hpp"
+#include "time_label.hpp"
 
 namespace desktop {
 namespace {
@@ -95,6 +96,7 @@ struct Workspace {
     x::FrameworkElement settings{nullptr};
     x::FrameworkElement reportView{nullptr};
     bool customCaption=false;
+    double sidebarWidth=236, sidebarDragWidth=236;
     x::DispatcherTimer timer{nullptr};
     std::vector<size_t> visible;
     std::vector<std::wstring> baselines;
@@ -218,7 +220,7 @@ struct Workspace {
     void findIssues() {
         if (!reportReady) return;
         browser.Focus(x::FocusState::Programmatic);
-        browser.CoreWebView2().ExecuteScriptAsync(L"(()=>{const e=document.getElementById('search');if(e){e.scrollIntoView({block:'center'});e.focus();e.select()}})()");
+        browser.CoreWebView2().ExecuteScriptAsync(L"(()=>{const e=document.getElementById('search');if(e){e.focus({preventScroll:true});e.scrollIntoView({block:'center'});e.select()}})()");
     }
     void zoom(int delta) {
         reportZoom=delta?std::clamp(reportZoom+delta,75,175):100;
@@ -258,13 +260,6 @@ struct Workspace {
         button(L"New").IsEnabled(!running);
         button(show?L"CloseSettings":L"OpenSettings").Focus(x::FocusState::Programmatic);
     }
-    void settingsSection() {
-        auto section=get<c::RadioButtons>(L"SettingsSection").SelectedIndex();
-        for (auto name:{L"AppearanceCard",L"DefaultsCard",L"BackgroundCard",L"ProjectsCard"}) display(name,section==0);
-        display(L"ScanDefaultsCard",section==1);
-        display(L"UpdatesCard",section==2);
-        get<c::ScrollViewer>(L"SettingsScroll").ScrollToVerticalOffset(0);
-    }
     void openSettings() {
         const auto config=profiles::settings(engine.storage());
         const auto& prefs=config["desktop"];
@@ -294,7 +289,8 @@ struct Workspace {
         get<c::NumberBox>(L"DefaultBrowserJobs").Value(defaults.get("browser_jobs",1).asDouble());
         get<c::NumberBox>(L"DefaultQualityPages").Value(defaults.get("quality_pages",3).asDouble());
         get<c::TextBlock>(L"InstallationPath").Text(hstring(engine.installLocation().wstring()));
-        settingsSection();
+        get<c::TextBlock>(L"AppVersion").Text(to_hstring("Version " SITE_AUDIT_VERSION));
+        get<c::ScrollViewer>(L"SettingsScroll").ScrollToVerticalOffset(0);
         showSettings(true);
         notice(L"");
     }
@@ -483,6 +479,8 @@ struct Workspace {
         badge.Children().Append(fallback);
         auto site=parse_url(target);
         if (!site) return badge;
+        c::ToolTipService::SetToolTip(badge,winrt::box_value(label(site->origin)));
+        x::Automation::AutomationProperties::SetName(badge,label(site->origin));
         c::Image image;
         image.Stretch(x::Media::Stretch::Uniform);
         badge.Children().Append(image);
@@ -590,7 +588,7 @@ struct Workspace {
         c::StackPanel details;
         details.Spacing(8);
         details.Children().Append(text(label(row->target),16));
-        details.Children().Append(text(hstring(row->time+L" UTC")));
+        details.Children().Append(text(hstring(local_scan_time(row->time,row->started))));
         const auto metadata=read_json(engine.storage()/"reports"/row->id/"scan.json");
         const auto& summary=metadata["summary"];
         if (summary.isObject()) {
@@ -676,7 +674,7 @@ struct Workspace {
                     }
                     const auto& counts=summary["severity_counts"];
                     const auto& lcp=summary["worst_lcp_ms"];
-                    samples.push_back({scan.time,scan.note,counts["error"].asUInt(),counts["warning"].asUInt(),complete,
+                    samples.push_back({local_scan_time(scan.time,scan.started),scan.note,counts["error"].asUInt(),counts["warning"].asUInt(),complete,
                         lcp.isNumeric()?std::optional(lcp.asDouble()):std::nullopt});
                 } catch (const std::exception&) {
                     // Damaged or unavailable reports cannot supply a trend point.
@@ -730,7 +728,7 @@ struct Workspace {
                 content.Children().Append(chart);
             }
             for (const auto& sample:*data) {
-                auto line=sample.time+L" UTC  ·  ";
+                auto line=sample.time+L" · ";
                 if (speed) line+=sample.lcp?std::to_wstring(std::llround(*sample.lcp))+L" ms":L"—";
                 else line+=std::to_wstring(sample.errors)+L" errors, "+std::to_wstring(sample.warnings)+L" warnings";
                 if (!sample.complete) line+=L"  ·  Partial";
@@ -802,7 +800,7 @@ struct Workspace {
             auto origin=work->origin;
             work=activeIcons.erase(work);
             if (pixels.empty()) continue;
-            x::Media::Imaging::WriteableBitmap bitmap(icon_size,icon_size);
+            x::Media::Imaging::WriteableBitmap bitmap(icon_pixels,icon_pixels);
             auto buffer=bitmap.PixelBuffer();
             auto access=buffer.as<::Windows::Storage::Streams::IBufferByteAccess>();
             BYTE* bytes=nullptr;
@@ -1190,7 +1188,7 @@ struct Workspace {
                 entry.Padding({26,4,0,4});
                 entry.Spacing(2);
                 auto route=row.target.starts_with(origin)?row.target.substr(origin.size()):row.target;
-                auto title=text(hstring(row.time+L" UTC"),12);
+                auto title=text(hstring(local_scan_time(row.time,row.started)),12);
                 title.TextTrimming(x::TextTrimming::CharacterEllipsis);
                 title.TextWrapping(x::TextWrapping::NoWrap);
                 entry.Children().Append(title);
@@ -1200,7 +1198,6 @@ struct Workspace {
                 auto metadata=text(hstring(detail),11,.72);
                 metadata.TextTrimming(x::TextTrimming::CharacterEllipsis);
                 metadata.TextWrapping(x::TextWrapping::NoWrap);
-                metadata.MaxWidth(140);
                 entry.Children().Append(metadata);
                 list.Items().Append(entry);
                 if (model.selected_index()==index) selectedIndex=static_cast<int>(visible.size());
@@ -1224,7 +1221,7 @@ struct Workspace {
                 const auto& prior=model.rows()[i];
                 if (prior.target!=row->target || prior.focused) continue;
                 baselines.push_back(prior.id);
-                picker.Items().Append(winrt::box_value(hstring(prior.time+L" UTC · "+prior.findings+L" findings")));
+                picker.Items().Append(winrt::box_value(hstring(local_scan_time(prior.time,prior.started)+L" · "+prior.findings+L" findings")));
             }
         }
         picker.Visibility(baselines.empty()?hidden:shown);
@@ -1239,9 +1236,9 @@ struct Workspace {
         if (row) badge.Children().Append(favicon(row->target,!row->imported));
         address().Text(row?label(row->target):hstring{});
         resetOptions();
-        notice(row?L"Opening scan…":L"");
+        notice(L"");
         if (!row) address().Focus(x::FocusState::Programmatic);
-        if (compact) display(L"Side",false);
+        if (compact) showSidebar(false);
     }
     void reportStatus(const wchar_t* status) {
         get<c::TextBlock>(L"ReportStatus").Text(status);
@@ -1267,7 +1264,7 @@ struct Workspace {
         reportReady=false;
         if (browser) browser.Visibility(hidden);
         button(L"Open").IsEnabled(false);
-        reportStatus(L"Loading report…");
+        reportStatus(requested.empty()?L"":requestedBaseline.empty()?L"Opening scan…":L"Loading comparison…");
     }
     void unavailable() {
         browserFailed=true;
@@ -1524,7 +1521,7 @@ struct Workspace {
                     fs::remove(result.file,ec);
                 }
             } catch (...) {
-                if (wanted) throw;
+                if (wanted) reportStatus(L"The report could not be opened.");
             }
         }
         if (!requested.empty() && !report) {
@@ -1628,9 +1625,24 @@ struct Workspace {
         }
         tick();
     }
+    void showSidebar(bool visible) {
+        display(L"Side",visible);
+        display(L"SideGrip",visible);
+    }
+    void resizeSidebar(double width) {
+        sidebarWidth=std::clamp(width,184.0,420.0);
+        const auto limit=std::max(184.0,root.ActualWidth()-400);
+        get<c::Grid>(L"Side").Width(std::min(sidebarWidth,limit));
+    }
+    void saveSidebarWidth() {
+        auto config=profiles::settings(engine.storage());
+        config["desktop"]["sidebar_width"]=sidebarWidth;
+        write_json_atomic(engine.storage()/"settings.json",config);
+    }
     void layout() {
         auto narrow=root.ActualWidth()<860;
-        if (narrow!=compact) { compact=narrow; display(L"Side",!compact); }
+        if (narrow!=compact) { compact=narrow; showSidebar(!compact); }
+        resizeSidebar(sidebarWidth);
         auto margin=root.ActualWidth()<620?10.f:18.f;
         get<c::Grid>(L"Main").Padding({margin,12,margin+4,18});
         if (customCaption) {
@@ -1686,6 +1698,7 @@ struct Workspace {
         guard([this]{
             const auto config=profiles::settings(engine.storage());
             applyTheme(config["desktop"].get("theme","system").asString());
+            resizeSidebar(config["desktop"].get("sidebar_width",236).asDouble());
             reportZoom=std::clamp(config["desktop"].get("report_zoom",100).asInt(),75,175);
         });
         window.AppWindow().Resize({1180,820});
@@ -1705,7 +1718,6 @@ struct Workspace {
             updateReady=false;
             updateStatus(updateCheck.valid()?L"Cancelling update check…":L"Restart cancelled.",updateCheck.valid());
         });
-        keyboard(winrt::Windows::System::VirtualKey::U,[this]{checkForUpdates();});
         keyboard(winrt::Windows::System::VirtualKey::O,[this]{if (!engine.busy() && !reportFile.valid()) if (auto file=reportPicker()) importReport(*file);});
         keyboard(winrt::Windows::System::VirtualKey::N,[this]{if (!engine.busy()) {
             if (settingsOpen) showSettings(false);
@@ -1715,7 +1727,23 @@ struct Workspace {
         keyboard(winrt::Windows::System::VirtualKey::Add,[this]{ zoom(25); });
         keyboard(winrt::Windows::System::VirtualKey::Subtract,[this]{ zoom(-25); });
         keyboard(winrt::Windows::System::VirtualKey::Number0,[this]{ zoom(0); });
-        click(L"Menu",[this]{ display(L"Side",get<c::Grid>(L"Side").Visibility()==hidden); });
+        click(L"Menu",[this]{ showSidebar(get<c::Grid>(L"Side").Visibility()==hidden); });
+        auto grip=get<c::Primitives::Thumb>(L"SideGrip");
+        grip.DragStarted([this](auto&&,auto&&){sidebarDragWidth=get<c::Grid>(L"Side").ActualWidth();});
+        grip.DragDelta([this](auto&&,auto const& event){
+            sidebarDragWidth+=event.HorizontalChange();
+            resizeSidebar(sidebarDragWidth);
+        });
+        grip.DragCompleted([this](auto&&,auto&&){guard([this]{saveSidebarWidth();});});
+        grip.KeyDown([this](auto&&,auto const& event){
+            using Key=winrt::Windows::System::VirtualKey;
+            if (event.Key()!=Key::Left && event.Key()!=Key::Right) return;
+            event.Handled(true);
+            guard([this]{
+                resizeSidebar(get<c::Grid>(L"Side").ActualWidth()+(event.Key()==Key::Left?-16:16));
+                saveSidebarWidth();
+            });
+        });
         click(L"New",[this]{ if (settingsOpen) showSettings(false); engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });
         click(L"Save",[this]{ nameSavedSite(); });
@@ -1732,7 +1760,6 @@ struct Workspace {
                 notice(L"Scan defaults restored.");
             });
         });
-        get<c::RadioButtons>(L"SettingsSection").SelectionChanged([this](auto&&,auto&&){guard([this]{settingsSection();});});
         click(L"RemoveSavedSite",[this]{ removeSavedSite(); });
         combo(L"SavedSites").SelectionChanged([this](auto&&,auto&&) {
             if (syncingSites || engine.busy()) return;
@@ -1801,7 +1828,7 @@ struct Workspace {
                 requestedBaseline=std::move(baseline);
                 resetReport();
                 if (!pending.valid()) loading.clear();
-                notice(L"Loading comparison…");
+                notice(L"");
             });
         });
         root.SizeChanged([this](auto&&,auto&&){guard([this]{ layout(); });});

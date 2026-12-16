@@ -113,19 +113,6 @@ struct LocalReportView: NSViewRepresentable {
             const style = document.createElement('style');
             style.textContent = 'main > header{display:none}body{margin-top:0;padding-top:0}';
             document.head.append(style);
-            for (const img of document.querySelectorAll('img[src^="data:image/"]')) {
-                img.tabIndex = 0;
-                img.title = 'Quick Look';
-                img.style.cursor = 'zoom-in';
-                const open = e => {
-                    if (!e.isTrusted) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    window.webkit.messageHandlers.previewImage.postMessage(img.src);
-                };
-                img.addEventListener('click', open, true);
-                img.addEventListener('keydown', e => { if (e.key === ' ' || e.key === 'Enter') open(e) });
-            }
             """, injectionTime: .atDocumentEnd, forMainFrameOnly: true
         ))
         let view = WKWebView(frame: .zero, configuration: configuration)
