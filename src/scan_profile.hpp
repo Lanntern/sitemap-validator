@@ -1,5 +1,6 @@
 #pragma once
 #include "audit.hpp"
+#include <span>
 
 namespace scan_profiles {
 inline constexpr size_t desktop_report_cache_entries=4;
@@ -10,68 +11,91 @@ struct ProfileError : std::runtime_error {
 enum class FieldKind { toggle, whole, text, lines, file, folder };
 struct Field {
     const char* key;
-    const wchar_t* label;
+    const char* label;
     const char* flag;
     FieldKind kind;
     unsigned low=0, high=0;
 };
 inline constexpr Field checks[]{
-    {"diagnostics",L"Include diagnostic evidence",nullptr,FieldKind::toggle},
-    {"delivery",L"Security and cache headers","--delivery",FieldKind::toggle},
-    {"indexable",L"Expect public pages to be indexable","--expect-indexable",FieldKind::toggle},
-    {"media",L"Check sitemap media","--extension-fetches",FieldKind::toggle},
-    {"max_pages",L"Maximum URL checks","--max-pages",FieldKind::whole,0,250000},
-    {"crawl",L"Link crawl budget","--crawl",FieldKind::whole,1,250000},
-    {"origins",L"Additional allowed origins","--allow-origin",FieldKind::lines},
-    {"sitemaps",L"Sitemap URLs","--sitemap",FieldKind::lines},
-    {"crawler_paths",L"Paths to check in robots.txt","--robots-path",FieldKind::lines},
-    {"bots",L"Crawler names","--bot",FieldKind::lines},
-    {"llms",L"llms.txt URLs","--llms",FieldKind::lines},
-    {"preview_origins",L"Preview origins","--preview-origin",FieldKind::lines}
+    {"diagnostics","Include diagnostic evidence",nullptr,FieldKind::toggle},
+    {"delivery","Security and cache headers","--delivery",FieldKind::toggle},
+    {"indexable","Expect public pages to be indexable","--expect-indexable",FieldKind::toggle},
+    {"media","Check sitemap media","--extension-fetches",FieldKind::toggle},
+    {"max_pages","Maximum URL checks","--max-pages",FieldKind::whole,0,250000},
+    {"crawl","Link crawl budget","--crawl",FieldKind::whole,1,250000},
+    {"origins","Additional allowed origins","--allow-origin",FieldKind::lines},
+    {"sitemaps","Sitemap URLs","--sitemap",FieldKind::lines},
+    {"crawler_paths","Paths to check in robots.txt","--robots-path",FieldKind::lines},
+    {"bots","Crawler names","--bot",FieldKind::lines},
+    {"llms","llms.txt URLs","--llms",FieldKind::lines},
+    {"preview_origins","Preview origins","--preview-origin",FieldKind::lines}
 };
 inline constexpr Field browserFields[]{
-    {"browser",L"Run browser checks",nullptr,FieldKind::toggle},
-    {"quality",L"Strict quality checks",nullptr,FieldKind::toggle},
-    {"deep",L"Deep browser scenarios",nullptr,FieldKind::toggle},
-    {"experiments",L"Optimization experiments",nullptr,FieldKind::toggle},
-    {"journeys",L"Staging interaction journeys","--journeys",FieldKind::toggle},
-    {"crux",L"CrUX visitor measurements","--crux",FieldKind::toggle},
-    {"browser_jobs",L"Browser workers","--browser-jobs",FieldKind::whole,1,4},
-    {"quality_pages",L"Pages for strict checks","--quality-pages",FieldKind::whole,1,20},
-    {"repeat",L"Cold measurements per page","--repeat",FieldKind::whole,3,9},
-    {"webdriver",L"Local WebDriver endpoints","--webdriver",FieldKind::lines},
-    {"copy_style",L"Copy style","--copy-style",FieldKind::text},
-    {"date_format",L"Expected date format","--date-format",FieldKind::text},
-    {"dictionary",L"Custom spelling dictionary","--typo-dictionary",FieldKind::file}
+    {"browser","Run browser checks",nullptr,FieldKind::toggle},
+    {"quality","Strict quality checks",nullptr,FieldKind::toggle},
+    {"deep","Deep browser scenarios",nullptr,FieldKind::toggle},
+    {"experiments","Optimization experiments",nullptr,FieldKind::toggle},
+    {"journeys","Staging interaction journeys","--journeys",FieldKind::toggle},
+    {"crux","CrUX visitor measurements","--crux",FieldKind::toggle},
+    {"browser_jobs","Browser workers","--browser-jobs",FieldKind::whole,1,4},
+    {"quality_pages","Pages for strict checks","--quality-pages",FieldKind::whole,1,20},
+    {"repeat","Cold measurements per page","--repeat",FieldKind::whole,3,9},
+    {"webdriver","Local WebDriver endpoints","--webdriver",FieldKind::lines},
+    {"copy_style","Copy style","--copy-style",FieldKind::text},
+    {"date_format","Expected date format","--date-format",FieldKind::text},
+    {"dictionary","Custom spelling dictionary","--typo-dictionary",FieldKind::file}
 };
 inline constexpr Field reporting[]{
-    {"changes",L"Changed routes","--changed",FieldKind::lines},
-    {"source_map",L"Route-to-source map","--source-map",FieldKind::file},
-    {"source_repo",L"Source repository","--source-repo",FieldKind::folder},
-    {"changed_since",L"Compare source since Git ref","--changed-since",FieldKind::text},
-    {"route_manifest",L"Route manifest","--route-manifest",FieldKind::file},
-    {"baseline_site",L"Site to compare","--compare-site",FieldKind::text},
-    {"redirect_map",L"Redirect map","--redirect-map",FieldKind::file},
-    {"gsc_property",L"Search Console property","--gsc-property",FieldKind::text},
-    {"gsc_inspect",L"Search Console URL inspection limit","--gsc-inspect",FieldKind::whole,0,200},
-    {"gsc_export",L"Search Console data export","--gsc-export",FieldKind::file},
-    {"crawler_log",L"Crawler log","--crawler-log",FieldKind::file},
-    {"pagespeed_pages",L"Pages sent to PageSpeed","--pagespeed-pages",FieldKind::whole,1,20}
+    {"changes","Changed routes","--changed",FieldKind::lines},
+    {"source_map","Route-to-source map","--source-map",FieldKind::file},
+    {"source_repo","Source repository","--source-repo",FieldKind::folder},
+    {"changed_since","Compare source since Git ref","--changed-since",FieldKind::text},
+    {"route_manifest","Route manifest","--route-manifest",FieldKind::file},
+    {"baseline_site","Site to compare","--compare-site",FieldKind::text},
+    {"redirect_map","Redirect map","--redirect-map",FieldKind::file},
+    {"gsc_property","Search Console property","--gsc-property",FieldKind::text},
+    {"gsc_inspect","Search Console URL inspection limit","--gsc-inspect",FieldKind::whole,0,200},
+    {"gsc_export","Search Console data export","--gsc-export",FieldKind::file},
+    {"crawler_log","Crawler log","--crawler-log",FieldKind::file},
+    {"pagespeed_pages","Pages sent to PageSpeed","--pagespeed-pages",FieldKind::whole,1,20}
 };
+
+inline constexpr std::string_view desktop_limits[]{"max_pages","browser_jobs","quality_pages"};
+
+inline const Field& setting(std::string_view key) {
+    for (const auto fields:{std::span<const Field>(checks),std::span<const Field>(browserFields),
+                            std::span<const Field>(reporting)})
+        for (const auto& field:fields) if (field.key==key) return field;
+    throw ProfileError("Unknown desktop setting");
+}
+
+inline unsigned default_value(std::string_view key) {
+    const Options defaults;
+    if (key=="max_pages") return defaults.max_pages;
+    if (key=="browser_jobs") return defaults.browser_jobs;
+    if (key=="quality_pages") return defaults.quality_pages;
+    if (key=="repeat") return defaults.repeat;
+    if (key=="pagespeed_pages") return 1;
+    if (key=="gsc_inspect") return defaults.gsc_inspect;
+    return setting(key).low;
+}
 
 inline Value schema() {
     Value result;
     result["schema_version"]=1;
     result["report_cache_entries"]=Json::UInt64(desktop_report_cache_entries);
-    auto add=[&](const auto& group,std::string_view capability) {
+    auto add=[&](const auto& group,const char* section,std::string_view capability) {
         for (const auto& field:group) {
             auto& out=result["fields"][field.key];
+            out["label"]=field.label;
+            result["sections"][section].append(field.key);
             switch(field.kind) {
-            case FieldKind::toggle: out["type"]="boolean"; break;
+            case FieldKind::toggle: out["type"]="boolean"; out["default"]=false; break;
             case FieldKind::whole:
                 out["type"]="integer";
                 out["minimum"]=field.low;
                 out["maximum"]=field.high;
+                out["default"]=default_value(field.key);
                 break;
             case FieldKind::text: out["type"]="text"; break;
             case FieldKind::lines: out["type"]="lines"; break;
@@ -81,9 +105,10 @@ inline Value schema() {
             if (!capability.empty()) out["capability"]=string(capability);
         }
     };
-    add(checks,{});
-    add(browserFields,"chromium");
-    add(reporting,{});
+    add(checks,"checks",{});
+    add(browserFields,"browser","chromium");
+    add(reporting,"reporting",{});
+    for (const auto key:desktop_limits) result["desktop_limits"].append(string(key));
     result["fields"]["gsc_property"]["capability"]="search-console-credential";
     result["fields"]["gsc_inspect"]["capability"]="search-console-credential";
     result["fields"]["webdriver"]["capability"]="local-webdriver";
@@ -163,7 +188,7 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
     if (!focused.empty()) {
         if (changes.empty()) throw ProfileError("Add the URLs to retest in Changed routes.");
         args.insert(args.end(),{"--changed-only","--retest",focused});
-        if (browser) emit({"changes",L"","--browser-url",FieldKind::lines});
+        if (browser) emit({"changes","","--browser-url",FieldKind::lines});
     }
     if (!browser) return args;
     const bool deep=options["deep"].asBool();

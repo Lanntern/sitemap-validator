@@ -188,6 +188,8 @@ A crawl checkpoint describes the current frontier. Reuse it to continue that cra
 
 ## CI
 
+Use `make -j4 test-report` for report changes or `make -j4 test-desktop-contract` for the shared retest and archive contract. GitHub Actions also accepts `checks=report`, `checks=windows-ui`, and `checks=windows-installer` on the Build and test workflow. Run the full release workflow for signed packaging and update verification.
+
 - Start report changes with `make -j4 test-report`. This builds the renderer incrementally and checks the saved report, console evidence, formatting, and empty report fixtures.
 - For a focused Windows UI check, use a configured Windows build with `SITE_AUDIT_UI_SMOKE=ON`, then build `site-audit` and `site-audit-desktop` and run `ctest --test-dir build-windows -C Release -R "^desktop-winui$" --output-on-failure`. This opens the WinUI app with two local report fixtures and exercises comparison, settings, and scan cancellation.
 - Pull requests to `main` run the optimized Linux integration suite and the relevant desktop checks. Windows installer and signed rollback checks also run when packaging inputs change, on manual Windows dispatch, and for releases. A failed native Windows test uploads its CTest log and any available WinUI fixture diagnostics.
@@ -357,7 +359,7 @@ Deep comparisons can include a 375 px viewport and the alternate color scheme wh
 
 `site-audit https://example.org --changed-only --changed /docs/ --browser chromium --browser-url /docs/ --deep --retest performance.scroll_stalls --json -`
 
-`--retest` limits reported findings and failure evaluation. The scanner still runs the configured checks and preserves errors on incomplete scans. Use a valid rule from an earlier report. An empty selection without positive evidence returns exit code 3 (inconclusive). Check `diagnostics.retest_status` before marking a fix verified. Use `--changed-only` for the HTTP sample and `--browser-url` for browser routes. Avoid using focused reports as full baselines.
+`--retest` uses a focused path for HTTP fetches and redirects, browser console and CSP findings, individual axe rules with an axe script, and the four cold lab metrics. Give it explicit affected URLs with `--changed-only --changed` or `--browser-url`. Other rules retain the configured scan. `diagnostics.retest_strategy` identifies the path and the optional `retest_observed` and `retest_requested` counts show positive coverage. Use a valid rule from an earlier report. An empty selection without positive evidence returns exit code 3 (inconclusive). Check `diagnostics.retest_status` before marking a fix verified. Use `--changed-only` for the HTTP sample and `--browser-url` for browser routes. Avoid using focused reports as full baselines.
 
 Deep scans collect scroll frame intervals, storage counts and usage estimates, text-spacing overflow, responsive image choices, anchor offsets and live region overlap. Near-duplicate comparisons sample five-word sequences from main content. These are review signals. A cached image can exceed its slot, and a screen reader may suppress duplicate announcements. Cold runs accept 3 to 9 samples. With at least six samples the report shows an order-statistic interval for the median assuming independent, identically distributed measurements. Runs on the same host can be correlated.
 

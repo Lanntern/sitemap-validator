@@ -5,6 +5,9 @@ on:
       package:
         type: boolean
         default: true
+      checks:
+        type: string
+        default: full
 permissions:
   contents: read
 jobs:
@@ -70,7 +73,8 @@ jobs:
           if ($env:GITHUB_REF -eq 'refs/heads/release/macos' -and !$env:SITE_AUDIT_SPARKLE_PUBLIC_KEY) {
             throw 'Missing public key for the stable update channel.'
           }
-          cmake -S . -B build-windows -A x64 "-DSITE_AUDIT_UPDATE_PUBLIC_KEY=$env:SITE_AUDIT_SPARKLE_PUBLIC_KEY" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static -DSITE_AUDIT_UI_SMOKE=ON
+          $uiSmoke = if ('${{ inputs.checks }}' -eq 'installer') { 'OFF' } else { 'ON' }
+          cmake -S . -B build-windows -A x64 "-DSITE_AUDIT_UPDATE_PUBLIC_KEY=$env:SITE_AUDIT_SPARKLE_PUBLIC_KEY" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static "-DSITE_AUDIT_UI_SMOKE=$uiSmoke"
       - uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         if: steps.cache.outputs.cache-hit != 'true'
         with:
@@ -88,7 +92,14 @@ jobs:
             build-windows/winui/resources.pri
           key: ${{ steps.winui.outputs.cache-primary-key }}
       - name: Build native executables
-        run: cmake --build build-windows --config Release --parallel
+        shell: pwsh
+        run: |
+          $targets = @()
+          if ('${{ inputs.checks }}' -eq 'installer') {
+            $targets = @('--target', 'site-audit', 'site-audit-launcher', 'site-audit-desktop', 'desktop-test-launcher')
+          }
+          cmake --build build-windows --config Release --parallel @targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install Microsoft Windows App Runtime for UI tests
         shell: pwsh
         run: |
@@ -114,12 +125,15 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "WebView2 Runtime installer: $($process.ExitCode)" }
       - name: Test native build and window
         id: native_tests
+        if: inputs.checks != 'installer'
         env:
           SITE_AUDIT_TEST_ARTIFACTS: ${{ runner.temp }}/site-audit-smoke
         shell: pwsh
         run: |
           $env:SITE_AUDIT_CHROME = "$env:ProgramFiles/Google/Chrome/Application/chrome.exe"
-          ctest --test-dir build-windows -C Release --parallel 2 --output-on-failure --no-tests=error
+          $filter = @()
+          if ('${{ inputs.checks }}' -eq 'ui') { $filter = @('-R', '^desktop-') }
+          ctest --test-dir build-windows -C Release --parallel 2 --output-on-failure --no-tests=error @filter
       - name: Upload Windows test diagnostics
         if: failure() && steps.native_tests.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

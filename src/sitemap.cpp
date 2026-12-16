@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "retest.hpp"
 #include "robots.hpp"
 
 #include <algorithm>
@@ -210,7 +211,65 @@ public:
         }
     }
 
+    std::optional<Report> focused() {
+        const auto& rule=options.retest;
+        const bool http=rule=="page.redirect" || rule=="page.fetch";
+        const bool metric=retests::metric(rule)!=nullptr;
+        const bool axe=retests::axe_rule(rule) && !options.axe_script.empty();
+        const bool browser=metric || axe || rule=="browser.console_error" || rule=="browser.console_warning" ||
+            rule=="browser.exception" || rule=="browser.csp" || rule=="browser.hydration_mismatch" ||
+            rule=="browser.http_error";
+        if (!http && !browser) return std::nullopt;
+        const auto& routes=browser && !options.browser_urls.empty()?options.browser_urls:options.changed_routes;
+        if (routes.empty() || (http && !options.changed_only) || (browser && options.browser.empty()))
+            return std::nullopt;
+        std::vector<Url> targets;
+        std::set<string> seen;
+        for (const auto& route:routes) {
+            auto target=parse_url(route,root.origin+"/");
+            if (!target || target->fragment || !origins.contains(target->origin))
+                throw std::runtime_error("Retest URL outside audit scope: "+route);
+            if (seen.insert(target->absolute).second) targets.push_back(std::move(*target));
+        }
+        if (targets.size()>20) throw std::runtime_error("Retest at most 20 URLs at a time");
+        report.diagnostics["retest_strategy"]=http?"http":metric?"cold timings":axe?"axe rule":"browser";
+        report.diagnostics["retest_requested"]=Json::UInt(targets.size());
+        if (http) {
+            auto responses=fetch_batch(targets,origins,options.timeout,64*1024,options.jobs,false,{},
+                [&](size_t completed){options.step("pages",{},completed,targets.size());});
+            for (size_t i=0;i<targets.size();++i) {
+                const auto& response=responses[i];
+                auto evidence=response_evidence(response);
+                evidence["url"]=targets[i].absolute;
+                report.pages.append(evidence);
+                const bool success=response.error.empty() && response.status>=200 && response.status<300;
+                if (rule=="page.redirect" && !response.redirects.empty())
+                    report.add("warning",rule,targets[i].absolute,"Listed page redirects.",{},0,"List the final canonical URL.",evidence);
+                if (rule=="page.fetch" && !success)
+                    report.add("error",rule,targets[i].absolute,"Listed URL did not return a successful HTTP response.",{},0,
+                        "Fix the URL or remove it from the sitemap.",evidence);
+                if (!success) report.incomplete_urls.insert(targets[i].absolute);
+            }
+            report.diagnostics["retest_observed"]=Json::UInt(targets.size()-report.incomplete_urls.size());
+        } else {
+            auto narrow=options;
+            narrow.focused_retest=true;
+            narrow.quality=metric || axe;
+            narrow.deep=narrow.experiments=narrow.test_journeys=narrow.crux=false;
+            narrow.browser_wait=std::max(750u,narrow.browser_wait);
+            if (!axe) narrow.axe_script.clear();
+            narrow.webdriver.clear();
+            run_browser(narrow,targets,origins,report);
+            unsigned observed=0;
+            for (const auto& page:report.browsers)
+                if (page["retest_observed"].asBool()) ++observed;
+            report.diagnostics["retest_observed"]=observed;
+        }
+        return std::move(report);
+    }
+
     Report run() {
+        if (auto result=focused()) return std::move(*result);
         if (!options.source_map.empty()) options.step("source");
         sources = load_sources(options, root);
         for (const auto& changed : sources.changed_routes) {

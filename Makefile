@@ -1,5 +1,8 @@
 CXX ?= c++
 PACKAGES = libcurl expat zlib jsoncpp
+ifneq ($(shell uname -s),Darwin)
+PACKAGES += libcrypto
+endif
 CPPFLAGS += $(shell pkg-config --cflags $(PACKAGES))
 OPTIMIZE ?= -O2
 CXXFLAGS ?= $(OPTIMIZE)
@@ -18,7 +21,7 @@ endif
 .DEFAULT_GOAL := all
 PREFIX ?= /usr/local
 
-.PHONY: all clean install test test-report
+.PHONY: all clean install test test-report test-desktop-contract
 all: $(BUILD_DIR)/site-audit
 $(BUILD_DIR)/site-audit: $(OBJECTS)
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
@@ -40,7 +43,14 @@ test-report: all
 	SITE_AUDIT_BINARY="$(abspath $(BUILD_DIR)/site-audit)" python3 tests/test_audit.py \
 		AuditTest.test_render_saved_report_offline \
 		AuditTest.test_report_summarizes_console_messages_and_rounds_timings \
-		AuditTest.test_clean_report_has_no_empty_findings_filters
+		AuditTest.test_clean_report_has_no_empty_findings_filters \
+		AuditTest.test_asset_preview_hover_focus_and_escape
+
+test-desktop-contract: all $(BUILD_DIR)/desktop-invariants
+	$(BUILD_DIR)/desktop-invariants
+	SITE_AUDIT_BINARY="$(abspath $(BUILD_DIR)/site-audit)" python3 tests/test_audit.py \
+		AuditTest.test_focused_http_retest_skips_discovery \
+		AuditTest.test_shared_archive_restores_legacy_mac_and_rejects_damage
 
 $(BUILD_DIR)/text-ops-test: tests/text_ops.cpp src/text_ops.hpp
 	@mkdir -p "$(BUILD_DIR)"
