@@ -1241,22 +1241,6 @@ public:
                             if (result.isMember("shingles")) {
                                 Value sketch;
                                 result.removeMember("shingles",&sketch);
-                                std::set<unsigned> current;
-                                for (const auto& v:sketch) current.insert(v.asUInt());
-                                for (const auto& other:report.browsers) {
-                                    const auto& prior=other["content_sketch"];
-                                    if (prior.empty() || other["url"]==metadata["url"]) continue;
-                                    unsigned shared=0;
-                                    for (const auto& v:prior) shared+=current.contains(v.asUInt());
-                                    const auto overlap=100*shared/std::max(sketch.size(),prior.size());
-                                    if (overlap<85) continue;
-                                    Value detail;
-                                    detail["similar_page"]=other["url"];
-                                    detail["sample_overlap_percent"]=overlap;
-                                    report.add("info","seo.similar_content",url.absolute,"Main content closely resembles another page.",{},0,
-                                        "Compare the pages and confirm each has a distinct purpose before consolidating.",detail);
-                                    break;
-                                }
                                 metadata["content_sketch"]=sketch;
                             }
                             const auto check=[&](const char* key,const char* code,const char* message,const char* fix) {
@@ -2468,7 +2452,29 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                 if (stop) break;
             }
         }
-        for (auto& page:report.browsers) page.removeMember("content_sketch");
+        std::vector<std::pair<string, std::set<unsigned>>> sketches;
+        for (auto& page : report.browsers) {
+            Value sketch;
+            page.removeMember("content_sketch", &sketch);
+            const auto address = field(page, "url");
+            if (sketch.empty() || address.empty()) continue;
+            std::set<unsigned> current;
+            for (const auto& value : sketch) current.insert(value.asUInt());
+            for (const auto& [other, prior] : sketches) {
+                if (other == address) continue;
+                unsigned shared = 0;
+                for (auto value : prior) shared += current.contains(value);
+                const auto overlap = 100 * shared / std::max(current.size(), prior.size());
+                if (overlap < 85) continue;
+                Value evidence;
+                evidence["similar_page"] = other;
+                evidence["sample_overlap_percent"] = static_cast<unsigned>(overlap);
+                report.add("info", "seo.similar_content", address, "Main content closely resembles another page.", {}, 0,
+                           "Compare the pages and confirm each has a distinct purpose before consolidating.", evidence);
+                break;
+            }
+            sketches.emplace_back(address, std::move(current));
+        }
         for (const string key:{"title","description_text"}) {
             std::map<string,std::set<string>> by_text;
             for (const auto& page:report.browsers) {

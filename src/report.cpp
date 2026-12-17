@@ -897,6 +897,9 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 #matrix tr:hover{background:var(--wash)}
 .page-controls{display:flex;flex-wrap:wrap;align-items:end;gap:.5rem;margin-block:.5rem}
 .page-controls label{display:grid;gap:.25rem}
+.page-copy,[data-embedded] .page-download{display:none}
+[data-embedded] .page-copy{display:inline}
+#page-export-fallback{width:100%;margin-block:.5rem}
 #site-explorer td:first-child button{text-align:left;overflow-wrap:anywhere}
 #page-detail{width:min(56rem,85vw);max-height:85vh;overflow:auto}
 #page-detail #page-sections{max-height:none;overflow:visible}

@@ -168,7 +168,7 @@ See [desktop invariants](desktop/invariants.md) for the state, layout and persis
 
 ## Site Explorer
 
-Open **Pages** in a report to filter the URL inventory, inspect incoming and outgoing links, see redirect chains, and export the filtered rows. Select **Changed fields** with a comparable earlier scan to review differences in metadata, canonical signals, status, crawl depth and other observed fields.
+Open **Pages** in a report to filter the URL inventory, inspect incoming and outgoing links, see redirect chains, and copy the filtered rows as CSV. Standalone HTML reports can download the CSV. Select **Changed fields** with a comparable earlier scan to review differences in metadata, canonical signals, status, crawl depth and other observed fields.
 
 For crawler text, open a page and enter a phrase under **Crawler text**. The report compares a bounded initial HTML text sample with the text observed by local Chromium, before scripted audit interactions. Chromium text is an observation of this run, not Google's indexed content. Basic browser checks can render extra sitemap URLs via **Extra pages for Site Explorer** or `--explore-pages 10`; use `--browser-url` to target specific routes from the CLI.
 

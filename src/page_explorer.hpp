@@ -54,9 +54,10 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
 <option value=changed>Changed fields</option><option value=rendered>Rendered text</option><option value=listed>In sitemap</option></select></label>
 <label>Sort <select id=page-sort><option value=url>URL</option><option value=clicks>Organic clicks</option>
 <option value=impressions>Impressions</option><option value=inlinks>Inlinks</option><option value=depth>Crawl depth</option></select></label>
-<button type=button id=page-export>Export filtered CSV</button>
+<button type=button id=page-export><span class=page-download>Export filtered CSV</span><span class=page-copy>Copy filtered CSV</span></button>
 </div>
-<p role=status id=page-count></p>
+<p role=status id=page-count></p><p id=page-export-status role=status hidden></p>
+<textarea id=page-export-fallback aria-label="Filtered CSV" rows=6 readonly hidden></textarea>
 <div class=table-scroll><table><thead><tr><th scope=col>Page</th><th scope=col>HTTP</th><th scope=col>Noindex</th>
 <th scope=col>Sitemap</th><th scope=col>Depth</th><th scope=col>Inlinks</th><th scope=col>Clicks</th>
 <th scope=col>Impressions</th></tr></thead><tbody id=page-rows></tbody></table></div>
@@ -82,6 +83,8 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     const dialog = byId('page-detail'), title = byId('page-heading'), fields = byId('page-fields');
     const sections = byId('page-sections'), list = byId('page-rows'), count = byId('page-count');
     const prev = byId('page-prev'), next = byId('page-next');
+    const exportButton = byId('page-export'), exportStatus = byId('page-export-status'), exportFallback = byId('page-export-fallback');
+    const inlinks = row => row.inlinks?.length ?? row.inlink_count;
     const size = 40;
     let offset = 0, selection = [], opener;
     const make = (tag, value) => {
@@ -221,7 +224,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         selection = pages.filter(([url,row]) => matches(row) && (!term ||
             [url,row.title,row.description,row.rendered_title,row.rendered_description]
                 .some(value => value?.toLowerCase().includes(term))));
-        const metric = row => sort.value === 'depth' ? row.link_depth : sort.value === 'inlinks' ? row.inlinks?.length :
+        const metric = row => sort.value === 'depth' ? row.link_depth : sort.value === 'inlinks' ? inlinks(row) :
             row.traffic?.[sort.value];
         if (sort.value !== 'url') selection.sort((a,b) => sort.value === 'depth' ?
             (metric(a[1]) ?? Infinity) - (metric(b[1]) ?? Infinity) : (metric(b[1]) ?? -1) - (metric(a[1]) ?? -1));
@@ -234,14 +237,14 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             cell.append(inspectButton(url));
             tr.append(cell);
             for (const value of [row.status,row.noindex == null ? null : label(row.noindex),row.sitemap ? 'Yes' : null,
-                row.link_depth,row.inlinks?.length,row.traffic?.clicks,row.traffic?.impressions]) tr.append(make('td',number(value)));
+                row.link_depth,inlinks(row),row.traffic?.clicks,row.traffic?.impressions]) tr.append(make('td',number(value)));
             rows.append(tr);
         }
         list.replaceChildren(rows);
         count.textContent = selection.length ? (offset+1) + '–' + Math.min(offset+size,selection.length) + ' of ' + selection.length + ' pages' : 'No matching pages';
         prev.disabled = offset === 0;
         next.disabled = offset+size >= selection.length;
-        byId('page-export').disabled = selection.length === 0;
+        exportButton.disabled = selection.length === 0;
     }
     for (const control of [filter,sort]) control.addEventListener('change',() => { offset=0;update(); });
     let pending;
@@ -251,7 +254,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     });
     prev.addEventListener('click',() => { offset-=size;paint(); });
     next.addEventListener('click',() => { offset+=size;paint(); });
-    byId('page-export').addEventListener('click',() => {
+    exportButton.addEventListener('click',async () => {
         const csvField = value => {
             let text = value == null ? '' : String(value);
             if (/^\s*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
@@ -261,9 +264,28 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         for (const [url,row] of selection) csv.push([url,row.status,row.rendered_title??row.title,row.rendered_description??row.description,
             row.canonical?.join(' '),row.noindex,row.sitemap,row.link_depth,row.inlinks?.length,row.traffic?.clicks,
             row.traffic?.impressions,row.traffic?.ctr,row.traffic?.position]);
+        const content = csv.map(row=>row.map(csvField).join(',')).join('\r\n');
+        if (document.documentElement.dataset.embedded) {
+            exportStatus.hidden = false;
+            exportFallback.hidden = true;
+            try {
+                await navigator.clipboard.writeText(content);
+                exportStatus.textContent = 'Filtered CSV copied';
+            } catch {
+                exportFallback.value = content;
+                exportFallback.hidden = false;
+                exportFallback.select();
+                if (document.execCommand('copy')) {
+                    exportFallback.hidden = true;
+                    exportButton.focus();
+                    exportStatus.textContent = 'Filtered CSV copied';
+                } else exportStatus.textContent = 'Use your copy shortcut to copy the selected CSV';
+            }
+            return;
+        }
         const link = make('a');
         link.download = 'site-explorer.csv';
-        link.href = URL.createObjectURL(new Blob([csv.map(row=>row.map(csvField).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+        link.href = URL.createObjectURL(new Blob([content],{type:'text/csv;charset=utf-8'}));
         document.body.append(link);
         link.click();
         setTimeout(() => { URL.revokeObjectURL(link.href);link.remove(); },5000);
