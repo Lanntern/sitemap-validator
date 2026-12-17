@@ -36,8 +36,11 @@ python3 benchmarks/report.py --before /path/to/old/site-audit --after build/site
 
 - **Browser report:** generate fixture-shaped reports with either deeply nested
   a11y evidence or 240,000 Explorer edges. Measure local HTML startup in actual
-  headless Chromium, and report the first search separately. JS heap is not
-  total browser RAM and renderer task duration is not total system CPU.
+  headless Chromium. Report the first finding search and first Pages reveal
+  separately so work deferred from Overview does not disappear from the benchmark.
+  Sampled peak JS heap is the largest of the opening, search, Pages, and Links
+  checkpoints, not all browser RAM or a continuous maximum. Renderer task duration
+  is not total system CPU.
 
 Small runs are sensitive to machine load. CI asserts result integrity and
 structural limits (e.g. connection counts, compressed cache behavior) rather

@@ -1,14 +1,9 @@
-## Site Audit 0.4.20
+## Site Audit 0.4.21
 
-- Start in a fix-first overview that shows what was actually checked.
-- Triage findings with a keyboard-friendly list, filters, evidence, and focused retests where available.
-- Inspect pages without leaving the URL list, and compare phrases across captured HTML and rendered text.
-- Compare scans with separate views of new, fixed, recurring, and not-rechecked findings.
-- Find saved sites and recent scans faster in the Windows and macOS apps.
+- Group repeated findings with matching evidence. Inspect individual pages, retest up to three examples, or verify every affected URL.
+- See verified fixed, still failing, and not rechecked outcomes in the original finding. Incomplete checks never count as fixes.
+- Choose Quick check, Verify a fix, or Full audit and see the expected scan scope up front.
+- Keep your selected finding, filters, and scroll position when switching to Pages and back.
+- Open link-heavy reports with less startup work. Links and captured text load on demand and remain available in standalone offline HTML.
 
-Site Audit for Apple silicon requires macOS 15 or later.
-
-- Pick an installed Chrome, Chromium, Edge, or Brave from Settings → General → Browser. Safari is shown as unsupported because scans use the Chrome DevTools Protocol.
-- Automatic selection uses Chrome for Testing. Everyday browsers run only after you select one, and scans use a temporary browser profile.
-
-Accessibility checks bundle [axe-core 4.12.1 source](https://github.com/dequelabs/axe-core/tree/v4.12.1) under the Mozilla Public License 2.0.
+Site Audit for Apple silicon requires macOS 15 or later. Browser checks use Chromium; Safari is not supported.

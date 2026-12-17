@@ -12,7 +12,9 @@ int main() {
     check(fs::create_directory(folder));
     Report report;
     report.target="https://example.com/";
-    for (auto url:{"https://example.com/a","https://example.com/b"}) report.add("warning","sample",url,"same");
+    Value shared;
+    shared["selector"]=".shared-navigation";
+    for (auto url:{"https://example.com/a","https://example.com/b"}) report.add("warning","sample",url,"same",{},0,{},shared);
     ReportRetests retests;
     write_html(folder/"embedded.html",report,&retests);
     check(retests.size()==1 && retests[0].first=="sample" && retests[0].second.size()==2);
@@ -48,11 +50,36 @@ int main() {
     check(args==std::vector<string>{"--max-pages","2","--deep"});
     check(profiles::preset_title(profiles::options(config,"https://test/"))=="Deep");
     Value options(Json::objectValue);
-    check(profiles::preset_title(options)=="Quick scan");
+    check(profiles::preset_title(options)=="Quick check");
     options["browser"]=true;
     check(profiles::preset_title(options)=="Browser checks");
     options["kind"]="robots";
     check(profiles::preset_title(options)=="Robots.txt");
+    using P=profiles::Preset;
+    options["journeys"]=true;
+    options["crux"]=true;
+    options["explore_pages"]=5;
+    profiles::apply_preset(options,P::quick);
+    auto quick=scan_profiles::arguments(options,profiles::wants_browser(options));
+    check(!profiles::wants_browser(options) && std::ranges::count(quick,"--explore-pages")==0 &&
+          std::ranges::count(quick,"--crux")==0 && std::ranges::count(quick,"--journeys")==0);
+    options.removeMember("explore_pages");
+    check(profiles::scope_summary(options)=="Up to 100 URLs get HTTP checks. No browser checks.");
+    profiles::apply_preset(options,P::full);
+    check(profiles::preset_title(options)=="Full audit" &&
+          profiles::scope_summary(options)=="Up to 250000 URLs get HTTP checks. Up to 3 URLs get browser checks.");
+    options["max_pages"]=80;
+    options["quality_pages"]=5;
+    check(profiles::scope_summary(options)=="Up to 80 URLs get HTTP checks. Up to 5 URLs get browser checks.");
+    profiles::apply_preset(options,P::verify);
+    check(profiles::preset_title(options)=="Verify a fix");
+    options["changes"]="/docs\n/learn";
+    auto verify=scan_profiles::arguments(options,true);
+    check(std::ranges::count(verify,"--browser-url")==2 && std::ranges::count(verify,"--changed-only")==1);
+    profiles::skip_browser(options);
+    verify=scan_profiles::arguments(options,false);
+    check(!profiles::wants_browser(options) && std::ranges::count(verify,"--changed")==2 &&
+          std::ranges::count(verify,"--browser-url")==0 && profiles::scope_summary(options).ends_with("No browser checks."));
     unsigned char pk[crypto_sign_PUBLICKEYBYTES],sk[crypto_sign_SECRETKEYBYTES];
     crypto_sign_keypair(pk,sk);
     char encoded[48];

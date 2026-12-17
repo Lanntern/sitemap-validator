@@ -48,19 +48,40 @@ def render_metrics(browser, path):
         session.send("Performance.enable")
         page.goto(path.as_uri())
         dcl = page.evaluate("performance.getEntriesByType('navigation')[0].domContentLoadedEventEnd")
-        metrics = {m["name"]: m["value"] for m in session.send("Performance.getMetrics")["metrics"]}
-        if page.locator("#findings > details, #finding-rows button[data-finding]").count() != 40:
+        def sample():
+            return {m["name"]: m["value"] for m in session.send("Performance.getMetrics")["metrics"]}
+
+        metrics = sample()
+        first_finding = page.locator("#findings > details, #finding-rows button[data-finding]")
+        if first_finding.count() != 40:
             raise RuntimeError("Findings did not render the first page")
         search = page.evaluate("""() => {
             const start = performance.now();
             window.auditFindingMatches('not-a-real-rule-text', 40);
             return performance.now() - start;
         }""")
+        search_metrics = sample()
+        # DCL records opening on the Overview. Measure separately the work
+        # moved to entering Pages, including its initial visible row render.
+        pages_start = page.evaluate("""() => {
+            const start = performance.now();
+            window.auditShowView('pages');
+            return start;
+        }""")
+        rows = page.locator("#page-rows tr")
+        rows.first.wait_for(state="visible")
+        pages_elapsed = page.evaluate("(start) => performance.now() - start", pages_start)
+        pages_metrics = sample()
+        rows.first.get_by_role("button").click()
+        page.get_by_role("button", name="Links", exact=True).click()
+        links_metrics = sample()
         if errors:
             raise RuntimeError(str(errors))
         return dict(startup_ms=dcl, renderer_task_ms=1000 * metrics["TaskDuration"],
                     dom_nodes=metrics["Nodes"], js_heap_bytes=metrics["JSHeapUsedSize"],
-                    first_no_match_search_ms=search)
+                    first_no_match_search_ms=search, first_pages_visible_ms=pages_elapsed,
+                    sampled_peak_js_heap_bytes=max(checkpoint["JSHeapUsedSize"] for checkpoint in
+                        (metrics, search_metrics, pages_metrics, links_metrics)))
 
 
 def main():

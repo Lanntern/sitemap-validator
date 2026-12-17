@@ -7,6 +7,7 @@
 #include <stop_token>
 
 namespace desktop {
+struct BrowserUnavailable : std::runtime_error { using std::runtime_error::runtime_error; };
 // UI thread only. Win32 continues to host timers, the job object and notifications.
 struct Shell {
     virtual const History& historyModel() const = 0;
@@ -36,6 +37,8 @@ struct Shell {
     virtual void configureSchedules(bool enabled) = 0;
     virtual std::wstring scheduleStatus(const string& target) = 0;
     virtual void retest(const string& rule, const std::set<string>& urls) = 0;
+    virtual void retestGroup(string id,const string& rule,const std::set<string>& urls,bool sample) = 0;
+    virtual Value takeGroupRetest() = 0;
     virtual ~Shell() = default;
 };
 bool runFluent(Shell& controller);

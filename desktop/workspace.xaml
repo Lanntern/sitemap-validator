@@ -88,10 +88,14 @@
           </Grid>
           <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
             <StackPanel Orientation="Horizontal" Spacing="7">
-              <DropDownButton x:Name="Mode" Content="Quick scan" AutomationProperties.Name="Scan preset"/>
+              <DropDownButton x:Name="Mode" Content="Quick check" AutomationProperties.Name="Scan preset"/>
               <DropDownButton x:Name="SiteMenu" Content="Site" AutomationProperties.Name="Save and schedule site"/>
             </StackPanel>
           </ScrollViewer>
+          <TextBlock x:Name="ScanScope" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+          <TextBox x:Name="VerifyPaths" Visibility="Collapsed" AcceptsReturn="True" TextWrapping="Wrap"
+                   MaxLength="12000" MaxHeight="110" Header="Affected paths"
+                   PlaceholderText="/docs/page (one per line, up to 20)"/>
           <TextBlock x:Name="ScheduleStatus" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
           <TextBlock x:Name="Notice" AutomationProperties.AutomationId="Notice" TextWrapping="Wrap"
                      Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
