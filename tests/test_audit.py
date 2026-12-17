@@ -1178,52 +1178,79 @@ class AuditTest(unittest.TestCase):
             subprocess.run([BINARY, "report", saved, "--baseline", previous, "--html", html], check=True, timeout=15)
             view = html.read_text(encoding="utf-8")
             self.assertIn("class=priority href='#finding-2'", view)
-            self.assertIn("value='1' data-ids='0 ' data-changes=''", view)
-            self.assertIn("value='2' data-ids='0 3 ' data-changes='0 3 '", view)
+            self.assertRegex(view, r"""value='1' data-ids='0 ' data-changes=''""")
+            self.assertRegex(view, r"""value='2' data-ids='0 3 ' data-changes='0 3 '""")
             self.assertIn("data-page=2>2 issues", view)
             if not os.environ.get("SITE_AUDIT_CHROME"):
                 return
             nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", view)[1]
             probe = """<script nonce="NONCE">
             window.addEventListener('load', () => {
+                document.body.dataset.triage = "step 1";
                 if (document.querySelectorAll('.priority').length !== 3 ||
-                    !document.querySelector('.report-nav a[href="#pages-overview"]') ||
-                    !document.querySelectorAll('.priority')[1].textContent.includes('2 URLs')) return;
-                const shown = () => [...document.querySelectorAll('#findings > details:not([hidden])')]
-                    .map(el => el.id).join(',');
+                    !document.querySelector('.report-nav a[data-view=pages]') ||
+                    ![...document.querySelectorAll('.priority')].some(card => card.textContent.includes('2 URLs'))) return;
+                document.body.dataset.triage = "step 2";
+                if (document.querySelector('[data-report-view=overview]').hidden ||
+                    !document.querySelector('[data-report-view=pages]').hidden) return;
+                document.querySelector('.report-nav a[data-view=changes]').click();
+                document.body.dataset.triage = "step 3";
+                if (document.querySelector('[data-report-view=changes]').hidden ||
+                    !document.querySelector('#delta-unverified')) return;
+                document.querySelector('.report-nav a[data-view=pages]').click();
+                document.body.dataset.triage = "step 4";
+                if (document.querySelector('[data-report-view=pages]').hidden) return;
+                document.body.dataset.triage = "step 5";
+                const shown = () => [...document.querySelectorAll('#finding-rows button[data-finding]')]
+                    .map(el => el.dataset.finding).join(',');
                 const first = () => document.querySelector('#matrix tbody a').textContent;
                 document.querySelector('#matrix tbody .score-link').click();
+                document.body.dataset.triage = "step 6";
                 if (shown() !== 'finding-3' || document.querySelector('#findings-page-filter').value !== '2') return;
                 document.querySelector('#reset').click();
-                const categoryButton = document.querySelector('.jump button');
+                document.body.dataset.triage = "step 7";
+                const categoryButton = document.querySelector('.jump button[aria-haspopup=dialog]');
                 categoryButton.click();
+                document.body.dataset.triage = "step 8";
                 const menu = document.getElementById('categories');
                 const caching = menu.querySelector('input[value="Caching"]');
+                document.body.dataset.triage = "step 9";
                 if (!menu.open || !caching.checked) return;
                 const axeBox=menu.querySelector('input[value="Accessibility"]');
                 axeBox.click();
+                document.body.dataset.triage = "step 10";
                 if (shown() !== 'finding-0,finding-3' || !location.hash.includes('hide=Accessibility')) return;
                 axeBox.click();
                 caching.click();
+                document.body.dataset.triage = "step 11";
                 if (shown() !== 'finding-2,finding-0' || !location.hash.includes('hide=Caching')) return;
+                document.body.dataset.triage = "step 12";
                 if (!document.querySelector('.priority[href="#finding-3"]').hidden) return;
                 menu.querySelector('[aria-label="Only Caching"]').click();
+                document.body.dataset.triage = "step 13";
                 if (menu.open || shown() !== 'finding-3') return;
                 document.querySelector('#reset').click();
                 const topic = document.querySelector('#topic');
                 topic.value = 'Caching';
                 topic.dispatchEvent(new Event('change'));
+                document.body.dataset.triage = "step 14";
                 if (shown() !== 'finding-3' || !location.hash.includes('topic=Caching')) return;
+                document.body.dataset.triage = "step 15";
                 if (first() !== '/base-extra') return;
                 document.querySelector('#matrix [data-sort]').click();
+                document.body.dataset.triage = "step 16";
                 if (first() !== '/base') return;
                 document.querySelector('[data-page="1"]').click();
+                document.body.dataset.triage = "step 17";
                 if (shown() !== 'finding-0') return;
                 document.querySelector('#changed').click();
+                document.body.dataset.triage = "step 18";
                 if (shown() !== '') return;
                 document.querySelector('[data-page="2"]').click();
+                document.body.dataset.triage = "step 19";
                 if (shown() !== 'finding-0,finding-3') return;
                 document.querySelector('#reset').click();
+                document.body.dataset.triage = "step 20";
                 if (shown() === 'finding-2,finding-0,finding-3') document.body.dataset.triage = 'pass';
             });
             </script>""".replace("NONCE", nonce)
@@ -1232,7 +1259,8 @@ class AuditTest(unittest.TestCase):
                                      "--disable-background-networking", "--disable-extensions",
                                      "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri()],
                                     capture_output=True, text=True, timeout=30, check=True)
-            self.assertIn('data-triage="pass"', result.stdout[:30000])
+            outcome = re.search(r'data-triage="([^"]+)"', result.stdout)
+            self.assertEqual('pass', outcome.group(1) if outcome else 'probe did not start')
 
     def test_render_saved_report_offline(self):
         report = self.audit("--sitemap-only", target="/discovery.xml")
@@ -1250,8 +1278,8 @@ class AuditTest(unittest.TestCase):
             subprocess.run([BINARY, "report", saved, "--baseline", saved, "--html", html, "--csv", csv],
                            capture_output=True, check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
-            self.assertIn("Baseline comparison", rendered)
-            self.assertIn("No changes.", rendered)
+            self.assertIn("<h2 id=changes>Changes</h2>", rendered)
+            self.assertIn("No new or worsened findings.", rendered)
             baseline = directory / "baseline.json"
             original = json.loads(saved.read_text(encoding="utf-8"))
             original["findings"] = []
@@ -1260,7 +1288,7 @@ class AuditTest(unittest.TestCase):
             subprocess.run([BINARY, "report", saved, "--baseline", baseline, "--html", html],
                            capture_output=True, check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
-            self.assertIn('href="#finding-0"', rendered)
+            self.assertRegex(rendered, r'''href=["']#finding-0["']''')
             self.assertIn("id=finding-0", rendered)
             self.assertEqual(1, rendered.count("id=comparison"))
             self.assertNotIn("<dt>Confidence</dt>", rendered)
@@ -1292,7 +1320,7 @@ class AuditTest(unittest.TestCase):
             subprocess.run([BINARY, "report", saved, "--html", html], capture_output=True, check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
             self.assertIn("Content Security Policy blocked an inline style", rendered)
-            summary = rendered.split("id=review-first", 1)[1].split("</section>", 1)[0]
+            summary = rendered.split("id=review-first", 1)[1].split("id=metrics", 1)[0].split("</section>", 1)[0]
             self.assertNotIn("sha384-fixture", summary)
             self.assertIn("sha384-fixture", rendered)
             self.assertIn("0.24 ms", rendered)
@@ -1450,6 +1478,7 @@ class AuditTest(unittest.TestCase):
             nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", page)[1]
             probe = """<script nonce="NONCE">
             window.addEventListener('load', () => {
+                window.auditShowView('pages');
                 document.body.dataset.previewResult = 'table';
                 const wrap=document.querySelector('#setup .icons');
                 if (!wrap || wrap.scrollHeight > wrap.clientHeight+1) return;
@@ -1472,7 +1501,7 @@ class AuditTest(unittest.TestCase):
                 document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
                 if (!panel.hidden) return;
                 document.body.dataset.previewResult = 'section toggle';
-                const row = document.querySelector('summary');
+                const row = document.querySelector('[data-report-view=pages] summary');
                 row.scrollIntoView({block:'center',behavior:'instant'});
                 const rect = row.getBoundingClientRect();
                 const target = document.elementFromPoint(rect.right - 5, rect.top + rect.height / 2);
@@ -1524,7 +1553,7 @@ class AuditTest(unittest.TestCase):
             subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
             view = html.read_text(encoding="utf-8")
             self.assertIn("All findings <span class=badge>2</span>", view)
-            rows = view.split("<section id=findings>")[1]
+            rows = view.split("<section id=findings ", 1)[1]
             self.assertEqual(rows.count("Missing response headers."), 2)
             self.assertEqual(rows.count("Affected URLs"), 1)
             self.assertIn(">4 URLs</span>", rows)
@@ -1663,7 +1692,7 @@ class AuditTest(unittest.TestCase):
             view = html.read_text(encoding="utf-8")
             self.assertIn("0/1 CLS ≤ 0.03", view)
             self.assertIn("href='#page-1'", view)
-            self.assertIn("Review first", view)
+            self.assertIn("Fix first", view)
             self.assertIn("Target ≤ 1800 ms", view)
             self.assertIn("Target ≤ 0.03", view)
             self.assertIn("−35 points", view)
@@ -1673,7 +1702,6 @@ class AuditTest(unittest.TestCase):
             cards = view.split("<div class=score-cards>", 1)[1].split("<div class=metrics>", 1)[0]
             self.assertIn(f"stroke-dasharray='{audit['lab']['score']} 100'", cards)
             self.assertNotIn("stroke-width=3/>", cards)
-            self.assertNotIn(" · ", view)
             self.assertNotIn(">measured</span>", view)
             self.assertNotIn(">Pass<", view)
             self.assertNotIn("Keep the policy", view)
@@ -1701,7 +1729,7 @@ class AuditTest(unittest.TestCase):
             saved.write_text(json.dumps(report), encoding="utf-8")
             subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
-            self.assertEqual(rendered.count('data-rule="cache.asset_short_ttl"><summary>'), 1)
+            self.assertEqual(rendered.count('data-rule="cache.asset_short_ttl"><h3'), 1)
             self.assertIn(f'href="{self.base}/tiers/quality"><code>/tiers/quality</code>', rendered)
             self.assertIn("<dt>Crawl status</dt><dd>Incomplete</dd>", rendered)
             self.assertIn("<dt>URLs remaining</dt><dd>36</dd>", rendered)

@@ -13,13 +13,9 @@
       <DropDownButton x:Name="ReportTools" AutomationProperties.Name="Report actions" ToolTipService.ToolTip="Report actions">
         <FontIcon Glyph="&#xE712;" FontSize="16"/>
       </DropDownButton>
-      <Button x:Name="Open" AutomationProperties.Name="Open in browser" ToolTipService.ToolTip="Open in browser" Style="{ThemeResource SubtleButtonStyle}">
-        <FontIcon Glyph="&#xE8A7;" FontSize="16"/>
-      </Button>
     </StackPanel>
   </ScrollViewer>
-  <Border x:Name="ReportFrame" Grid.Row="1" CornerRadius="12" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-          Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+  <Border x:Name="ReportFrame" Grid.Row="1" CornerRadius="12">
     <Grid x:Name="ReportSurface">
       <TextBlock x:Name="ReportStatus" Margin="16" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
     </Grid>

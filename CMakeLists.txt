@@ -123,7 +123,9 @@ if(BUILD_TESTING)
         if(SITE_AUDIT_WINUI AND SITE_AUDIT_UI_SMOKE)
             add_test(NAME desktop-winui COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_desktop_windows.py $<TARGET_FILE:site-audit-desktop> --winui-only)
-            set_tests_properties(desktop-winui PROPERTIES TIMEOUT 150 RESOURCE_LOCK desktop_window)
+            # Windows browser and WebView2 startup compete for the same hosted-runner resources.
+            set_tests_properties(audit-integration PROPERTIES RESOURCE_LOCK desktop_browser)
+            set_tests_properties(desktop-winui PROPERTIES TIMEOUT 150 RESOURCE_LOCK "desktop_window;desktop_browser")
         endif()
     endif()
 endif()

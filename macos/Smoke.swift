@@ -125,7 +125,10 @@ struct MacSmoke {
         workspace.address = target
         workspace.saveSite(name: "Fixture")
         try check(workspace.sites.count == 1, "Saved site did not persist")
-        workspace.startComposedScan()
+        try check(workspace.canRunSelectedScan, "A valid composer URL did not enable the primary action")
+        workspace.runSelectedScan()
+        try check(workspace.phase.canCancel && !workspace.canRunSelectedScan,
+                  "Primary action did not switch from Run scan to Cancel")
         try await finish(workspace)
         try check(workspace.records.count == 1, "First scan did not publish")
         let iconKey = ReportArchive.siteKey(target)
@@ -137,6 +140,7 @@ struct MacSmoke {
         let site = workspace.sites[0]
         workspace.selection = .site(site.id)
         try check(workspace.selectedReport?.id == workspace.records[0].id, "Saved site did not show latest scan")
+        try check(workspace.canRunSelectedScan, "Primary action did not follow the saved site")
         let past = Date(timeIntervalSinceNow: -9 * 86400)
         workspace.setSchedule(.weekly, for: site, now: past)
         let now = Date()
@@ -158,11 +162,14 @@ struct MacSmoke {
         guard let changes = workspace.comparison, changes.previousID == old.id else {
             throw SmokeFailure("Repeat scan did not open on its prior compatible baseline")
         }
+        try check(workspace.visibleHTML(recent) == changes.html, "Share or preview would open the un-compared report")
         let changesHTML = try String(contentsOf: changes.html, encoding: .utf8)
         try check(changesHTML.contains("<h2 id=changes>Changes</h2>") &&
                   (changesHTML.contains("<p>No changes.") || changesHTML.contains("<p>No new or worsened findings.</p>")),
                   "Repeat scan did not show a clean baseline summary")
         workspace.removeComparison()
+        try check(workspace.visibleHTML(recent) == workspace.availableHTML(recent),
+                  "Share or preview did not restore the single-scan view")
         workspace.compare(recent, with: old)
         try await finish(workspace)
         try check(workspace.comparison.map { FileManager.default.fileExists(atPath: $0.html.path) } == true,
