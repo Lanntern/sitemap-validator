@@ -226,7 +226,7 @@ struct Workspace {
     void findIssues() {
         if (!reportReady) return;
         browser.Focus(x::FocusState::Programmatic);
-        browser.CoreWebView2().ExecuteScriptAsync(L"(()=>{const e=document.getElementById('search');if(e){e.focus({preventScroll:true});e.scrollIntoView({block:'center'});e.select()}})()");
+        browser.CoreWebView2().ExecuteScriptAsync(L"(()=>{const e=document.getElementById('search');if(e){window.auditShowView?.('findings');e.focus({preventScroll:true});e.scrollIntoView({block:'center'});e.select()}})()");
     }
     void zoom(int delta) {
         reportZoom=delta?std::clamp(reportZoom+delta,75,175):100;
@@ -1393,6 +1393,7 @@ struct Workspace {
         if (!report || !browserReady) return;
         reportUri=L"https://site-audit-reports.invalid/"+report->file.filename().wstring();
         navigationId=0;
+        trace("report navigation requested");
         browser.CoreWebView2().Navigate(hstring(reportUri));
     }
     void onMessage(web::CoreWebView2WebMessageReceivedEventArgs const& event) {
@@ -1418,6 +1419,7 @@ struct Workspace {
         });
     }
     void configureBrowser() {
+        trace("WebView2 initialized");
         auto core=browser.CoreWebView2();
         core.SetVirtualHostNameToFolderMapping(L"site-audit-reports.invalid",hstring(reportDirectory.wstring()),
                                                web::CoreWebView2HostResourceAccessKind::Deny);
@@ -1515,6 +1517,7 @@ struct Workspace {
             browser=c::WebView2();
             browser.DefaultBackgroundColor(Color{0,0,0,0});
             get<c::Grid>(L"ReportSurface").Children().InsertAt(0,browser);
+            trace("initializing WebView2");
             initializing=browser.EnsureCoreWebView2Async();
         } catch (const std::exception& e) { trace(e.what()); unavailable(); }
         catch (const winrt::hresult_error& e) { trace(to_string(e.message())); unavailable(); }
@@ -1701,6 +1704,9 @@ struct Workspace {
                     throw std::runtime_error("Report surface has no rounded clip");
                 if (!get<c::TextBlock>(L"ReportStatus").Text().empty() || !get<c::TextBlock>(L"Notice").Text().empty())
                     throw std::runtime_error("Report loading remained visible after navigation");
+                const auto wasCompact=compact;
+                compact=false;
+                showSidebar(true);
                 resizeSidebar(312);
                 if (get<c::Grid>(L"Side").Width()!=std::clamp(root.ActualWidth()-400,184.0,312.0))
                     throw std::runtime_error("History sidebar did not resize");
@@ -1709,7 +1715,6 @@ struct Workspace {
                     !get<c::DropDownButton>(L"ShareReport").Flyout() ||
                     !button(L"TestBrowser").IsEnabled())
                     throw std::runtime_error("Scan, site, share or browser-test controls unavailable");
-                const auto wasCompact=compact;
                 compact=true;
                 showSidebar(true);
                 if (get<c::Grid>(L"Main").Visibility()!=hidden ||

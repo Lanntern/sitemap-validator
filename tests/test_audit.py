@@ -1478,6 +1478,7 @@ class AuditTest(unittest.TestCase):
             nonce = re.search("script-src 'nonce-([a-f0-9]{32})'", page)[1]
             probe = """<script nonce="NONCE">
             window.addEventListener('load', () => {
+                window.auditShowView('pages');
                 document.body.dataset.previewResult = 'table';
                 const wrap=document.querySelector('#setup .icons');
                 if (!wrap || wrap.scrollHeight > wrap.clientHeight+1) return;
@@ -1514,7 +1515,7 @@ class AuditTest(unittest.TestCase):
             html.write_text(page.replace("</main>", probe + "</main>"), encoding="utf-8")
             result = subprocess.run([os.environ["SITE_AUDIT_CHROME"], "--headless", "--no-first-run",
                                      "--disable-background-networking", "--disable-extensions",
-                                     "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri() + "#setup"],
+                                     "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri()],
                                     capture_output=True, text=True, timeout=30, check=True)
             outcome = re.search(r'data-preview-result="([^"]+)"', result.stdout)
             self.assertEqual("pass", outcome.group(1) if outcome else "probe did not start")

@@ -38,7 +38,7 @@ final class ReportNavigation: ObservableObject {
         guard let browser, ready else { return }
         browser.window?.makeFirstResponder(browser)
         let script = toSearch
-            ? "const field = document.getElementById('search'); field.scrollIntoView({block:'center'}); field.select(); field.focus();"
+            ? "window.auditShowView?.('findings'); const field = document.getElementById('search'); if (field) { field.scrollIntoView({block:'center'}); field.select(); field.focus(); }"
             : "window.scrollTo(0,0); document.activeElement?.blur();"
         browser.evaluateJavaScript("(() => { " + script + " })()", completionHandler: nil)
     }
