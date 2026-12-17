@@ -151,9 +151,10 @@ class FindingsWindowTest(unittest.TestCase):
                 page.evaluate("""urls => window.auditGroupRetestResult('finding-0',
                     Object.fromEntries(urls.map(url => [url, 'verified fixed'])))""", urls)
                 expect(card.locator(".group-result")).to_have_text("135 verified fixed · 0 still failing · 0 not rechecked")
-                # A non-mounted affected page still matches search without expanding URLs.
-                page.locator("#search").fill("shared-134")
-                expect(page.locator("#finding-rows button")).to_have_count(1)
+                # Match both the lazily mounted batch and URLs still in the template.
+                for route in ("shared-004", "shared-134"):
+                    page.locator("#search").fill(route)
+                    expect(page.locator("#finding-rows button")).to_have_count(1)
                 page2 = browser.new_page()
                 page2.goto(html.as_uri() + "#all-findings")
                 expect(page2.get_by_role("button", name="Verify all affected pages")).to_have_count(0)

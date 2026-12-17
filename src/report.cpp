@@ -2453,8 +2453,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         const auto i = group.first;
         const auto& issue = report.findings[i];
         const bool multiple = group.urls.size() > 1;
-        out << "<article id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
-            << "\"><h3 class=finding-heading><span class=tag>" << escape(severity_label(issue.severity)) << "</span> <strong class=finding-title>"
+        out << "<article id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code) << "\"";
+        if (group.urls.size()>3) out << " data-more-urls";
+        out << "><h3 class=finding-heading><span class=tag>" << escape(severity_label(issue.severity)) << "</span> <strong class=finding-title>"
             << escape(finding_heading(issue));
         if (issue.severity=="near_miss" && issue.evidence.isObject() && issue.evidence["margin"].isNumeric())
             out<<" +"<<display_number(issue.evidence["margin"].asDouble(),issue.code.ends_with("_ms")?2:3)<<(issue.code.ends_with("_ms")?" ms":"");
@@ -2464,13 +2465,16 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         if (group.regression) out << "<span data-regression>" << (multiple ? badge("Includes changes") : "") << "</span>";
         if (!multiple) for (const auto& status : group.urls.begin()->second) out << badge(status);
         out << "</h3><dl class=finding-meta><dt>" << (multiple ? "Affected URLs" : "Affected URL")
-            << "</dt><dd class=affected data-url-count=" << group.urls.size() << ">";
+            << "</dt><dd class=affected";
+        if (multiple) out << " data-url-count=" << group.urls.size();
+        out << ">";
         size_t ordinal=0;
         for (const auto& [address, statuses] : group.urls) {
             if (ordinal++==3 && group.urls.size()>3)
                 out << "<details class=affected-more><summary>Show remaining affected URLs (" << (group.urls.size()-3)
                     << ")</summary><template>";
-            out << "<div data-affected-url=\"" << escape(address) << "\">";
+            if (multiple) out << "<div data-affected-url=\"" << escape(address) << "\">";
+            else out << "<div>";
             report_url(out, address, origin);
             if (explorer_urls.contains(address) && (address.starts_with("https://") || address.starts_with("http://")))
                 out << " <button type=button data-inspect-finding>Inspect page</button>";
@@ -2586,6 +2590,7 @@ const findingCards=[...document.getElementById('finding-cards').content.children
 const reportHost=window.chrome?.webview??window.webkit?.messageHandlers;
 const affectedNodes = card => {
     const affected=card.querySelector('.affected');
+    if(!affected.hasAttribute('data-url-count'))return [...affected.children];
     const template=affected.querySelector('template');
     return [...affected.querySelectorAll('[data-affected-url]'),...(template ? template.content.children : [])];
 };
@@ -2735,6 +2740,7 @@ const rows = findingCards.map(element => {
   const following=element.nextElementSibling;
   return {element, packed: following?.tagName==='SCRIPT' ? following : null,
     regression: !!element.querySelector('[data-regression]'), baseText: element.textContent,
+    moreUrls: element.hasAttribute('data-more-urls'),
     severity: element.dataset.severity, rule: element.dataset.rule};
 });
 const evidenceEntities={'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&#39;':"'"};
@@ -2748,9 +2754,12 @@ function evidenceSearchText(source){
 }
 function findingContains(row, query){
     if (!query) return true;
-    if (row.fullText===undefined)
-        row.fullText=(row.baseText+(row.element.querySelector('.affected-more template')?.content.textContent||'')+
+    if (row.fullText===undefined) {
+        const more=row.moreUrls ? row.element.querySelector('.affected-more') : null;
+        row.fullText=(row.baseText+
+            (more ? more.textContent+' '+more.querySelector('template').content.textContent : '')+
             (row.packed ? evidenceSearchText(row.packed.textContent) : '')).toLowerCase();
+    }
     return row.fullText.includes(query);
 }
 function loadFindingEvidence(row){
