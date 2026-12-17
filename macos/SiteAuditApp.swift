@@ -713,7 +713,10 @@ struct ReportDetail: View {
             .padding(.horizontal, 16).padding(.vertical, 8)
             Divider()
             if let html = workspace.visibleHTML(report) {
-                ReportReader(url: html) { workspace.prepareRetest(report, values: $0) }
+                ReportReader(url: html, prepareRetest: { workspace.prepareRetest(report, values: $0) },
+                             verifyGroup: { values, completion in
+                                 workspace.verifyGroup(report, values: values, completion: completion)
+                             })
                     .id(html)
                     .transition(.opacity)
             } else if let result = workspace.displayedReport, result.id == report.id,

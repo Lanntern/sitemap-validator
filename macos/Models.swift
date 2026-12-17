@@ -167,21 +167,35 @@ struct ScanOptions: Codable, Equatable, Sendable {
         }
         let budget = limitPages ? pageBudget.clamped(to: ScanProfileLimits.range("max_pages", 1...250_000))
             : (mode == .deep ? 250_000 : ScanProfileLimits.number("max_pages", 100))
-        let targeted = verifyRoutes == true || focusedRule != nil
         let paths = (changedRoutes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let native: String
+        if focusedRule != nil {
+            if paths.isEmpty { return "Add affected paths, one per line." }
+            return requiresBrowser
+                ? "Retest the selected rule on the supplied paths. Browser checks enabled."
+                : "Retest the selected rule on the supplied paths. No browser checks."
+        }
+        let targeted = verifyRoutes == true
+        var result: String
         if targeted {
             if paths.isEmpty { return "Add affected paths, one per line." }
-            native = "HTTP checks on the supplied paths" + (budget < 20 ? " (up to \(budget))" : "") + ". "
+            result = "HTTP checks on the supplied paths" + (budget < 20 ? " (up to \(budget))" : "") + ". "
         } else {
-            native = "Up to \(budget.formatted()) URLs get HTTP checks. "
+            result = "Up to \(budget.formatted()) URLs get HTTP checks. "
         }
-        if !requiresBrowser { return native + "No browser checks." }
-        if targeted { return native + "Browser checks on the supplied paths." }
-        let rendered = strictQuality == true
-            ? (qualityPages ?? ScanProfileLimits.number("quality_pages", 3)).clamped(to: ScanProfileLimits.range("quality_pages", 1...20))
-            : (paths.isEmpty ? 2 : 7)
-        return native + "Up to \(rendered) URLs get browser checks."
+        if !requiresBrowser { result += "No browser checks." }
+        else if targeted { result += "Browser checks on the supplied paths." }
+        else {
+            let inferred = !(changedSince ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let count = inferred ? 5 : min(5, paths.split(whereSeparator: \.isNewline).filter {
+                !$0.trimmingCharacters(in: .whitespaces).isEmpty
+            }.count)
+            let rendered = strictQuality == true
+                ? (qualityPages ?? ScanProfileLimits.number("quality_pages", 3)).clamped(to: ScanProfileLimits.range("quality_pages", 1...20))
+                : 2 + count
+            result += "Up to \(rendered) URLs get browser checks."
+        }
+        if let pageSpeed, !pageSpeed.isEmpty { result += " Google PageSpeed is enabled separately." }
+        return result
     }
 
     func scanProfile() throws -> [String: Any] {

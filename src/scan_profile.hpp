@@ -124,6 +124,16 @@ inline bool wants_browser(const Value& options) {
     return !policy_only(options) && (options["browser"].asBool() || options["quality"].asBool() ||
         options["deep"].asBool() || options["experiments"].asBool());
 }
+inline unsigned line_count(std::string_view remaining) {
+    unsigned count=0;
+    while (!remaining.empty()) {
+        const auto line=remaining.find('\n');
+        if (!trim(remaining.substr(0,line)).empty()) ++count;
+        if (line==remaining.npos) break;
+        remaining.remove_prefix(line+1);
+    }
+    return count;
+}
 inline std::vector<string> arguments(const Value& options,bool browser) {
     std::vector<string> args;
     if (!options.isObject() ||
@@ -190,17 +200,8 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
     }
     if (!focused.empty() || targeted) {
         if (changes.empty()) throw ProfileError("Add at least one path to verify.");
-        if (targeted && focused.empty()) {
-            unsigned count=0;
-            std::string_view remaining(changes);
-            while (!remaining.empty()) {
-                const auto line=remaining.find('\n');
-                if (!trim(remaining.substr(0,line)).empty()) ++count;
-                if (line==remaining.npos) break;
-                remaining.remove_prefix(line+1);
-            }
-            if (count>20) throw ProfileError("Verify a fix accepts up to 20 paths. Use Full audit for broader checks.");
-        }
+        if (targeted && focused.empty() && line_count(changes)>20)
+            throw ProfileError("Verify a fix accepts up to 20 paths. Use Full audit for broader checks.");
         args.push_back("--changed-only");
         if (!focused.empty()) args.insert(args.end(),{"--retest",focused});
         if (browser) emit({"changes","","--browser-url",FieldKind::lines});

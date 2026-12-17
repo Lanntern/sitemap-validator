@@ -169,6 +169,12 @@ cmake --install build-windows --config Release --prefix site-audit-windows
 
 See [desktop invariants](desktop/invariants.md) for the state, layout and persistence guarantees tested by the build.
 
+## Desktop scan presets and verification
+
+- **Quick check** runs the native checks without opening Chromium. **Verify a fix** accepts up to 20 explicit paths and skips site-wide discovery; **Full audit** raises the HTTP and sitemap limits and samples pages for browser checks. The scan form shows the current scope before you start. Optional remote diagnostics remain separate.
+- Reports keep the full underlying findings while grouping repeated evidence in the Findings list. Expand a group's URL list to review individual pages. Use **Retest examples** to check up to three affected URLs, or **Verify all affected pages** to check the group in batches. The group only marks a page fixed after a complete, supported check. Unattempted, blocked, or inconclusive pages remain **not rechecked**. A recurrence of the same rule is kept as **still failing** and may need a closer look at that page.
+- **Inspect page** opens the Pages workspace; **Return to finding** restores the selected finding, active filters, and scroll position. HTML exports continue to work offline, including captured links and text. Running a retest requires the desktop app.
+
 ## Site Explorer
 
 Open **Pages** in a report to filter the URL inventory, inspect incoming and outgoing links, see redirect chains, and copy the filtered rows as CSV. Standalone HTML reports can download the CSV. Select **Changed fields** with a comparable earlier scan to review differences in metadata, canonical signals, status, crawl depth and other observed fields.

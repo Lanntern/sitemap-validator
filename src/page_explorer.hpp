@@ -15,7 +15,10 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     if (rows.empty()) return {};
     // Map keys are stable, so the graph shares canonical URL storage
     // with the inventory even before converting it to row indices.
-    std::map<std::string_view, std::set<std::string_view>> links;
+    struct UrlLess {
+        bool operator()(const string* left, const string* right) const { return *left < *right; }
+    };
+    std::map<const string*, std::vector<const string*>, UrlLess> links;
     struct Destination {
         std::string canonical;
         const std::string* key = nullptr;
@@ -25,7 +28,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     // reports with mostly unique URLs.
     std::unordered_map<std::string_view, Destination> normalized;
     constexpr size_t normalization_limit = 8192;
-    const auto add = [&](const string& source, const Value& destination, std::set<std::string_view>*& outgoing) {
+    const auto add = [&](const string& source, const Value& destination, std::vector<const string*>*& outgoing) {
         const char* begin;
         const char* end;
         if (source.empty() || !destination.getString(&begin, &end)) return;
@@ -48,19 +51,19 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             if (next.canonical.empty() || next.canonical == source) return;
             next.key = &rows.try_emplace(std::move(next.canonical)).first->first;
         }
-        if (!outgoing) outgoing = &links[rows.try_emplace(source).first->first];
-        outgoing->insert(*next.key);
+        if (!outgoing) outgoing = &links[&rows.try_emplace(source).first->first];
+        outgoing->push_back(next.key);
     };
     for (const auto& entry : report.diagnostics["crawl_edges"]) {
         if (!entry.isArray() || entry.empty() || !entry[0].isString()) continue;
         const auto source = entry[0].asString();
-        std::set<std::string_view>* outgoing = nullptr;
+        std::vector<const string*>* outgoing = nullptr;
         for (Json::ArrayIndex i = 1; i < entry.size(); ++i) add(source, entry[i], outgoing);
     }
     const auto add_pages = [&](const Value& pages, const char* key) {
         for (const auto& page : pages) {
             const auto source = page["url"].asString();
-            std::set<std::string_view>* outgoing = nullptr;
+            std::vector<const string*>* outgoing = nullptr;
             for (const auto& value : page[key]) add(source, value, outgoing);
         }
     };
@@ -71,19 +74,29 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     // integer row ID instead of repeating long URLs twice per edge.
     if (!links.empty()) {
         struct RowIndex { Json::ArrayIndex id; Value* row; };
-        std::unordered_map<std::string_view, RowIndex> ids;
+        std::unordered_map<const string*, RowIndex> ids;
         ids.reserve(rows.size());
+        std::vector<Value*> by_id;
+        by_id.reserve(rows.size());
         for (auto& [url,row] : rows) {
             const auto next = static_cast<Json::ArrayIndex>(ids.size());
-            ids.emplace(url, RowIndex{next, &row});
+            ids.emplace(&url, RowIndex{next, &row});
+            by_id.push_back(&row);
         }
         for (const auto& [source, destinations] : links) {
             const auto& from = ids.at(source);
             auto& outgoing = (*from.row)["outlinks"];
-            for (const auto& destination : destinations) {
-                const auto& to = ids.at(destination);
-                outgoing.append(to.id);
-                (*to.row)["inlinks"].append(from.id);
+            // The input can contain duplicate edges across browser, crawl
+            // and sitemap capture. Sort once using stable row IDs rather than
+            // allocating a separate tree node and comparing paths on every edge.
+            std::vector<Json::ArrayIndex> target_ids;
+            target_ids.reserve(destinations.size());
+            for (const auto* destination : destinations) target_ids.push_back(ids.at(destination).id);
+            std::ranges::sort(target_ids);
+            target_ids.erase(std::unique(target_ids.begin(), target_ids.end()), target_ids.end());
+            for (const auto id : target_ids) {
+                outgoing.append(id);
+                (*by_id[id])["inlinks"].append(from.id);
             }
         }
         links.clear();
@@ -167,16 +180,46 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     std::ostream json(&buffer);
     json.exceptions(std::ios::badbit | std::ios::failbit);
     const std::unique_ptr<Json::StreamWriter> stream(writer.newStreamWriter());
+    // Keep the search/list model lightweight. Captured text and adjacency
+    // are emitted in bounded chunks and are only parsed when their view opens.
+    constexpr size_t detail_chunk = 16;
+    std::map<size_t, Value> link_chunks, text_chunks;
+    size_t index = 0;
     for (auto& [url,row] : rows) {
-        if (!urls.empty()) json << ',';
+        if (index) json << ',';
         urls.insert(url);
         if (changes.isObject() && changes.isMember(url)) row["changes"] = changes[url];
+        if (row.isMember("inlinks")) row["observed_inlinks"] = row["inlinks"].size();
+        if (row.isMember("rendered_text")) row["has_rendered_text"] = true;
+        const auto pack = [&](auto& chunks, std::initializer_list<const char*> keys) {
+            Value data(Json::objectValue);
+            for (const auto* key : keys) {
+                Value field;
+                if (row.removeMember(key, &field)) data[key] = std::move(field);
+            }
+            if (!data.empty()) {
+                auto& chunk = chunks[index / detail_chunk];
+                chunk[std::to_string(index % detail_chunk)] = std::move(data);
+            }
+        };
+        pack(link_chunks, {"inlinks", "outlinks"});
+        pack(text_chunks, {"source_text", "rendered_text"});
         Value item(Json::arrayValue);
         item.append(url);
         item.append(std::move(row));
         stream->write(item, &json);
+        ++index;
     }
     out << "]</script>";
+    const auto write_chunks = [&](const char* kind, const auto& chunks) {
+        for (const auto& [id,data] : chunks) {
+            out << "<script id=page-" << kind << '-' << id << " type=application/json>";
+            stream->write(data, &json);
+            out << "</script>";
+        }
+    };
+    write_chunks("links", link_chunks);
+    write_chunks("text", text_chunks);
     const auto& date = report.diagnostics["search_console"]["analytics"];
     if (date["start_date"].isString() && date["end_date"].isString())
         out << "<p>Search Console dates " << text_ops::escape_html(date["start_date"].asString()) << " to "
@@ -185,11 +228,37 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
 (() => {
     const byId = id => document.getElementById(id);
     const model = byId('page-model');
-    const pages = JSON.parse(model.textContent);
-    model.remove();
-    const byUrl = new Map(pages);
-    window.auditPageMatches=query=>pages.filter(([url,row])=>[url,row.title,row.rendered_title]
-        .some(value=>value?.toLowerCase().includes(query))).slice(0,20).map(([url])=>url);
+    let pages, byUrl, indexByUrl;
+    function loadPages() {
+        if (pages) return;
+        pages = JSON.parse(model.textContent);
+        model.remove();
+        byUrl = new Map(pages);
+        indexByUrl = new Map(pages.map(([url],index)=>[url,index]));
+        buildChangedFilters();
+    }
+    const chunkSize = )HTML" << detail_chunk << R"HTML(;
+    const detailCache = {};
+    function pageDetail(kind,url) {
+        const index = indexByUrl.get(url);
+        const id = Math.floor(index / chunkSize);
+        let chunk = detailCache[kind];
+        if (chunk?.id !== id) {
+            const node = byId('page-'+kind+'-'+id);
+            chunk = detailCache[kind] = {id,data:node ? JSON.parse(node.textContent) : {}};
+        }
+        return chunk.data[index % chunkSize] || {};
+    }
+    window.auditPageMatches=query=>{
+        loadPages();
+        const matches = [];
+        for (const [url,row] of pages) {
+            if (![url,row.title,row.rendered_title].some(value=>value?.toLowerCase().includes(query))) continue;
+            matches.push(url);
+            if (matches.length === 20) break;
+        }
+        return matches;
+    };
     window.auditOpenPage=(url,trigger)=>open(url,trigger);
     const query = byId('page-query'), filter = byId('page-filter'), sort = byId('page-sort');
     const workspace = byId('page-workspace'), inspector = byId('page-detail'), title = byId('page-heading'), fields = byId('page-fields');
@@ -201,7 +270,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             .find(node => node.dataset.browserDetailUrl === url);
         return node?.querySelector('[id^="page-"]');
     }
-    const inlinks = row => row.inlinks?.length ?? row.inlink_count;
+    const inlinks = row => row.observed_inlinks ?? row.inlink_count;
     const size = 40;
     let offset = 0, selection = [], selectedUrl, opener, findingOpener;
     const returnFinding = byId('page-return-finding');
@@ -227,19 +296,21 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         description:'Meta description',link_depth:'Crawl depth',rendered_title:'Rendered title',
         rendered_description:'Rendered description',rendered_canonical:'Rendered canonical',
         headings:'H1 count',inlink_count:'Crawl inlinks',outlink_count:'Crawl outlinks',word_count:'Rendered word count',main_content_fingerprint:'Main content'};
-    const changedFields = new Set();
-    for (const [,row] of pages) if (row.changes)
-        for (const key of Object.keys(row.changes)) changedFields.add(key);
-    if (changedFields.size) {
-        const group = make('optgroup');
-        group.label = 'Changed field';
-        for (const [key,name] of Object.entries(names)) {
-            if (!changedFields.has(key)) continue;
-            const option = make('option',name);
-            option.value = 'changed:' + key;
-            group.append(option);
+    function buildChangedFilters() {
+        const changedFields = new Set();
+        for (const [,row] of pages) if (row.changes)
+            for (const key of Object.keys(row.changes)) changedFields.add(key);
+        if (changedFields.size) {
+            const group = make('optgroup');
+            group.label = 'Changed field';
+            for (const [key,name] of Object.entries(names)) {
+                if (!changedFields.has(key)) continue;
+                const option = make('option',name);
+                option.value = 'changed:' + key;
+                group.append(option);
+            }
+            filter.append(group);
         }
-        filter.append(group);
     }
     function field(name,value) {
         if (value == null) return;
@@ -329,12 +400,13 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         fields.replaceChildren();
         sections.replaceChildren();
         fields.hidden = view !== 'overview';
-        if (view === 'text') { crawlerText(row); return; }
+        if (view === 'text') { crawlerText({...row,...pageDetail('text',url)}); return; }
         if (view === 'links') {
-            if (!row.inlinks?.length && !row.outlinks?.length && !row.links_limited)
+            const detail = pageDetail('links',url);
+            if (!detail.inlinks?.length && !detail.outlinks?.length && !row.links_limited)
                 sections.append(make('p','No incoming or outgoing links observed in this scan.'));
-            links('Inlinks',row.inlinks);
-            links('Outlinks',row.outlinks,row.links_limited);
+            links('Inlinks',detail.inlinks);
+            links('Outlinks',detail.outlinks,row.links_limited);
             return;
         }
         field('HTTP',row.status === 0 ? 'Fetch failed' : row.status ?? 'Not captured');
@@ -389,7 +461,11 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         }
     }
     function open(url, trigger) {
-        if (!byUrl.has(url)) return;
+        if (!byUrl?.has(url)) {
+            loadPages();
+            if (!byUrl.has(url)) return;
+        }
+        mountDirectory();
         if (trigger?.matches('[data-inspect-finding]')) {
             findingOpener = trigger;
             returnFinding.hidden = false;
@@ -440,7 +516,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
                 case 'errors': return row.status === 0 || row.status >= 400;
                 case 'changed': return Boolean(row.changes);
                 case 'browser': return Boolean(row.browser_tested);
-                case 'rendered': return Boolean(row.rendered_text);
+                case 'rendered': return Boolean(row.has_rendered_text);
                 case 'listed': return row.sitemap === true;
                 default: return !filter.value.startsWith('changed:') || Boolean(row.changes?.[filter.value.slice(8)]);
             }
@@ -526,7 +602,30 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         link.click();
         setTimeout(() => { URL.revokeObjectURL(link.href);link.remove(); },5000);
     });
-    update();
+    let painted = false;
+    function mountDirectory() {
+        if (painted) return;
+        painted = true;
+        loadPages();
+        update();
+    }
+    window.addEventListener('beforeprint',mountDirectory);
+    const pane = workspace.closest('[data-report-view]');
+    if (pane) {
+        const watcher = new MutationObserver(() => {
+            if (!pane.hidden) {
+                watcher.disconnect();
+                mountDirectory();
+            }
+        });
+        watcher.observe(pane,{attributes:true,attributeFilter:['hidden']});
+        document.addEventListener('DOMContentLoaded',() => {
+            if (!pane.hidden) {
+                watcher.disconnect();
+                mountDirectory();
+            }
+        }, {once:true});
+    } else mountDirectory();
 })();
 </script>)HTML";
     return urls;

@@ -47,12 +47,13 @@ final class ReportNavigation: ObservableObject {
 struct ReportReader: View {
     let url: URL
     let prepareRetest: ([String]) -> Void
+    let verifyGroup: ([String], @escaping ([String: String], String) -> Void) -> Void
     @StateObject private var navigation = ReportNavigation()
     @AppStorage("reportTextZoom") private var zoom = 100
 
     var body: some View {
         VStack(spacing: 0) {
-            LocalReportView(url: url, navigation: navigation, zoom: max(75, min(175, zoom)))
+            LocalReportView(url: url, navigation: navigation, zoom: max(75, min(175, zoom)), verifyGroup: verifyGroup)
                 .quickLookPreview($navigation.preview)
                 .onChange(of: navigation.retest) { _, value in
                     guard let value else { return }
@@ -99,8 +100,9 @@ struct LocalReportView: NSViewRepresentable {
 
     let navigation: ReportNavigation
     let zoom: Int
+    let verifyGroup: ([String], @escaping ([String: String], String) -> Void) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(navigation) }
+    func makeCoordinator() -> Coordinator { Coordinator(navigation, verifyGroup: verifyGroup) }
 
     func makeNSView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
@@ -108,6 +110,7 @@ struct LocalReportView: NSViewRepresentable {
         configuration.userContentController.add(context.coordinator, name: "previewImage")
         configuration.userContentController.add(context.coordinator, name: "categoryPrefs")
         configuration.userContentController.add(context.coordinator, name: "prepareRetest")
+        configuration.userContentController.add(context.coordinator, name: "prepareGroupRetest")
         configuration.userContentController.addUserScript(WKUserScript(
             source: """
             document.documentElement.dataset.embedded = 'true';
@@ -126,6 +129,7 @@ struct LocalReportView: NSViewRepresentable {
     func updateNSView(_ view: WKWebView, context: Context) {
         view.pageZoom = CGFloat(zoom) / 100
         let coordinator = context.coordinator
+        coordinator.verifyGroup = verifyGroup
         guard coordinator.file != url else { return }
         coordinator.file = url
         view.loadFileURL(url, allowingReadAccessTo: url)
@@ -135,6 +139,7 @@ struct LocalReportView: NSViewRepresentable {
         view.configuration.userContentController.removeScriptMessageHandler(forName: "previewImage")
         view.configuration.userContentController.removeScriptMessageHandler(forName: "categoryPrefs")
         view.configuration.userContentController.removeScriptMessageHandler(forName: "prepareRetest")
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "prepareGroupRetest")
         view.stopLoading()
         view.navigationDelegate = nil
     }
@@ -145,6 +150,20 @@ struct LocalReportView: NSViewRepresentable {
                   message.webView?.url?.standardizedFileURL.path == file?.standardizedFileURL.path else { return }
             if message.name == "prepareRetest" {
                 controls.retest = message.body as? [String]
+                return
+            }
+            if message.name == "prepareGroupRetest" {
+                guard let values = message.body as? [String], let id = values.first,
+                      id.range(of: "^finding-[0-9]{1,16}$", options: .regularExpression) != nil else { return }
+                let loaded = file
+                verifyGroup(values) { [weak self] statuses, note in
+                    guard let self, self.file == loaded, self.controls.browser?.url?.standardizedFileURL.path ==
+                          loaded?.standardizedFileURL.path else { return }
+                    self.controls.browser?.callAsyncJavaScript(
+                        "window.auditGroupRetestResult?.(id, results, note)",
+                        arguments: ["id": id, "results": statuses, "note": note], in: nil, in: .page,
+                        completionHandler: nil)
+                }
                 return
             }
             if message.name == "categoryPrefs" {
@@ -165,7 +184,13 @@ struct LocalReportView: NSViewRepresentable {
         var file: URL?
         let controls: ReportNavigation
 
-        init(_ controls: ReportNavigation) { self.controls = controls }
+        var verifyGroup: ([String], @escaping ([String: String], String) -> Void) -> Void
+
+        init(_ controls: ReportNavigation,
+             verifyGroup: @escaping ([String], @escaping ([String: String], String) -> Void) -> Void) {
+            self.controls = controls
+            self.verifyGroup = verifyGroup
+        }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard controls.browser === webView else { return }

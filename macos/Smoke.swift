@@ -34,8 +34,14 @@ struct MacSmoke {
         preset.applyPreset(.browser)
         try check(preset.presetTitle == "Browser checks" && preset.strictQuality == nil && preset.experiments == nil,
                   "Browser preset retained experimental checks")
+        preset.browserScenarios = true
+        preset.stagingJourneys = true
+        preset.cruxFieldData = true
         preset.applyPreset(.quick)
-        try check(!preset.requiresBrowser, "Quick scan must not start a browser")
+        let quick = try preset.scanProfile()
+        try check(!preset.requiresBrowser && quick["browser"] as? Bool == false &&
+                  quick["crux"] == nil && quick["journeys"] == nil,
+                  "Quick check must not start local or advanced browser checks")
         try check(preset.scopeSummary.contains("100") && preset.scopeSummary.hasSuffix("No browser checks."),
                   "Quick check scope must state the native budget and no browser")
         preset.applyPreset(.full)

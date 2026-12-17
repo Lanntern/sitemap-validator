@@ -1,3 +1,4 @@
+#include "retest.hpp"
 #include "audit.hpp"
 #include "shell.hpp"
 #include "resource.h"
@@ -362,14 +363,40 @@ class Window final : public desktop::Shell {
         }
     }
 
+    struct GroupRetest {
+        string id,rule,target;
+        std::vector<string> routes;
+        size_t next=0;
+        Value results{Json::objectValue};
+    };
+    std::optional<GroupRetest> groupRetest;
+    Value groupRetestResult;
+
+    void completeGroupRetest(const string& note={}) {
+        if (!groupRetest) return;
+        groupRetestResult["id"]=groupRetest->id;
+        groupRetestResult["results"]=std::move(groupRetest->results);
+        groupRetestResult["note"]=note;
+        groupRetest.reset();
+    }
+
+    void startGroupBatch() {
+        auto& current=*groupRetest;
+        const auto begin=current.next;
+        current.next=std::min(begin+5,current.routes.size());
+        const std::vector<string> routes(current.routes.begin()+begin,current.routes.begin()+current.next);
+        start({}, {}, current.rule, routes, current.target);
+        if (idle()) throw std::runtime_error("The verification scan did not start.");
+    }
+
     void start(string scheduled={},win::Handle lock={},const string& rule={},
-               const std::vector<string>& routes={}) {
+               const std::vector<string>& routes={},const string& groupTarget={}) {
         if (!idle()) return;
         auto length = modern ? 0 : GetWindowTextLengthW(control(url));
         std::wstring input(static_cast<size_t>(length) + 1, L'\0');
         if (modern) input=address;
         else input.resize(GetWindowTextW(control(url), input.data(), length + 1));
-        auto text = scheduled.empty()?trim(win::utf8(input)):scheduled;
+        auto text = !groupTarget.empty()?groupTarget:scheduled.empty()?trim(win::utf8(input)):scheduled;
         if (!text.empty() && text.find("://") == string::npos) text = "https://" + text;
         auto target = parse_url(text);
         if (!target || target->fragment || text.size() > 2047) {
@@ -398,13 +425,19 @@ class Window final : public desktop::Shell {
         const auto config=profiles::settings(data);
         auto opts=scheduled.empty() && modern && interactiveOptions.isObject()
             ? std::exchange(interactiveOptions,Value{}) : profiles::options(config,target->absolute);
+        if (!groupTarget.empty()) {
+            opts=Value(Json::objectValue);
+            opts["browser"]=rule!="page.redirect" && rule!="page.fetch";
+            opts["quality"]=rule.starts_with("a11y.") || rule.starts_with("performance.");
+            opts["diagnostics"]=false;
+        }
         if (!rule.empty()) opts.removeMember("focused_rule");
         if (!opts.isMember("diagnostics")) opts["diagnostics"]=true;
         if (!headless) {
             args.push_back(L"--progress");
             offset=0;
             lastProgress=Value();
-            if (modern && scheduled.empty() && mode>0) {
+            if (groupTarget.empty() && modern && scheduled.empty() && mode>0) {
                 opts["browser"]=mode>=2;
                 opts["quality"]=mode>=3;
                 opts["deep"]=mode>=4;
@@ -433,6 +466,8 @@ class Window final : public desktop::Shell {
         if (useBrowser && (opts["quality"].asBool() || opts["deep"].asBool() || opts["experiments"].asBool())) {
             const auto script=executable_directory()/"axe.min.js";
             if (fs::is_regular_file(script)) args.insert(args.end(),{L"--axe-script",script.wstring()});
+            else if (!groupTarget.empty() && retests::axe_rule(rule))
+                throw std::runtime_error("The accessibility checker is unavailable.");
         }
         if (useBrowser) {
             args.insert(args.end(), {L"--browser", selectedBrowser->wstring()});
@@ -440,7 +475,7 @@ class Window final : public desktop::Shell {
         }
         auto input_stream = win::file(L"NUL", GENERIC_READ, OPEN_EXISTING);
         auto output_stream = win::file(path / L"execution.log", GENERIC_WRITE, CREATE_NEW);
-        const bool recoverable=scheduled.empty() && !headless;
+        const bool recoverable=groupTarget.empty() && scheduled.empty() && !headless;
         if (recoverable) {
             Value checkpoint;
             checkpoint["target"]=target->absolute;
@@ -496,6 +531,33 @@ class Window final : public desktop::Shell {
         auto& current = active ? *active : stopped->scan;
         if (!current.worker.finished()) return;
         if (!headless) KillTimer(window,poll_scan);
+        if (groupRetest) {
+            const bool closing=stopped && stopped->close_window;
+            string note;
+            try {
+                const auto status=current.worker.wait();
+                if (stopped) note="Verification cancelled";
+                else if (status>3 || status==2) note="A verification batch could not run";
+                else {
+                    const auto output=read_json(current.files.get()/"report.json");
+                    const auto& pages=output["diagnostics"]["retest_pages"];
+                    if (!pages.isNull() && !pages.isObject())
+                        throw std::runtime_error("Invalid verification result.");
+                    if (pages.isObject()) for (auto it=pages.begin();it!=pages.end();++it) {
+                        if (*it=="verified fixed" || *it=="still failing") groupRetest->results[it.name()]=*it;
+                    }
+                }
+            } catch (const std::exception& e) { note=e.what(); }
+            state.emplace<Idle>();
+            if (note.empty() && groupRetest->next<groupRetest->routes.size()) {
+                try { startGroupBatch(); return; }
+                catch (const std::exception& e) { note=e.what(); }
+            }
+            completeGroupRetest(note);
+            if (closing) DestroyWindow(window);
+            else { refresh_controls(); updateShell(); }
+            return;
+        }
         bool successful=false;
         std::wstring reportKey;
         try {
@@ -947,6 +1009,32 @@ public:
         notice.clear();
         start({}, {}, rule, routes);
     }
+
+    void retestGroup(string id,const string& rule,const std::set<string>& urls,bool sample) override {
+        groupRetestResult=Value();
+        const auto selected=scans.selected();
+        const auto target=selected?parse_url(selected->target):std::nullopt;
+        if (!idle() || groupRetest || !target || !retests::supports_group(rule)) {
+            groupRetestResult["id"]=id;
+            groupRetestResult["note"]="Open the source report and wait for the other scan to finish.";
+            return;
+        }
+        groupRetest=GroupRetest{std::move(id),rule,target->absolute,{}};
+        for (const auto& address:urls) {
+            auto parsed=parse_url(address);
+            if (!parsed || parsed->origin!=target->origin || parsed->fragment || address.size()>2047) {
+                completeGroupRetest("The report contains an unsupported page URL.");
+                return;
+            }
+            groupRetest->routes.push_back(parsed->absolute);
+            if (sample && groupRetest->routes.size()==3) break;
+        }
+        if (groupRetest->routes.empty()) { completeGroupRetest("No eligible pages."); return; }
+        try { startGroupBatch(); }
+        catch (const std::exception& e) { completeGroupRetest(e.what()); }
+    }
+
+    Value takeGroupRetest() override { return std::exchange(groupRetestResult,Value()); }
 
     int runScheduled() {
         headless=true;

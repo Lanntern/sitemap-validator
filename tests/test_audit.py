@@ -422,8 +422,17 @@ class AuditTest(unittest.TestCase):
                 self.assertEqual(status, report["diagnostics"]["retest_status"])
                 self.assertEqual("http", report["diagnostics"]["retest_strategy"])
                 self.assertEqual(1, report["diagnostics"]["retest_requested"])
+                page_status={"reproduced":"still failing","passed":"verified fixed","inconclusive":"not rechecked"}
+                self.assertEqual({self.base+route: page_status[status]}, report["diagnostics"]["retest_pages"])
                 self.assertFalse(report["sitemaps"])
                 self.assertEqual(1, len(report["pages"]))
+
+    def test_focused_retest_keeps_mixed_coverage_per_page(self):
+        report = self.audit("--changed-only", "--changed", "/jump", "--changed", "/good",
+                            "--changed", "/gone", "--retest", "page.redirect", "--fail-on", "never")
+        self.assertEqual("reproduced", report["diagnostics"]["retest_status"])
+        self.assertEqual({self.base+"/jump": "still failing", self.base+"/good": "verified fixed",
+                          self.base+"/gone": "not rechecked"}, report["diagnostics"]["retest_pages"])
 
     def test_shared_archive_restores_legacy_mac_and_rejects_damage(self):
         for legacy_mac in (False, True):
@@ -1092,12 +1101,17 @@ class AuditTest(unittest.TestCase):
             second = self.audit(*args, "--baseline", str(baseline), "--html", str(output), target="/discovery.xml")
             self.assertEqual(17, second["diagnostics"]["search_analytics_pages"][target]["clicks"])
             self.assertNotIn("https://other.invalid/", second["diagnostics"]["search_analytics_pages"])
-            model = re.search(r'<script id=page-model[^>]*>(.*?)</script>', output.read_text(encoding="utf-8"), re.S)
+            html = output.read_text(encoding="utf-8")
+            model = re.search(r'<script id=page-model[^>]*>(.*?)</script>', html, re.S)
             self.assertIn(r'\u003c/script>', model[1])
             pages = json.loads(model[1])
             rows = dict(pages)
-            self.assertIn(self.base + "/", [pages[i][0] for i in rows[target]["inlinks"]])
-            self.assertIn(target, [pages[i][0] for i in rows[self.base + "/"]["outlinks"]])
+            self.assertNotIn("inlinks", rows[target])
+            self.assertNotIn("outlinks", rows[self.base + "/"])
+            ids = {url: i for i, (url, _) in enumerate(pages)}
+            links = json.loads(re.search(r'<script id=page-links-0[^>]*>(.*?)</script>', html, re.S)[1])
+            self.assertIn(self.base + "/", [pages[i][0] for i in links[str(ids[target])]["inlinks"]])
+            self.assertIn(target, [pages[i][0] for i in links[str(ids[self.base + "/"])]["outlinks"]])
             self.assertEqual(17, rows[target]["traffic"]["clicks"])
             self.assertEqual("Old fixture title </script><img src=x> & café", rows[target]["changes"]["title"]["before"])
 
@@ -1191,7 +1205,8 @@ class AuditTest(unittest.TestCase):
             {"requested_url": url, "quality": {"lab": {"score": score}, "cache": {"score": 80},
                                               "accessibility": {"score": 99}}}
             for url, score in zip(urls, [95, 30, None])]
-        shared = {"code": "headers.example", "message": "Same rule", "severity": "warning"}
+        shared = {"code": "headers.example", "message": "Same rule", "severity": "warning",
+                  "evidence": {"header": "fixture-missing"}}
         report["findings"] = [dict(shared, url=urls[0]), dict(shared, url=urls[1]),
                               {"code": "a11y.example", "message": "Urgent", "severity": "error", "url": urls[2]},
                               {"code": "cache.example", "message": "Shared asset", "severity": "warning",

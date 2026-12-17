@@ -30,25 +30,36 @@ inline string scope_summary(const Value& options) {
     if (kind=="sitemap") return "Sitemap files only. No page HTTP or browser checks.";
     if (kind=="robots") return "Robots.txt only. No page HTTP or browser checks.";
     if (kind=="llms") return "LLMs.txt and its linked resources. No browser checks.";
-    const bool targeted=options.get("verify_routes",false).asBool() ||
-        !options.get("focused_rule","").asString().empty();
-    const auto fallback=kind=="full"?250000:100;
+    const auto focused=options.get("focused_rule","").asString();
+    const bool targeted=options.get("verify_routes",false).asBool();
+    const auto fallback=kind=="full"?250000:scan_profiles::default_value("max_pages");
     const auto budget=options.get("max_pages",fallback).asUInt();
+    const auto routes=trim(options.get("changes","").asString());
+    const bool useBrowser=scan_profiles::wants_browser(options);
+    if (!focused.empty()) return routes.empty()?"Add affected paths, one per line.":
+        (useBrowser?"Retest the selected rule on the supplied paths. Browser checks enabled.":
+                    "Retest the selected rule on the supplied paths. No browser checks.");
     string result;
     if (targeted) {
-        const auto routes=trim(options.get("changes","").asString());
         if (routes.empty()) return "Add affected paths, one per line.";
         result="HTTP checks on the supplied paths";
         if (budget<20) result+=" (up to "+std::to_string(budget)+")";
         result+=". ";
     } else result="Up to "+std::to_string(budget)+" URLs get HTTP checks. ";
-    if (!scan_profiles::wants_browser(options)) return result+"No browser checks.";
-    if (targeted) return result+"Browser checks on the supplied paths.";
-    const bool strict=options["quality"].asBool() || options["deep"].asBool() || options["experiments"].asBool();
-    const auto extra=options.get("explore_pages",0).asUInt();
-    const auto changed=trim(options.get("changes","").asString());
-    const auto count=(strict?options.get("quality_pages",3).asUInt():(changed.empty()?2:7))+extra;
-    return result+"Up to "+std::to_string(count)+" URLs get browser checks.";
+    if (!useBrowser) result+="No browser checks.";
+    else if (targeted) result+="Browser checks on the supplied paths.";
+    else {
+        const bool strict=options["quality"].asBool() || options["deep"].asBool() || options["experiments"].asBool();
+        const auto extra=options.get("explore_pages",0).asUInt();
+        const bool inferred=!trim(options.get("changed_since","").asString()).empty();
+        const auto changed=inferred?5u:std::min(5u,scan_profiles::line_count(routes));
+        const auto count=(strict?options.get("quality_pages",scan_profiles::default_value("quality_pages")).asUInt():
+                                  2u+changed)+extra;
+        result+="Up to "+std::to_string(count)+" URLs get browser checks.";
+    }
+    if (!trim(options.get("pagespeed","").asString()).empty()) result+=" Google PageSpeed is enabled separately.";
+    return result;
+
 }
 
 inline Value settings(const std::filesystem::path& data) {

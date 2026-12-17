@@ -1421,9 +1421,35 @@ struct Workspace {
         browser.CoreWebView2().Navigate(hstring(reportUri));
     }
     void onMessage(web::CoreWebView2WebMessageReceivedEventArgs const& event) {
-        if (!reportReady || !report || engine.busy() || !isReportUri(event.Source().c_str())) return;
+        if (!reportReady || !report || !isReportUri(event.Source().c_str())) return;
         const auto message=to_string(event.TryGetWebMessageAsString());
         std::string_view value=message;
+        constexpr std::string_view groupPrefix="group-retest:";
+        if (value.starts_with(groupPrefix)) {
+            value.remove_prefix(groupPrefix.size());
+            const bool sample=value.starts_with("sample:");
+            if (!sample && !value.starts_with("all:")) return;
+            value.remove_prefix(sample?7:4);
+            const auto delim=value.find(':');
+            if (delim==value.npos) return;
+            const auto key=value.substr(0,delim), id=value.substr(delim+1);
+            size_t index=0;
+            const auto [end,error]=std::from_chars(key.data(),key.data()+key.size(),index);
+            if (error!=std::errc{} || end!=key.data()+key.size() || index>=report->retests.size() ||
+                !id.starts_with("finding-") || id.size()<=8 || id.size()>24 ||
+                id.substr(8).find_first_not_of("0123456789")!=id.npos) return;
+            if (engine.busy()) {
+                browser.CoreWebView2().ExecuteScriptAsync(label(
+                    "window.auditGroupRetestResult?.('"+string(id)+"',{},'Wait for the other scan to finish.')"));
+                return;
+            }
+            const auto& [code,urls]=report->retests[index];
+            groupResultReport=reportUri;
+            engine.retestGroup(string(id),code,urls,sample);
+            tick();
+            return;
+        }
+        if (engine.busy()) return;
         constexpr std::string_view prefix="retest:";
         if (!value.starts_with(prefix)) return;
         value.remove_prefix(prefix.size());
@@ -1628,9 +1654,22 @@ struct Workspace {
             updateStatus(label(e.what()));
         }
     }
+    std::wstring groupResultReport;
+
+    void deliverGroupRetest() {
+        auto result=engine.takeGroupRetest();
+        if (result.isNull() || !reportReady || groupResultReport!=reportUri) return;
+        Json::StreamWriterBuilder writer;
+        writer["indentation"]="";
+        const auto script="window.auditGroupRetestResult?.("+Json::writeString(writer,result["id"])+","+
+            Json::writeString(writer,result["results"])+","+Json::writeString(writer,result["note"])+")";
+        browser.CoreWebView2().ExecuteScriptAsync(label(script));
+    }
+
     void tick() {
         if (engine.wantsExit()) { window.Close(); return; }
         engine.updateShell();
+        deliverGroupRetest();
         advanceUpdate();
         if (engine.wantsExit()) { window.Close(); return; }
         advanceIcons();

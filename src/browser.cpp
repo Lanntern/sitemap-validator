@@ -988,6 +988,10 @@ public:
             const bool same_page=field(metadata,"url")==url.absolute;
             metadata["retest_observed"]=document_success && same_page && !limited && metadata["html"].asBool();
             const auto* metric=retests::metric(options.retest);
+            if (retests::axe_rule(options.retest) && axe_source.empty()) {
+                metadata["retest_observed"]=false;
+                return metadata;
+            }
             if (!metadata["retest_observed"].asBool() || (!metric && axe_source.empty())) return metadata;
             metadata["retest_observed"]=false;
             deadline=Clock::now()+std::chrono::seconds(options.timeout*(metric?5u:1u));

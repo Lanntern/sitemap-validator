@@ -12,7 +12,9 @@ int main() {
     check(fs::create_directory(folder));
     Report report;
     report.target="https://example.com/";
-    for (auto url:{"https://example.com/a","https://example.com/b"}) report.add("warning","sample",url,"same");
+    Value shared;
+    shared["selector"]=".shared-navigation";
+    for (auto url:{"https://example.com/a","https://example.com/b"}) report.add("warning","sample",url,"same",{},0,{},shared);
     ReportRetests retests;
     write_html(folder/"embedded.html",report,&retests);
     check(retests.size()==1 && retests[0].first=="sample" && retests[0].second.size()==2);
@@ -54,7 +56,14 @@ int main() {
     options["kind"]="robots";
     check(profiles::preset_title(options)=="Robots.txt");
     using P=profiles::Preset;
+    options["journeys"]=true;
+    options["crux"]=true;
+    options["explore_pages"]=5;
     profiles::apply_preset(options,P::quick);
+    auto quick=scan_profiles::arguments(options,profiles::wants_browser(options));
+    check(!profiles::wants_browser(options) && std::ranges::count(quick,"--explore-pages")==0 &&
+          std::ranges::count(quick,"--crux")==0 && std::ranges::count(quick,"--journeys")==0);
+    options.removeMember("explore_pages");
     check(profiles::scope_summary(options)=="Up to 100 URLs get HTTP checks. No browser checks.");
     profiles::apply_preset(options,P::full);
     check(profiles::preset_title(options)=="Full audit" &&

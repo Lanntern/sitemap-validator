@@ -2,6 +2,7 @@
 #include <algorithm>
 #include "lab_metrics.hpp"
 #include "audit.hpp"
+#include "retest.hpp"
 
 #include <memory>
 #include "page_explorer.hpp"
@@ -682,8 +683,32 @@ void score_ring(std::ostream& out, const char* label, unsigned samples, unsigned
         << (target.empty() ? "</div>" : "</a>");
 }
 
-// Keep the raw findings intact for CI, exports and per-URL comparisons.
-// Group only records whose full diagnosis and source location are identical.
+// Keep raw findings intact for CI, exports and per-URL comparisons.
+// A repeated component is a likely cause only when every captured node has
+// the same selector, markup and failure explanation. Ignore rule metadata
+// and node ordering, not differences in the affected component itself.
+Value grouping_evidence(const Finding& f) {
+    if (!f.code.starts_with("a11y.") || !f.evidence.isObject()) return {};
+    const auto& nodes=f.evidence["nodes"];
+    if (!nodes.isArray() || nodes.empty() || !f.evidence["count"].isUInt() ||
+        nodes.size()!=f.evidence["count"].asUInt()) return {};
+    std::vector<Value> signatures;
+    for (const auto& node:nodes) {
+        if (!node.isObject() || !node["selector"].isArray() || node["selector"].empty() ||
+            !node["html"].isString() || node["html"].asString().size()>=700 ||
+            !node["explanation"].isString() || node["explanation"].asString().empty()) return {};
+        Value signature;
+        signature.append(node["selector"]);
+        signature.append(node["html"]);
+        signature.append(node["explanation"]);
+        signatures.push_back(std::move(signature));
+    }
+    std::ranges::sort(signatures,[](const Value& a,const Value& b){return a<b;});
+    Value result;
+    for (auto& signature:signatures) result.append(std::move(signature));
+    return result;
+}
+
 struct FindingGroup {
     size_t first;
     std::map<string, std::set<string>> urls;
@@ -691,15 +716,24 @@ struct FindingGroup {
 };
 
 std::vector<FindingGroup> group_findings(const Report& report) {
-    auto key = [](const Finding& f) {
-        return std::tie(f.code, f.severity, f.message, f.fix, f.sitemap, f.line, f.evidence);
+    std::map<size_t,Value> signatures;
+    auto key = [&](size_t i) {
+        const auto& f=report.findings[i];
+        const auto normalized=signatures.find(i);
+        const auto& evidence=normalized==signatures.end()?f.evidence:normalized->second;
+        static const string shared_route;
+        const auto& route=evidence.empty() && f.sitemap.empty()?f.url:shared_route;
+        return std::tie(f.code, f.severity, f.message, f.fix, f.sitemap, f.line, evidence,route);
     };
-    auto less = [&](size_t a, size_t b) { return key(report.findings[a]) < key(report.findings[b]); };
+    auto less = [&](size_t a, size_t b) { return key(a) < key(b); };
     std::map<size_t, size_t, decltype(less)> index(less);
     std::vector<FindingGroup> groups;
     for (size_t i = 0; i < report.findings.size(); ++i) {
+        if (auto signature=grouping_evidence(report.findings[i]); !signature.isNull())
+            signatures.emplace(i,std::move(signature));
         auto [position, inserted] = index.try_emplace(i, groups.size());
         if (inserted) groups.push_back({i, {}, false});
+        else signatures.erase(i); // Only canonical group keys are retained.
         auto& group = groups[position->second];
         auto& statuses = group.urls[report.findings[i].url];
         if (report.baseline["current_status"].isArray()) {
@@ -1011,7 +1045,7 @@ html{scroll-padding-top:3.5rem}
 .priority>span:last-child{text-align:right;font-size:.86rem}
 .finding-actions,.finding-actions:not(summary){display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin-top:.85rem}
 .finding-actions button{margin:0;min-height:2.25rem}
-.finding-actions .finding-retest,.finding-actions button[data-retest]{background:var(--link);color:Canvas;border-color:var(--link);font-weight:650}
+.finding-commands{display:flex;flex-wrap:wrap;gap:.45rem}.group-retest-buttons{display:flex;gap:.45rem;flex-wrap:wrap}.group-result{margin:.4rem 0}.group-retest-buttons button:first-child, .finding-actions .finding-retest,.finding-actions button[data-retest]{background:var(--link);color:Canvas;border-color:var(--link);font-weight:650}
 #finding-pane .finding-actions{margin-top:0;margin-bottom:.75rem;padding-bottom:.7rem;border-bottom:1px solid var(--line)}
 .image-preview{max-width:95vw;max-height:94vh;border:1px solid var(--line);border-radius:.8rem;padding:.8rem;overflow:auto}
 .image-preview::backdrop{background:#0009}
@@ -2430,9 +2464,13 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         if (group.regression) out << "<span data-regression>" << (multiple ? badge("Includes changes") : "") << "</span>";
         if (!multiple) for (const auto& status : group.urls.begin()->second) out << badge(status);
         out << "</h3><dl class=finding-meta><dt>" << (multiple ? "Affected URLs" : "Affected URL")
-            << "</dt><dd class=affected>";
+            << "</dt><dd class=affected data-url-count=" << group.urls.size() << ">";
+        size_t ordinal=0;
         for (const auto& [address, statuses] : group.urls) {
-            out << "<div>";
+            if (ordinal++==3 && group.urls.size()>3)
+                out << "<details class=affected-more><summary>Show remaining affected URLs (" << (group.urls.size()-3)
+                    << ")</summary><template>";
+            out << "<div data-affected-url=\"" << escape(address) << "\">";
             report_url(out, address, origin);
             if (explorer_urls.contains(address) && (address.starts_with("https://") || address.starts_with("http://")))
                 out << " <button type=button data-inspect-finding>Inspect page</button>";
@@ -2444,15 +2482,31 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
             if (multiple) for (const auto& status : statuses) out << badge(status);
             out << "</div>";
         }
+        if (group.urls.size()>3) out << "</template></details>";
         out << "</dd></dl>";
         if (const auto fix = next_step(issue); !fix.empty() && fix != issue.message)
             out << "<p><strong>What to do</strong><br>" << escape(fix) << "</p>";
         out << "<div class=finding-actions aria-label='Finding actions'>";
-        if (retests) {
+        std::set<string> retest_urls;
+        for (const auto& [address, statuses] : group.urls) {
+            auto url=parse_url(address);
+            if (url && url->origin==origin && !url->fragment && address.size()<=2047) retest_urls.insert(address);
+        }
+        const bool group_retest=multiple && retest_urls.size()==group.urls.size() &&
+            retests::supports_group(issue.code);
+        if (group_retest) {
+            out << "<div class=group-retest hidden";
+            if (retests) out << " data-group-index=" << retests->size();
+            out << "><div class=group-retest-buttons><button type=button data-group-mode=sample>Retest "
+                << std::min<size_t>(3,group.urls.size()) << " examples</button>";
+            if (group.urls.size()>3) out << "<button type=button data-group-mode=all>Verify all affected pages</button>";
+            out << "</div><p class=group-result role=status></p></div>";
+            if (retests) retests->emplace_back(issue.code,std::move(retest_urls));
+        } else if (retests) {
             std::set<string> urls;
             for (const auto& [address, statuses] : group.urls)
                 if (!address.empty()) urls.insert(address);
-            if (!urls.empty()) {
+            if (!urls.empty() && (!multiple || urls.size()<=5)) {
                 out << "<button hidden type=button data-retest='" << retests->size() << "'>Retest finding</button>";
                 retests->emplace_back(issue.code,std::move(urls));
             }
@@ -2530,26 +2584,112 @@ const findingPane=document.getElementById('finding-pane');
 const findingBack=document.getElementById('finding-back');
 const findingCards=[...document.getElementById('finding-cards').content.children].filter(element=>element.tagName==='ARTICLE');
 const reportHost=window.chrome?.webview??window.webkit?.messageHandlers;
-if(reportHost?.postMessage){
-    for(const button of [...document.querySelectorAll('button[data-retest]'),...findingCards.flatMap(card=>[...card.querySelectorAll('button[data-retest]')])]){
+const affectedNodes = card => {
+    const affected=card.querySelector('.affected');
+    const template=affected.querySelector('template');
+    return [...affected.querySelectorAll('[data-affected-url]'),...(template ? template.content.children : [])];
+};
+function hydrateAffected(card){
+    const details=card.querySelector('.affected-more');
+    if(!details)return;
+    const template=details.querySelector('template');
+    const list=document.createElement('div'), more=document.createElement('button');
+    more.type='button';
+    const load=()=>{
+        const fragment=document.createDocumentFragment();
+        for(let i=0;i<50&&template.content.firstElementChild;i++)
+            fragment.append(template.content.firstElementChild);
+        list.append(fragment);
+        more.hidden=!template.content.childElementCount;
+        more.textContent='Show more affected URLs ('+template.content.childElementCount+' remaining)';
+    };
+    details.append(list,more);
+    details.addEventListener('toggle',()=>{if(details.open&&!list.childElementCount)load()});
+    more.addEventListener('click',load);
+}
+let activeGroup;
+function refreshGroup(card,state){
+    const box=card.querySelector('.group-retest');
+    const nodes=affectedNodes(card);
+    let fixed=0, failed=0;
+    for(const node of nodes){
+        const result=state.results.get(node.dataset.affectedUrl);
+        let marker=node.querySelector('[data-retest-status]');
+        if(result==='verified fixed')fixed++;
+        else if(result==='still failing')failed++;
+        if(!result&&!marker)continue;
+        if(!marker){
+            marker=document.createElement('span');
+            marker.className='badge';marker.dataset.retestStatus='';
+            node.append(' ',marker);
+        }
+        marker.textContent=result||'not rechecked';
+    }
+    const outstanding=nodes.length-fixed-failed;
+    const summary=fixed+' verified fixed · '+failed+' still failing · '+outstanding+' not rechecked';
+    box.querySelector('.group-result').textContent=state.busy?'Running focused checks… '+summary:
+        summary+(state.note?' · '+state.note:'');
+    let explanation=box.querySelector('.group-result-note');
+    if(failed&&!explanation){
+        explanation=document.createElement('small');
+        explanation.className='group-result-note';
+        explanation.textContent='Still failing means the same rule failed. It may be a different instance.';
+        box.append(explanation);
+    }
+    if(explanation)explanation.hidden=!failed;
+    for(const button of box.querySelectorAll('button'))button.disabled=!!state.busy;
+}
+window.auditGroupRetestResult=(id,results,note='')=>{
+    if(!activeGroup||activeGroup.card.id!==id)return;
+    const {card,state}=activeGroup;
+    const entries=Object.entries(results||{});
+    for(const [url,result] of entries){
+        if(!state.attempted.has(url))continue;
+        if(result==='verified fixed'||result==='still failing')state.results.set(url,result);
+    }
+    state.busy=false;
+    state.note=note;
+    activeGroup=null;
+    refreshGroup(card,state);
+};
+function hydrateRetest(card){
+    const box=card.querySelector('.group-retest');
+    if(box&&(reportHost?.prepareGroupRetest||(box.dataset.groupIndex&&reportHost?.postMessage))){
+        box.hidden=false;
+        const state={results:new Map(),busy:false,note:''};
+        refreshGroup(card,state);
+        for(const button of box.querySelectorAll('button'))button.addEventListener('click',event=>{
+            if(!event.isTrusted||activeGroup)return;
+            const mode=button.dataset.groupMode;
+            const urls=affectedNodes(card).map(node=>node.dataset.affectedUrl);
+            const routes=mode==='sample'?urls.slice(0,3):urls;
+            state.attempted=new Set(routes);
+            for(const url of routes)state.results.delete(url);
+            state.busy=true;
+            state.note='';
+            activeGroup={card,state};
+            refreshGroup(card,state);
+            if(reportHost.prepareGroupRetest)
+                reportHost.prepareGroupRetest.postMessage([card.id,card.dataset.rule,...routes]);
+            else reportHost.postMessage('group-retest:'+mode+':'+box.dataset.groupIndex+':'+card.id);
+        });
+    } else if(reportHost?.postMessage){
+        const button=card.querySelector('button[data-retest]');
+        if(!button)return;
         button.hidden=false;
         button.addEventListener('click',event=>{
             if(event.isTrusted)reportHost.postMessage('retest:'+button.dataset.retest)
         });
-    }
-}
-if(reportHost?.prepareRetest){
-    const target=document.querySelector('main > header code')?.textContent;
-    let origin;
-    try{origin=new URL(target).origin}catch{}
-    for(const row of findingCards){
-        const code=row.dataset.rule;
-        if(!origin||!/^(performance|browser|page|a11y|html|forms|layout|copy|css|dom|i18n|headers|http)[.]/.test(code))continue;
-        if(/^(performance[.]asset_|performance[.]repeat_regression|browser[.]first_click|browser[.]search_)/.test(code))continue;
-        const urls=[...row.querySelectorAll('.affected a')].map(link=>link.href);
-        if(!urls.length||urls.length>20||urls.some(url=>new URL(url).origin!==origin))continue;
-        const actions=row.querySelector('.finding-actions');
-        if(!actions)continue;
+    } else if(reportHost?.prepareRetest){
+        const target=document.querySelector('main > header code')?.textContent;
+        let origin;
+        try{origin=new URL(target).origin}catch{}
+        const code=card.dataset.rule;
+        if(!origin||!/^(performance|browser|page|a11y|html|forms|layout|copy|css|dom|i18n|headers|http)[.]/.test(code))return;
+        if(/^(performance[.]asset_|performance[.]repeat_regression|browser[.]first_click|browser[.]search_)/.test(code))return;
+        const urls=affectedNodes(card).map(node=>node.querySelector('a')?.href);
+        if(!urls.length||urls.length>20||urls.some(url=>!url||new URL(url).origin!==origin))return;
+        const actions=card.querySelector('.finding-actions');
         const button=document.createElement('button');
         button.type='button';
         button.textContent='Retest finding';
@@ -2560,6 +2700,7 @@ if(reportHost?.prepareRetest){
         actions.prepend(button);
     }
 }
+)HTML" << R"HTML(
 for(const link of document.querySelectorAll('.share-card a')){
    const img=[...document.querySelectorAll('.asset-link img')].find(i=>i.parentElement.querySelector('a')?.href===link.href);
    if(img){const clone=img.cloneNode();clone.removeAttribute('width');clone.removeAttribute('height');clone.alt='Social preview';link.before(clone);link.textContent='Source image'}
@@ -2608,7 +2749,8 @@ function evidenceSearchText(source){
 function findingContains(row, query){
     if (!query) return true;
     if (row.fullText===undefined)
-        row.fullText=(row.baseText+(row.packed ? evidenceSearchText(row.packed.textContent) : '')).toLowerCase();
+        row.fullText=(row.baseText+(row.element.querySelector('.affected-more template')?.content.textContent||'')+
+            (row.packed ? evidenceSearchText(row.packed.textContent) : '')).toLowerCase();
     return row.fullText.includes(query);
 }
 function loadFindingEvidence(row){
@@ -2648,7 +2790,7 @@ function refreshPinState(){
     pins.textContent='Copy pinned ('+pinned.length+')';
     pins.onclick=()=>copyRows(pins,pinned);
 }
-function addPin(row){
+function addPin(row,actions){
     const pin=document.createElement('button');
     pin.type='button';pin.textContent='Pin';
     pin.setAttribute('aria-pressed','false');
@@ -2659,7 +2801,7 @@ function addPin(row){
         row.button?.toggleAttribute('data-pinned',active);
         refreshPinState();
     };
-    row.element.querySelector('.finding-actions').append(pin);
+    actions.append(pin);
 }
 const copyVisible=document.createElement('button');
 copyVisible.type='button';
@@ -2670,7 +2812,7 @@ async function copyRows(button, selection){
     for(const row of selection){
         const el=row.element;
         const variants=new Map();
-        const urls=[...el.querySelectorAll('.affected a')].map(a=>{
+        const urls=affectedNodes(el).map(node=>node.querySelector('a')).filter(Boolean).map(a=>{
             const path=a.textContent.split(/[?#]/)[0];
             if(!/[?#]/.test(a.href))return path;
             const n=(variants.get(path)||0)+1;variants.set(path,n);
@@ -2697,7 +2839,17 @@ function hydrateFinding(row){
     heading.id=row.element.id+'-title';
     heading.tabIndex=-1;
     row.element.setAttribute('aria-labelledby',heading.id);
-    addPin(row);
+    hydrateAffected(row.element);
+    hydrateRetest(row.element);
+    const actions=row.element.querySelector('.finding-actions');
+    const secondary=document.createElement('details');
+    secondary.className='finding-more-actions';
+    const label=document.createElement('summary');
+    label.textContent='More actions';
+    const commands=document.createElement('div');
+    commands.className='finding-commands';
+    secondary.append(label,commands);
+    addPin(row,commands);
     const button=document.createElement('button');
     button.type='button';button.textContent='Copy task';
     button.onclick=()=>copyRows(button,[row]);
@@ -2715,23 +2867,10 @@ function hydrateFinding(row){
         a.download=row.rule.replace(/[^a-zA-Z0-9._-]/g,'_')+'.txt';
         a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
     };
-    const actions=row.element.querySelector('.finding-actions');
     row.element.firstElementChild.after(actions);
-    actions.append(button);
-    const copy=document.createElement('button');
-    copy.type='button';copy.textContent='Copy issue';
-    copy.onclick=async()=>{
-      const entry=row.element;
-      const content=[entry.dataset.rule,entry.firstElementChild.textContent,
-        ...[...entry.querySelectorAll('.finding-meta dd')].map(e=>e.innerText)].join('\n');
-      try{await navigator.clipboard.writeText(content);copy.textContent='Copied'}
-      catch{
-        const box=document.createElement('textarea');entry.append(box);box.value=content;box.select();
-        if(document.execCommand('copy')){box.remove();copy.textContent='Copied'}
-      }
-    };
-    actions.append(copy);
-    if(!window.webkit?.messageHandlers?.categoryPrefs)actions.append(download);
+    actions.append(secondary);
+    commands.append(button);
+    if(!window.webkit?.messageHandlers?.categoryPrefs)commands.append(download);
 }
 const excluded=new Set();
 const included=label=>topic.value ? topic.value===label : !excluded.has(label);
@@ -2825,7 +2964,7 @@ function issueRow(row){
     title.className='finding-row-title';title.textContent=row.element.querySelector('.finding-title').textContent;
     page.className='finding-row-page';
     const affected=row.element.querySelector('.affected');
-    const total=affected.childElementCount;
+    const total=Number(affected.dataset.urlCount);
     page.textContent=total>1 ? total+' URLs' : affected.querySelector('code')?.textContent||'';
     button.append(meta,title,page);
     button.onclick=event=>{
