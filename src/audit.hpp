@@ -1,10 +1,13 @@
 #pragma once
+#include <iosfwd>
 
 #include <json/json.h>
 
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -103,6 +106,22 @@ struct HttpCache {
 Response fetch(const Url& url, const std::set<string>& origins, unsigned timeout, size_t limit,
                const HttpCache& cache = {}, long ip_family = 0, const string& user_agent = {},
                const Response* validate = nullptr);
+// A sequential series of batches may share transport state without sharing HTTP responses.
+class FetchSession {
+public:
+    FetchSession();
+    ~FetchSession();
+    FetchSession(const FetchSession&) = delete;
+    FetchSession& operator=(const FetchSession&) = delete;
+    std::vector<Response> batch(const std::vector<Url>& urls, const std::set<string>& origins,
+                                unsigned timeout, size_t limit, unsigned jobs, bool retain_body,
+                                const HttpCache& cache = {}, const std::function<void(size_t)>& progress = {});
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
                                   unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache = {},
                                   const std::function<void(size_t)>& progress = {});
@@ -119,13 +138,20 @@ void audit_llms(const Url& url, const Url& root, const Options& options, const s
                 const Response& root_robots, Report& report, const HttpCache& cache);
 
 struct Element {
-    string name, ns, text;
-    std::map<string, string> attrs;
+    std::string_view name, ns;
+    string text;
+    std::vector<std::pair<string, string>> attrs;
     std::vector<size_t> children;
     unsigned line = 0;
 };
 struct Xml {
-    std::vector<Element> elements;
+    // Views in elements refer to immutable entries in this node-based pool.
+    // Moving the document preserves those addresses; copying it would not.
+    Xml() = default;
+    Xml(Xml&&) = default;
+    Xml& operator=(Xml&&) = default;
+    std::set<string, std::less<>> qualified_names;
+    std::deque<Element> elements;
     string error;
     unsigned error_line = 0, error_column = 0;
     size_t error_offset = 0;
@@ -137,6 +163,7 @@ Xml parse_xml(const string& body);
 Value read_json(const std::filesystem::path& path);
 Report report_from_json(Value value);
 void publish_file(const std::filesystem::path& path, const std::function<void(const std::filesystem::path&)>& write);
+void stream_report_json(std::ostream& out, const Report& report);
 void write_json_atomic(const std::filesystem::path& path, const Value& value);
 std::optional<unsigned> error_cache_lifetime(const Value& headers);
 string body_fingerprint(std::string_view input);

@@ -33,12 +33,15 @@ void XMLCALL start(void* data, const XML_Char* name, const XML_Char** attrs) noe
             return;
         }
         Element element;
-        const std::string_view qualified(name);
+        auto& names = state.document.qualified_names;
+        auto found = names.lower_bound(std::string_view(name));
+        if (found == names.end() || *found != name) found = names.emplace_hint(found, name);
+        const std::string_view qualified(*found);
         const auto separator = qualified.find('\x1f');
         element.name = qualified.substr(separator == qualified.npos ? 0 : separator + 1);
         if (separator != qualified.npos) element.ns = qualified.substr(0, separator);
         element.line = line_number(state.parser);
-        for (; *attrs; attrs += 2) element.attrs.emplace(attrs[0], attrs[1]);
+        for (; *attrs; attrs += 2) element.attrs.emplace_back(attrs[0], attrs[1]);
         auto index = state.document.elements.size();
         if (!state.stack.empty()) state.document.elements[state.stack.back()].children.push_back(index);
         state.document.elements.push_back(std::move(element));

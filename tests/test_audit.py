@@ -57,6 +57,17 @@ class Fixtures(BaseHTTPRequestHandler):
             content_type = "application/xml"
             body = f'<urlset xmlns="{NS}">' + ''.join(
                 f'<url><loc>{base}/control-{i}/doc</loc></url>' for i in range(14)) + '</urlset>'
+        elif self.path == "/localized.xml":
+            content_type = "application/xml"
+            def alternate(lang, slug):
+                return f'<h:link href="{base}/{slug}" hreflang="{lang}" rel="alternate"/>'
+            peers = ''.join(alternate(f"q{i}", f"other-{i}") for i in range(20))
+            body = (f'<urlset xmlns="{NS}" xmlns:h="http://www.w3.org/1999/xhtml">'
+                    f'<url><loc>{base}/first</loc>{alternate("en", "first")}{alternate("sv", "second")}</url>'
+                    f'<url><loc>{base}/second</loc>{alternate("sv", "second")}{peers}</url>'
+                    f'<url><loc>{base}/third</loc>{alternate("es", "third")}{alternate("fr", "fourth")}</url>'
+                    f'<url><loc>{base}/fourth</loc>{alternate("fr", "fourth")}{alternate("es", "third")}{peers}</url>'
+                    '</urlset>')
         elif self.path.startswith("/control-"):
             body = "<html><head><title>Common shell</title></head><body>Fixture</body></html>"
         elif self.path == "/llms.txt":
@@ -118,6 +129,13 @@ A brief introduction.
             content_type = "application/xml"
             extra["Last-Modified"] = "Fri, 01 Mar 2024 12:00:00 GMT"
             body = f'<urlset xmlns="{NS}"><url><loc>{base}/good</loc></url></urlset>'
+        elif self.path == "/large-cache.xml":
+            content_type = "application/xml"
+            extra["ETag"] = '"large-cache"'
+            body = f'<urlset xmlns="{NS}">' + ''.join(
+                f'<url><loc>{base}/docs/reference/{i}</loc><lastmod>2026-02-01</lastmod></url>'
+                for i in range(250)
+            ) + '</urlset>'
         elif self.path == "/header-cache":
             extra["ETag"] = '"header-cache"'
             if self.headers.get("If-None-Match") == extra["ETag"]:
@@ -317,6 +335,22 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(status, result.returncode, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
+    def test_streamed_json_preserves_large_alternate_set_evidence(self):
+        target = "/localized.xml"
+        flags = ["--sitemap-only", "--inventory", "--fail-on", "never"]
+        report = self.audit(*flags, target=target)
+        self.assertEqual(4, report["summary"]["unique_page_urls"])
+        missing = [finding for finding in report["findings"] if finding["code"] == "hreflang.missing_return"]
+        self.assertEqual([(self.base + "/first", self.base + "/second", "sv")],
+                         [(f["url"], f["evidence"]["alternate_url"], f["evidence"]["hreflang"]) for f in missing])
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "report.json"
+            subprocess.run([BINARY, self.base + target, "--json", output, *flags],
+                           capture_output=True, check=True, timeout=15)
+            self.assertEqual(report, json.loads(output.read_text(encoding="utf-8")))
+            comparison = self.audit(*flags, "--baseline", output, target=target)
+            self.assertEqual({"recurring"}, {finding["baseline_status"] for finding in comparison["findings"]})
+
     def test_shared_scan_profile_and_diagnostics(self):
         with tempfile.TemporaryDirectory() as tmp:
             profile = Path(tmp) / "profile.json"
@@ -367,29 +401,105 @@ class AuditTest(unittest.TestCase):
                 self.assertEqual(1, len(report["pages"]))
 
     def test_shared_archive_restores_legacy_mac_and_rejects_damage(self):
+        for legacy_mac in (False, True):
+            with self.subTest(legacy_mac=legacy_mac), tempfile.TemporaryDirectory() as work:
+                folder = Path(work)
+                payload = (json.dumps({"rows": ["shared"] * 30000}) + "\n").encode()
+                chunks = [payload[i:i + 65536] for i in range(0, len(payload), 65536)]
+                store = folder / ("Chunks" if legacy_mac else "chunks")
+                store.mkdir()
+                keys = [hashlib.sha256(chunk).hexdigest() for chunk in chunks]
+                for key, chunk in zip(keys, chunks):
+                    (store / key).write_bytes(chunk)
+                manifest = {"version": 1, "size": len(payload), "chunks": keys,
+                            "snapshot": {"target": "https://example.test/"},
+                            "contentDigest" if legacy_mac else "digest": hashlib.sha256(payload).hexdigest()}
+                (folder / "archive.json").write_text(json.dumps(manifest))
+                output = folder / "out.json"
+                subprocess.run([BINARY, "archive", "restore", folder, output], check=True, timeout=15)
+                self.assertEqual(payload, output.read_bytes())
+                (store / keys[0]).write_bytes(b"damaged")
+                result = subprocess.run([BINARY, "archive", "restore", folder, output], capture_output=True, timeout=15)
+                self.assertEqual(2, result.returncode)
+                self.assertEqual(payload, output.read_bytes())
+
+    def test_compact_archive_storage_roundtrip_and_integrity(self):
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
-            payload = (json.dumps({"rows": ["shared"] * 30000}) + "\n").encode()
-            (folder / "report.json").write_bytes(payload)
+            first, second, third = (folder / part for part in ("first", "second", "third"))
+            payload = (json.dumps({"rows": ["repeat finding"] * 30000}) + "\n").encode()
             summary = folder / "summary.json"
             summary.write_text('{"target":"https://example.test/"}')
-            subprocess.run([BINARY, "archive", "seal", folder, summary], check=True, timeout=15)
-            index = folder / "archive.json"
+            for current, peers in ((first, ()), (second, (first,))):
+                current.mkdir()
+                (current / "report.json").write_bytes(payload)
+                subprocess.run([BINARY, "archive", "seal", current, summary, *peers], check=True, timeout=15)
+                self.assertFalse((current / "report.json").exists())
+            index = second / "archive.json"
             manifest = json.loads(index.read_text())
+            self.assertEqual(2, manifest["version"])
             self.assertEqual(len(payload), manifest["size"])
+            store = second / "chunks-v2"
+            self.assertLess(sum(p.stat().st_size for p in store.iterdir()), len(payload) // 20)
+            key = manifest["chunks"][0]
+            compressed = store / key
+            self.assertTrue(os.path.samefile(first / "chunks-v2" / key, compressed))
+            output = folder / "out.json"
+            subprocess.run([BINARY, "archive", "restore", second, output], check=True, timeout=15)
+            self.assertEqual(payload, output.read_bytes())
+            original = compressed.read_bytes()
+            self.assertEqual(1, original[0])
+            compressed.write_bytes(original + b"trailing")
+            result = subprocess.run([BINARY, "archive", "restore", second, output], capture_output=True, timeout=15)
+            self.assertEqual(2, result.returncode)
+            self.assertEqual(payload, output.read_bytes())
+
+            # A corrupt reusable chunk must be replaced with fresh data.
+            third.mkdir()
+            (third / "report.json").write_bytes(payload)
+            subprocess.run([BINARY, "archive", "seal", third, summary, second], check=True, timeout=15)
+            self.assertFalse(os.path.samefile(third / "chunks-v2" / key, compressed))
+            subprocess.run([BINARY, "archive", "restore", third, output], check=True, timeout=15)
+            self.assertEqual(payload, output.read_bytes())
+
+            # Reordering individually intact chunks is not accepted.
+            index = third / "archive.json"
+            manifest["chunks"].reverse()
+            self.assertNotEqual(manifest["chunks"][0], manifest["chunks"][-1])
+            index.write_text(json.dumps(manifest))
+            result = subprocess.run([BINARY, "archive", "restore", third, output], capture_output=True, timeout=15)
+            self.assertEqual(2, result.returncode)
+            self.assertEqual(payload, output.read_bytes())
+
+    def test_archive_packs_base64_without_changing_report_bytes(self):
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work)
+            snap = folder / "summary.json"
+            snap.write_text('{"target":"https://example.test/"}')
+            binary = b"".join(hashlib.sha256(i.to_bytes(4, "little")).digest() for i in range(5000))[:-1]
+            payload = json.dumps({"screenshots": [base64.b64encode(binary).decode()]}).encode()
+            (folder / "report.json").write_bytes(payload)
+            subprocess.run([BINARY, "archive", "seal", folder, snap], check=True, timeout=15)
+            chunks = list((folder / "chunks-v2").iterdir())
+            packed = next(chunk for chunk in chunks if chunk.read_bytes()[:1] == bytes([2]))
+            self.assertLess(sum(c.stat().st_size for c in chunks), len(payload) * .8)
             output = folder / "out.json"
             subprocess.run([BINARY, "archive", "restore", folder, output], check=True, timeout=15)
             self.assertEqual(payload, output.read_bytes())
-            manifest["contentDigest"] = manifest.pop("digest")
-            index.write_text(json.dumps(manifest))
-            if not (folder / "Chunks").exists():
-                (folder / "chunks").rename(folder / "Chunks")
-            subprocess.run([BINARY, "archive", "restore", folder, output], check=True, timeout=15)
-            self.assertEqual(payload, output.read_bytes())
-            (folder / "Chunks" / manifest["chunks"][0]).write_bytes(b"damaged")
+            data = packed.read_bytes()
+            packed.write_bytes(data[:1] + bytes([255]) * 4 + data[5:])
             result = subprocess.run([BINARY, "archive", "restore", folder, output], capture_output=True, timeout=15)
             self.assertEqual(2, result.returncode)
             self.assertEqual(payload, output.read_bytes())
+
+            tiny = folder / "tiny"
+            tiny.mkdir()
+            (tiny / "report.json").write_bytes(b"{}")
+            subprocess.run([BINARY, "archive", "seal", tiny, snap], check=True, timeout=15)
+            chunk = next((tiny / "chunks-v2").iterdir())
+            self.assertEqual(bytes([0]) + b"{}", chunk.read_bytes())
+            subprocess.run([BINARY, "archive", "restore", tiny, output], check=True, timeout=15)
+            self.assertEqual(b"{}", output.read_bytes())
 
     @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for focused browser coverage")
     def test_focused_browser_retests_skip_unrelated_checks(self):
@@ -703,6 +813,97 @@ class AuditTest(unittest.TestCase):
             finally:
                 self.server.audit_state = 0
 
+    def test_keepalive_across_native_batches(self):
+        class KeepAliveServer(ThreadingHTTPServer):
+            accepted = 0
+
+            def get_request(self):
+                import socket
+                client, address = super().get_request()
+                self.accepted += 1
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return client, address
+
+        class KeepAliveFixtures(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                base = f"http://127.0.0.1:{self.server.server_port}"
+                if self.path == "/routes.xml":
+                    body = f'<urlset xmlns="{NS}">' + ''.join(
+                        f'<url><loc>{base}/route/{i}</loc></url>' for i in range(130)) + '</urlset>'
+                    status, content_type = 200, "application/xml"
+                elif self.path == "/robots.txt":
+                    body, status, content_type = "User-agent: *\n", 200, "text/plain"
+                elif self.path.startswith("/route/"):
+                    if self.path == "/route/65":
+                        self.send_response(302)
+                        self.send_header("Location", "/redirect-target")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body, status, content_type = "<html><title>Fixture</title></html>", 200, "text/html"
+                else:
+                    body, status, content_type = "<html><title>Redirect Target</title></html>", 200, "text/html"
+                body = body.encode()
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with KeepAliveServer(("127.0.0.1", 0), KeepAliveFixtures) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}"
+                run = subprocess.run([BINARY, base + "/routes.xml", "--only", "sitemap",
+                                      "--max-pages", "130", "--jobs", "1", "--json", "-"],
+                                     text=True, capture_output=True, timeout=30)
+                self.assertEqual(0, run.returncode, run.stderr)
+                report = json.loads(run.stdout)
+                self.assertEqual(130, len(report["pages"]))
+                self.assertEqual([base + "/redirect-target"], report["pages"][65]["redirects"])
+                # One sitemap, one robots, and one pooled page connection.
+                self.assertEqual(3, server.accepted)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_large_cache_compression_and_corruption_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ("--cache-dir", tmp, "--sitemap-only")
+            target = "/large-cache.xml"
+            cold = self.audit(*args, target=target)
+            entry, = Path(tmp).glob("*.http")
+            metadata_line, compressed = entry.read_bytes().split(b"\n", 1)
+            metadata = json.loads(metadata_line)
+            self.assertEqual(2, metadata["version"])
+            self.assertEqual(len(compressed), metadata["payload_size"])
+            plain = zlib.decompress(compressed)
+            self.assertEqual(metadata["size"], len(plain))
+            self.assertLess(entry.stat().st_size, len(plain) / 4)
+
+            warm = self.audit(*args, target=target)
+            self.assertEqual(304, warm["sitemaps"][0]["http_status"])
+            self.assertEqual(cold["findings"], warm["findings"])
+
+            legacy = dict(metadata, version=1)
+            del legacy["payload_size"]
+            entry.write_bytes(json.dumps(legacy).encode() + b"\n" + plain)
+            warm_v1 = self.audit(*args, target=target)
+            self.assertEqual(304, warm_v1["sitemaps"][0]["http_status"])
+            self.assertEqual(cold["findings"], warm_v1["findings"])
+
+            entry.write_bytes(metadata_line + b"\n" + compressed[:-4])
+            recovered = self.audit(*args, target=target)
+            self.assertNotIn("revalidated", recovered["sitemaps"][0])
+            self.assertEqual(cold["findings"], recovered["findings"])
+            self.assertEqual(304, self.audit(*args, target=target)["sitemaps"][0]["http_status"])
+
     def test_revalidation_keeps_new_indexing_headers(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = ("--only", "sitemap", "--cache-dir", tmp, "--changed", "/header-cache", "--max-pages", "1")
@@ -861,16 +1062,19 @@ class AuditTest(unittest.TestCase):
             first = self.audit(*args, target="/discovery.xml")
             for page in first["diagnostics"]["crawl_pages"]:
                 if page["url"] == target:
-                    page["indexing"]["title"] = "Old fixture title"
+                    page["indexing"]["title"] = "Old fixture title </script><img src=x> & café"
             baseline.write_text(json.dumps(first))
             second = self.audit(*args, "--baseline", str(baseline), "--html", str(output), target="/discovery.xml")
             self.assertEqual(17, second["diagnostics"]["search_analytics_pages"][target]["clicks"])
             self.assertNotIn("https://other.invalid/", second["diagnostics"]["search_analytics_pages"])
-            model = re.search(r'<textarea id=page-model[^>]*>(.*?)</textarea>', output.read_text(encoding="utf-8"), re.S)
-            rows = dict(json.loads(html.unescape(model[1])))
-            self.assertIn(self.base + "/", rows[target]["inlinks"])
+            model = re.search(r'<script id=page-model[^>]*>(.*?)</script>', output.read_text(encoding="utf-8"), re.S)
+            self.assertIn(r'\u003c/script>', model[1])
+            pages = json.loads(model[1])
+            rows = dict(pages)
+            self.assertIn(self.base + "/", [pages[i][0] for i in rows[target]["inlinks"]])
+            self.assertIn(target, [pages[i][0] for i in rows[self.base + "/"]["outlinks"]])
             self.assertEqual(17, rows[target]["traffic"]["clicks"])
-            self.assertEqual("Old fixture title", rows[target]["changes"]["title"]["before"])
+            self.assertEqual("Old fixture title </script><img src=x> & café", rows[target]["changes"]["title"]["before"])
 
     def test_crawl_checkpoint_resumes_without_restarting(self):
         with tempfile.TemporaryDirectory() as tmp:
