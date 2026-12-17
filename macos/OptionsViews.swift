@@ -299,6 +299,31 @@ struct ApplicationSettings: View {
     @State private var tokenStatus: String?
     @State private var requestingNotifications = false
     @State private var browserSelectionError: String?
+    @State private var testingBrowser = false
+    @State private var browserTestResult: String?
+
+    private var browserTest: some View {
+        HStack {
+            Button("Test browser") {
+                testingBrowser = true
+                browserTestResult = nil
+                let selected = browserPath
+                Task { @MainActor in
+                    defer { testingBrowser = false }
+                    do {
+                        try await workspace.testBrowser()
+                        if browserPath == selected { browserTestResult = "Browser ready." }
+                    } catch {
+                        if browserPath == selected { browserTestResult = error.localizedDescription }
+                    }
+                }
+            }
+            .disabled(testingBrowser || workspace.configuredBrowser() == nil)
+            if testingBrowser { ProgressView().controlSize(.small).accessibilityLabel("Testing browser") }
+            if let browserTestResult { Text(browserTestResult).textSelection(.enabled) }
+        }
+        .onChange(of: browserPath) { _, _ in browserTestResult = nil }
+    }
 
     init(workspace: Workspace, updates: AppUpdates) {
         self.workspace = workspace
@@ -341,6 +366,7 @@ struct ApplicationSettings: View {
                             Text(workspace.configuredBrowser()?.lastPathComponent ?? "Choose Browser…")
                         }
                     }
+                    browserTest
                     if let browserSelectionError {
                         Text(browserSelectionError).foregroundStyle(.secondary)
                     } else if workspace.usesPersonalBrowser {

@@ -162,6 +162,7 @@ void advanced_audit(const Options& options, const Url& root, const std::set<stri
 void audit_extensions(const Options& options, const std::set<string>& origins, const Value& media, Report& report);
 void write_csv(const std::filesystem::path& path, const Report& report, const string& rule);
 Report run_audit(const Options& options);
+Value browser_startup_probe(const string& executable);
 void run_browser(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report);
 void audit_webdrivers(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report);
 void audit_pagespeed(const Options& options, const std::vector<Url>& urls, Report& report);

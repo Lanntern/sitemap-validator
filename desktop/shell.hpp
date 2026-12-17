@@ -17,6 +17,7 @@ struct Shell {
     virtual Value progress() = 0;
     virtual std::filesystem::path storage() const = 0;
     virtual std::filesystem::path installLocation() const = 0;
+    virtual std::future<string> testBrowser(const string& path) const = 0;
     virtual void begin(string,int,Value options={}) = 0;
     virtual void stop() = 0;
     virtual void view(bool) = 0;

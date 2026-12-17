@@ -21,7 +21,7 @@
           <TextBlock Text="New scan" FontWeight="SemiBold"/>
         </StackPanel>
       </Button>
-      <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search" AutomationProperties.Name="Search history"/>
+      <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search history" AutomationProperties.Name="Search history"/>
       <StackPanel Grid.Row="2" Spacing="8">
        <ComboBox x:Name="SavedSites" Visibility="Collapsed" HorizontalAlignment="Stretch"
                  PlaceholderText="Saved sites" AutomationProperties.Name="Saved sites"/>
@@ -79,34 +79,19 @@
               <FontIcon Glyph="&#xE700;" FontSize="15"/>
             </Button>
             <TextBox Grid.Column="1" x:Name="Address" AutomationProperties.AutomationId="Address"
-                     PlaceholderText="Enter a website URL" AutomationProperties.Name="Website URL" MaxLength="2047"/>
+                     PlaceholderText="example.com" AutomationProperties.Name="Website URL" MaxLength="2047"/>
             <Button Grid.Column="2" x:Name="Run" AutomationProperties.AutomationId="Run" Content="Scan" Padding="16,5" Style="{ThemeResource AccentButtonStyle}"/>
           </Grid>
           <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
             <StackPanel Orientation="Horizontal" Spacing="7">
-              <ComboBox x:Name="Mode" SelectedIndex="0" MinWidth="130" AutomationProperties.Name="Scan profile">
-                <ComboBoxItem Content="Site settings"/><ComboBoxItem Content="HTTP only"/><ComboBoxItem Content="Browser"/>
-                <ComboBoxItem Content="Quality"/><ComboBoxItem Content="Deep"/><ComboBoxItem Content="Experiments"/>
-              </ComboBox>
-              <ComboBox x:Name="Frequency" SelectedIndex="0" MinWidth="118" AutomationProperties.Name="Schedule">
-                <ComboBoxItem Content="Schedule off"/><ComboBoxItem Content="Daily"/><ComboBoxItem Content="Weekly"/>
-              </ComboBox>
+              <DropDownButton x:Name="Mode" Content="Quick scan" AutomationProperties.Name="Scan preset"/>
               <Button x:Name="EditScanOptions" AutomationProperties.Name="Scan options" Style="{ThemeResource SubtleButtonStyle}">
                 <StackPanel Orientation="Horizontal" Spacing="8">
                   <FontIcon Glyph="&#xE9E9;" FontSize="14"/>
                   <TextBlock Text="Scan options"/>
                 </StackPanel>
               </Button>
-              <Button x:Name="Save" AutomationProperties.Name="Save site" Style="{ThemeResource SubtleButtonStyle}">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <FontIcon Glyph="&#xE74E;" FontSize="14"/>
-                  <TextBlock Text="Save site"/>
-                </StackPanel>
-              </Button>
-              <Button x:Name="RemoveSavedSite" ToolTipService.ToolTip="Remove saved site"
-                      AutomationProperties.Name="Remove saved site" Style="{ThemeResource SubtleButtonStyle}">
-                <FontIcon Glyph="&#xE74D;" FontSize="14"/>
-              </Button>
+              <DropDownButton x:Name="SiteMenu" Content="Site" AutomationProperties.Name="Save and schedule site"/>
             </StackPanel>
           </ScrollViewer>
           <TextBlock x:Name="ScheduleStatus" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed"/>
@@ -123,7 +108,6 @@
         <StackPanel x:Name="Start" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6,32,12,0" Spacing="9" MaxWidth="440">
           <FontIcon Glyph="&#xE721;" FontSize="23" HorizontalAlignment="Left" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
           <TextBlock Text="Scan a website" FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap"/>
-          <TextBlock Text="Enter a URL above or open a previous scan." TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
         </StackPanel>
         <Grid x:Name="ReportHost" Visibility="Collapsed"/>
       </Grid>

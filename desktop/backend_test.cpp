@@ -46,6 +46,13 @@ int main() {
     config["sites"]["https://test/"]["max_pages"]=2;
     const auto args=scan_profiles::arguments(profiles::options(config,"https://test/"),true);
     check(args==std::vector<string>{"--max-pages","2","--deep"});
+    check(profiles::preset_title(profiles::options(config,"https://test/"))=="Deep");
+    Value options(Json::objectValue);
+    check(profiles::preset_title(options)=="Quick scan");
+    options["browser"]=true;
+    check(profiles::preset_title(options)=="Browser checks");
+    options["kind"]="robots";
+    check(profiles::preset_title(options)=="Robots.txt");
     unsigned char pk[crypto_sign_PUBLICKEYBYTES],sk[crypto_sign_SECRETKEYBYTES];
     crypto_sign_keypair(pk,sk);
     char encoded[48];

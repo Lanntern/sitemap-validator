@@ -25,6 +25,7 @@ make install PREFIX="$HOME/.local"
 ```
 
 Run `$HOME/.local/bin/site-audit --help` or add `$HOME/.local/bin` to PATH. For Chrome checks on macOS, pass `--browser "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`. On Linux, pass `--browser google-chrome` or the path to your Chromium executable. Run as your regular user so the browser sandbox can operate.
+Use **Test browser** in desktop Settings, or run `site-audit browser-test --browser chromium` to verify startup without scanning a site.
 
 ## Run
 
@@ -153,7 +154,7 @@ Use the Settings gear in the WinUI toolbar to choose the app theme, Chromium exe
 }
 ```
 
-Saving a daily or weekly schedule in WinUI registers a Windows Task Scheduler task for the signed-in user. It checks every 15 minutes while Windows is running, including when Site Audit is closed. Keep the portable app in the location where the task was registered, or save the schedule again after moving it. The app also checks for due scans while open. After a successful scan, the next is due in 24 hours (`daily`) or seven days (`weekly`). Failed or incomplete runs retry after an hour. The workspace shows the latest scheduled result and next due time. Windows notifications report findings or failed scans while the app is open. Save with **Schedule off** to stop a site’s schedule. For a schedule created in settings.json, save it in WinUI to register background checks. Use `quality` for strict checks, `deep` for interaction tests, or `experiments` to opt into extra optimization trials. Timing runs always use one worker. Additional flags remain available in the CLI.
+Saving a daily or weekly schedule in WinUI registers a Windows Task Scheduler task for the signed-in user. It checks every 15 minutes while Windows is running, including when Site Audit is closed. Keep the portable app in the location where the task was registered, or save the schedule again after moving it. The app also checks for due scans while open. After a successful scan, the next is due in 24 hours (`daily`) or seven days (`weekly`). Failed or incomplete runs retry after an hour. The workspace shows the latest scheduled result and next due time. Windows notifications report findings or failed scans while the app is open. Open **Site → Save and schedule…** and choose **Off** to stop a site’s schedule. For a schedule created in settings.json, save it in WinUI to register background checks. Use `quality` for strict checks, `deep` for interaction tests, or `experiments` to opt into extra optimization trials. Timing runs always use one worker. Additional flags remain available in the CLI.
 
 Build with Visual Studio, Windows SDK, NuGet CLI, PowerShell 7 and vcpkg on Windows x64. The first configure generates Windows App SDK projections. Use `-DSITE_AUDIT_WINUI=OFF` for a classic-only build.
 
@@ -170,7 +171,7 @@ See [desktop invariants](desktop/invariants.md) for the state, layout and persis
 
 Open **Pages** in a report to filter the URL inventory, inspect incoming and outgoing links, see redirect chains, and copy the filtered rows as CSV. Standalone HTML reports can download the CSV. Select **Changed fields** with a comparable earlier scan to review differences in metadata, canonical signals, status, crawl depth and other observed fields.
 
-For crawler text, open a page and enter a phrase under **Crawler text**. The report compares a bounded initial HTML text sample with the text observed by local Chromium, before scripted audit interactions. Chromium text is an observation of this run, not Google's indexed content. Basic browser checks can render extra sitemap URLs via **Extra pages for Site Explorer** or `--explore-pages 10`; use `--browser-url` to target specific routes from the CLI.
+In **Pages**, open a URL and enter a phrase under its text comparison. The report compares a bounded initial HTML text sample with the text observed by local Chromium, before scripted audit interactions. Chromium text is an observation of this run, not Google's indexed content. Basic browser checks can render extra sitemap URLs via **Extra pages for Site Explorer** or `--explore-pages 10`; use `--browser-url` to target specific routes from the CLI.
 
 Existing Search Console project credentials also collect up to 10,000 page-level results for the latest 28-day period ending three days ago. Sort **Pages** by organic clicks or impressions. An imported Search Console export can include an optional `search_analytics` object with `start_date`, `end_date` and API-format `rows`. URLs with no returned row display a dash. Shared HTML and CSV files include the metrics they display.
 
@@ -278,7 +279,7 @@ Add `--crux` and provide `SITE_AUDIT_CRUX_KEY` for optional CrUX p75 field metri
 
 ## Findings, visual style and delivery
 
-Use **Copy Findings for Agent** in the macOS report toolbar or the HTML report. The compact text groups identical issues and advice, keeps affected paths and specific evidence, and removes query values from dedicated URL fields. Use `site-audit report current.json --agent findings.txt` to generate the same output in CI.
+Use **Share → Copy all findings for AI** in the desktop app (or **Copy changes for AI** when comparing scans). The standalone HTML report has its own copy action. The compact text groups identical issues and advice, keeps affected paths and specific evidence, and removes query values from dedicated URL fields. Use `site-audit report current.json --agent findings.txt` to generate the same output in CI.
 
 Strict page audit checks known misspellings on English pages using whole-word regex rules. It skips identifiers, URLs and acronyms. Add exact replacements with `--typo-dictionary` or suppress intentional spellings with `ignore` in the copy style file. On macOS, set `"system_spelling": true` in that file to also review unfamiliar words using the system dictionary.
 

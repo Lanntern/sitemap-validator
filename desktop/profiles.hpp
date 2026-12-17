@@ -32,6 +32,19 @@ inline Value options(const Value& config,const string& target) {
     merge(site);
     return result;
 }
+// The effective preset can come from saved, historical or draft options.
+inline string preset_title(const Value& options) {
+    auto kind=options.get("kind","").asString();
+    if (kind=="sitemap") return "Sitemaps only";
+    if (kind=="robots") return "Robots.txt";
+    if (kind=="llms") return "LLMs.txt";
+    if (!options.get("focused_rule","").asString().empty()) return "Focused retest";
+    if (options["experiments"].asBool()) return "Experiments";
+    if (options["deep"].asBool()) return "Deep";
+    if (options["quality"].asBool()) return "Quality";
+    if (kind=="full") return options["browser"].asBool() ? "Full site + browser" : "Full site";
+    return options["browser"].asBool() ? "Browser checks" : "Quick scan";
+}
 using scan_profiles::FieldKind;
 using scan_profiles::Field;
 using scan_profiles::checks;

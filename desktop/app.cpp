@@ -663,6 +663,30 @@ public:
     std::wstring statusText() const override { return notice; }
     fs::path storage() const override { return data; }
     fs::path installLocation() const override { return system_ui::launch_path(executable_directory()).parent_path(); }
+    std::future<string> testBrowser(const string& userPath) const override {
+        auto executable = updates::payload_file(executable_directory(),"site-audit.exe");
+        auto selected = userPath.empty() ? chromium.value_or(fs::path{}) : utf8_path(userPath);
+        return std::async(std::launch::async,[selected,executable,parent=pending]() -> string {
+            if (selected.empty()) return "No browser detected. Choose a Chromium executable.";
+            if (!selected.is_absolute() || lower(selected.extension().string())!=".exe" || !fs::is_regular_file(selected))
+                return "Choose an existing Chromium browser executable.";
+            PendingDirectory scratch(parent);
+            const auto log=scratch.get()/L"browser.log";
+            auto input=win::file(L"NUL", GENERIC_READ, OPEN_EXISTING);
+            auto output=win::file(log, GENERIC_WRITE, CREATE_NEW);
+            auto process=win::Process::launch({executable.wstring(),L"browser-test",L"--browser",selected.wstring()},
+                                             input,output,output);
+            output.reset();
+            const auto status=process.wait();
+            std::ifstream stream(log);
+            string line;
+            while (std::getline(stream,line)) {
+                line=trim(line);
+                if (!line.empty()) return line;
+            }
+            return status ? "Browser test failed. Choose another browser." : "Browser ready.";
+        });
+    }
     void begin(string text,int preset,Value options={}) override {
         address=win::wide(text);
         mode=preset;
