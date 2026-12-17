@@ -49,7 +49,7 @@ def render_metrics(browser, path):
         page.goto(path.as_uri())
         dcl = page.evaluate("performance.getEntriesByType('navigation')[0].domContentLoadedEventEnd")
         metrics = {m["name"]: m["value"] for m in session.send("Performance.getMetrics")["metrics"]}
-        if page.locator("#findings > details").count() != 40:
+        if page.locator("#findings > details, #finding-rows button[data-finding]").count() != 40:
             raise RuntimeError("Findings did not render the first page")
         search = page.evaluate("""() => {
             const start = performance.now();

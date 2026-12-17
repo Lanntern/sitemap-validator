@@ -749,9 +749,43 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
         framing += d["frame_protection"].asBool();
         mime += d["nosniff"].asBool();
     }
-    if (!documents && !index && report.findings.empty()) return;
-    out << "<section id=overview aria-label='Audit overview'><div class=rings>";
+    out << "<div class=overview-intro><div><h2 id=review-first>Fix first</h2>";
+    if (!report.baseline.isNull() && report.baseline["comparable_scope"].asBool())
+        out << "<p class=muted>New or worsened issues first.</p>";
+    out << "</div>";
+    if (!groups.empty())
+        out << "<a class=all-findings-link href='#all-findings'>All findings" << badge(std::to_string(groups.size())) << "</a>";
+    out << "</div>";
+    std::map<string, unsigned> totals;
+    for (const auto& group : groups) ++totals[report.findings[group.first].severity];
+    if (!totals.empty()) {
+        out << "<nav aria-label='Filter by severity' class=jump>";
+        for (const auto* severity : {"error", "warning", "near_miss", "info"})
+            if (totals.contains(severity))
+                out << "<a href='#all-findings' data-severity-link='" << severity << "'>"
+                    << severity_label(severity) << badge(std::to_string(totals[severity])) << "</a>";
+        out << "</nav>";
+    }
+    const bool comparable = !report.baseline.isNull() && report.baseline["comparable_scope"].asBool();
+    unsigned shown = 0;
+    for (bool new_only : {true,false}) for (const auto& group : groups) {
+        const auto& issue = report.findings[group.first];
+        if (shown == 5 || !(issue.severity == "error" || issue.severity == "warning") ||
+            (comparable && new_only != group.regression) || (!comparable && new_only)) continue;
+        ++shown;
+        out << "<a class=priority href='#finding-" << group.first << "'><span class="
+            << (issue.severity == "error" ? "critical" : "caution") << ">" << severity_label(issue.severity)
+            << "</span><span><strong>" << escape(finding_heading(issue)) << "</strong>";
+        if (comparable && group.regression) out << " " << badge("New or worse");
+        out << "</span><span>";
+        if (group.urls.size() > 1) out << group.urls.size() << " URLs";
+        else if (!group.urls.empty()) out << escape(visible_address(group.urls.begin()->first, origin));
+        out << "</span></a>";
+    }
+    if (!shown && !groups.empty())
+        out << "<p class=muted>No errors or warnings in the checks that ran.</p>";
     if (index || documents) {
+        out << "<details id=metrics class=secondary-metrics><summary>Metrics</summary><div class=rings>";
         for (const auto& item : {performance, cache, accessibility, style})
             score_ring(out, item.label, item.measured, item.score, "page-" + std::to_string(item.page),
                  item.measured && item.measured < index ? std::to_string(item.measured) + " of " + std::to_string(index) : "");
@@ -773,34 +807,9 @@ void audit_overview(std::ostream& out, const Report& report, const std::vector<F
                 << "</span> <span class=badge>Framing restriction " << framing << "</span> <span class=badge>MIME sniffing disabled " << mime
                 << "</span></p><p>Review header findings separately for policy weaknesses.</p>";
         out << "</details>";
-    } else out << "</div>";
-    if (!report.findings.empty()) {
-        std::map<string, unsigned> totals;
-        for (const auto& group : groups) ++totals[report.findings[group.first].severity];
-        out << "<nav class=jump><a href='#all-findings'>All findings" << badge(std::to_string(groups.size())) << "</a>";
-        for (const auto* severity : {"error", "warning", "near_miss", "info"})
-            if (totals.contains(severity))
-                out << "<a href='#all-findings' data-severity-link='" << severity << "'>"
-                    << severity_label(severity) << badge(std::to_string(totals[severity])) << "</a>";
-        const auto changed = std::count_if(groups.begin(), groups.end(), [](const auto& g) { return g.regression; });
-        if (changed) out << "<a href='#all-findings' data-changed>New or worse" << badge(std::to_string(changed)) << "</a>";
-        out << "</nav>";
-        unsigned shown = 0;
-        for (const auto& group : groups) {
-            const auto& issue = report.findings[group.first];
-            if (issue.severity == "info" || issue.severity == "near_miss" || shown == 5) break;
-            if (!report.baseline.isNull() && !group.regression) continue;
-            if (!shown++) out << "<h2 id=review-first>Review first</h2>";
-            out << "<a class=priority href='#finding-" << group.first << "'><span class="
-                << (issue.severity == "error" ? "critical" : "caution") << ">" << severity_label(issue.severity)
-                << "</span><span><strong>" << escape(finding_heading(issue)) << "</strong>";
-            out << "</span><span>";
-            if (group.urls.size() > 1) out << group.urls.size() << " URLs";
-            else if (!group.urls.empty()) out << escape(visible_address(group.urls.begin()->first, origin));
-            out << "</span></a>";
-        }
+        out << "</details>";
     }
-    out << "</section>";
+
 }
 }
 
@@ -902,7 +911,32 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 [data-severity=error] .tag{color:var(--fail);text-decoration:none}
 [data-severity=warning] .tag{color:var(--review)}
 .tag{font:600 .76rem system-ui}
-#findings>details[open]{background:var(--wash);border-radius:.75rem}
+#findings{display:grid;grid-template-columns:minmax(14rem,2fr) minmax(0,3fr);gap:clamp(.65rem,2vw,1.3rem);align-items:start}
+.finding-list{min-width:0;position:sticky;top:3.75rem}
+#finding-rows{padding:.25rem;list-style:none;margin:0;max-height:min(67vh,42rem);overflow:auto;border:1px solid var(--line);border-radius:.75rem}
+#finding-rows:empty{display:none}
+#finding-rows li+li{border-top:1px solid var(--line)}
+.finding-row{width:100%;margin:0;padding:.6rem .65rem;text-align:start;border:1px solid transparent;border-radius:.45rem;background:transparent;color:inherit;white-space:normal;overflow-wrap:anywhere;display:grid;gap:.22rem}
+.finding-row[aria-current=true]{border-color:var(--link);background:var(--wash)}
+.finding-row-meta{font-size:.77rem;display:flex;gap:.5rem;align-items:baseline;color:var(--muted)}
+.finding-row-title{font-weight:620;font-size:.88rem;line-height:1.35}
+.finding-row-page{font-size:.76rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.finding-row[data-pinned]{border-inline-start:3px solid var(--link)}
+#finding-pane{min-width:0}
+#finding-pane>article{background:var(--wash);border:1px solid var(--line);border-radius:.75rem;padding:clamp(.8rem,2vw,1.3rem)}
+#finding-pane .finding-heading{overflow-wrap:anywhere;line-height:1.35;margin:.35rem 0 .75rem}
+.finding-heading .finding-title{display:block;font:inherit;font-weight:650;margin-top:.3rem}
+.finding-heading .badge{margin-inline-end:.25rem}
+#finding-pager{display:flex;flex-wrap:wrap;gap:.38rem;align-items:center;margin-top:.55rem;font-size:.82rem}
+#finding-pager button{margin:0}
+#finding-back{display:none}
+@media(max-width:50rem){
+ #findings{display:block}
+ .finding-list{position:static}
+ #finding-rows{max-height:min(39vh,22rem)}
+ #finding-pane{margin-top:.8rem}
+ #finding-back:not([hidden]){display:inline-flex}
+}
 .filters label{display:grid;flex:1 1 9rem}
 .filters input,.filters select{width:100%;margin:.3rem 0 0}
 :focus-visible{outline:3px solid var(--link);outline-offset:2px}
@@ -977,8 +1011,8 @@ html{scroll-padding-top:3.5rem}
 .priority>span:last-child{text-align:right;font-size:.86rem}
 .finding-actions,.finding-actions:not(summary){display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin-top:.85rem}
 .finding-actions button{margin:0;min-height:2.25rem}
-.finding-actions button[data-retest]{background:color-mix(in srgb,var(--link) 14%,transparent)}
-#findings>details[open]>.finding-actions{padding-top:.75rem;border-top:1px solid var(--line);margin-bottom:0;padding-bottom:.8rem}
+.finding-actions .finding-retest,.finding-actions button[data-retest]{background:var(--link);color:Canvas;border-color:var(--link);font-weight:650}
+#finding-pane .finding-actions{margin-top:0;margin-bottom:.75rem;padding-bottom:.7rem;border-bottom:1px solid var(--line)}
 .image-preview{max-width:95vw;max-height:94vh;border:1px solid var(--line);border-radius:.8rem;padding:.8rem;overflow:auto}
 .image-preview::backdrop{background:#0009}
 .image-preview img{display:block;max-width:100%;max-height:80vh;object-fit:contain;margin:.6rem auto 0}
@@ -1052,34 +1086,66 @@ thead button{padding:0;background:transparent;color:inherit;border:none;text-ali
 .share-card{max-width:31rem;border:1px solid var(--line);border-radius:12px;padding:1rem;overflow-wrap:anywhere}
 .share-card img{width:100%;aspect-ratio:1.91;object-fit:cover;border-radius:6px}
 .columns{font-size:.84rem;margin:.25rem 0}.columns label{display:inline-flex;align-items:center;gap:.3rem;margin-right:1rem}
-#findings>details[data-pinned]{border-inline-start:3px solid var(--link);padding-inline-start:.6rem}
 #categories footer{justify-content:end}
 #categories footer button,.filtered{background:var(--link);color:Canvas}
 #categories section>div{border-top:1px solid var(--line)}
 #categories section>div:hover{background:var(--wash)}
+/* Keep exported printouts complete, even when a workspace view is inactive. */
+[data-report-view][hidden]{display:none}
+@media print{[data-report-view][hidden]{display:block}}
+a.all-findings-link{display:inline-flex;align-items:center;gap:.45rem;white-space:nowrap;font-weight:650}
+.overview-intro{display:flex;align-items:baseline;justify-content:space-between;gap:.65rem;flex-wrap:wrap}
+.overview-intro h2{margin-bottom:0;font-size:1.55rem}
+.overview-intro p{margin:.25rem 0 0}
+.secondary-metrics{margin-top:1.5rem}
+.scan-coverage{color:CanvasText;font-variant-numeric:tabular-nums}
+.scan-alert{padding:.45rem .7rem;border-inline-start:3px solid var(--review);background:var(--wash);max-width:70ch}
+.report-nav>a[aria-current=page]{color:var(--link);box-shadow:inset 0 -2px var(--link)}
+.report-nav a{min-height:44px;display:inline-flex;align-items:center;box-sizing:border-box}
+main>header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:.12rem 1rem;margin-bottom:.75rem}
+main>header h1{grid-column:1/-1;margin-bottom:0;font-size:clamp(1.7rem,3vw,2.4rem);letter-spacing:-.045em}
+main>header p{margin:.12rem 0}
+main>header .scan-coverage,main>header .scan-alert{grid-column:1}
+main>header .standalone-copy{grid-column:2;grid-row:2/4}
+@media(max-width:38rem){main>header .standalone-copy{grid-column:1/-1;grid-row:auto}}
+.priority{border-radius:0;background:transparent;border-block-start:1px solid var(--line);margin:0;padding:.85rem .3rem}
+.priority:hover,.priority:focus-visible{background:var(--wash);text-decoration:none}
+.change-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-block:1px solid var(--line);margin:1rem 0}
+.change-summary a{padding:.75rem .4rem;text-align:center;text-decoration:none}
+.change-summary a:hover,.change-summary a:focus-visible{background:var(--wash)}
+.change-summary strong{display:block;color:CanvasText;font-size:1.55rem;font-variant-numeric:tabular-nums}
+.change-section{margin-block:1.4rem}
+.change-section h3{margin-bottom:.35rem}
+.change-list{list-style:none;padding-inline-start:0;margin:0}
+.change-list li{border-block-start:1px solid var(--line);padding:.55rem .25rem;overflow-wrap:anywhere}
+.change-list small{display:block;color:GrayText}
+.change-list dl{display:grid;grid-template-columns:minmax(6rem,1fr) minmax(0,3fr);gap:.22rem .65rem;margin:.3rem 0 0}
+.change-list dt{font-weight:550}
+.change-list dd{margin:0}
+.change-list del{color:var(--fail)}
+.change-list ins{color:var(--pass);text-decoration:none}
+@media(max-width:32rem){.change-list dl{grid-template-columns:minmax(0,1fr)}}
 </style>
 <main><header><h1>Site Audit</h1><p><code>)HTML"
         << escape(report.target) << "</code></p><p class=scan-coverage>"
-        << report.discovered << (report.discovered == 1 ? " URL found" : " URLs found");
+        << report.discovered;
     const auto has_issue = [&](std::string_view code) {
         return std::ranges::any_of(report.findings, [&](const auto& issue) { return issue.code == code; });
     };
     const bool browser_failed = has_issue("browser.unavailable") || has_issue("browser.scan_failed");
-    if (report.pages.size()) out << "; " << report.pages.size() << " HTTP-tested";
-    else if (report.profile.isObject() && !report.page_limit) out << "; HTTP checks skipped";
-    else out << "; No HTTP results";
-    if (report.browsers.size()) out << "; " << report.browsers.size() << " browser-tested";
-    if (browser_failed) out << "; Browser checks " << (report.browsers.size() ? "partly failed" : "failed");
+    out << " discovered · " << report.pages.size() << " HTTP-tested · "
+        << report.browsers.size() << " browser-tested";
+    if (browser_failed) out << (report.browsers.empty() ? " · Browser checks failed" : " · Browser checks partly failed");
     else if (report.browsers.empty()) out << (report.profile.get("browser", false).asBool()
-        ? "; No browser results" : "; Browser checks not run");
+        ? " · No browser results" : " · Browser checks not run");
     out << "</p>";
     if (!report.complete || has_issue("audit.page_budget") || has_issue("audit.changed_only")) {
-        out << "<p class=muted>";
+        out << "<p class=scan-alert>";
         if (has_issue("audit.page_budget")) out << "HTTP checks sampled up to " << report.page_limit << " URLs. ";
         if (has_issue("audit.changed_only")) out << "Only changed routes were checked. ";
         if (has_issue("audit.sitemap_budget") || has_issue("audit.entry_budget")) out << "Sitemap discovery reached its limit. ";
         if (browser_failed) out << "Test the selected browser in Settings before retrying. ";
-        else if (!report.complete) out << "Some checks did not cover the full site. See Findings for details.";
+        else if (!report.complete) out << "Some checks did not cover the full site.";
         out << "</p>";
     }
     out << "<p class=standalone-copy" << (report.findings.empty()?" hidden":"") << R"HTML(><button id=copy-agent type=button><svg aria-hidden=true width=16 height=16 viewBox="0 0 24 24"
@@ -1098,28 +1164,47 @@ document.addEventListener('DOMContentLoaded', () => {
             chip.hidden = false;
         }
     }
-    const nav = document.createElement('nav');
-    nav.className = 'report-nav';
-    nav.setAttribute('aria-label', 'Report sections');
-    for (const [id,label] of [['overview','Overview'],['all-findings','Findings'],['pages-overview','Pages'],
-            ['setup','Site setup'],['comparison','Changes']]) {
-        if (!document.getElementById(id)) continue;
-        const link = document.createElement('a');
-        link.href = '#' + id;
-        link.textContent = label;
-        nav.append(link);
-    }
-    if (nav.childElementCount > 1) document.querySelector('main > header').after(nav);
-    const links=[...nav.querySelectorAll('a')].sort((a,b)=>document.querySelector(a.hash).compareDocumentPosition(document.querySelector(b.hash))&4?-1:1);
-    let queued=false;
-    const mark=()=>{
-      queued=false;
-      const active=links.filter(a=>document.querySelector(a.hash).getBoundingClientRect().top<=nav.offsetHeight+32).pop()||links[0];
-      for(const a of links)a.classList.toggle('active',a===active);
+    const nav = document.querySelector('.report-nav');
+    const panes = [...document.querySelectorAll('main > [data-report-view]')];
+    const links = [...nav.querySelectorAll('a[data-view]')];
+    let active;
+    const show = view => {
+        if (!panes.some(pane => pane.dataset.reportView === view)) return;
+        active = view;
+        for (const pane of panes) pane.hidden = pane.dataset.reportView !== view;
+        for (const link of links) {
+            if (link.dataset.view === view) link.setAttribute('aria-current','page');
+            else link.removeAttribute('aria-current');
+        }
     };
-    new ResizeObserver(()=>{document.documentElement.style.setProperty('--nav-height',nav.offsetHeight+'px');mark()}).observe(nav);
-    addEventListener('scroll',()=>{if(!queued){queued=true;requestAnimationFrame(mark)}},{passive:true});
-    mark();
+    window.auditShowView = show;
+    const route = () => {
+        const id = location.hash.slice(1);
+        const target = document.getElementById(id);
+        const pane = target?.closest('[data-report-view]');
+        const view = pane?.dataset.reportView ||
+          (/^finding-\d+$/.test(id) || id.includes('=') ? 'findings' : !id ? 'overview' : active || 'overview');
+        const from = active;
+        show(view);
+        if (id === 'controls' || id === 'metrics') document.getElementById('metrics')?.setAttribute('open','');
+        if (target && panes.some(p => p === pane) && view !== from && target !== pane)
+            requestAnimationFrame(() => target.scrollIntoView({block:'start'}));
+        else if (view !== from && (target === pane || !id)) window.scrollTo(0,0);
+    };
+    nav.addEventListener('click', event => {
+        const link = event.target.closest('a[data-view]');
+        if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        show(link.dataset.view);
+        window.scrollTo(0,0);
+        const heading = document.getElementById(link.hash.slice(1));
+        if (heading) {
+            heading.tabIndex = -1;
+            heading.focus({preventScroll:true});
+        }
+    });
+    new ResizeObserver(() => document.documentElement.style.setProperty('--nav-height',nav.offsetHeight+'px')).observe(nav);
+    window.addEventListener('hashchange', route);
+    route();
 });
 document.addEventListener('DOMContentLoaded', () => {
     const panel = document.createElement('div');
@@ -1255,6 +1340,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  document.body.append(jump);
  const query=jump.firstElementChild, results=jump.lastElementChild;
  const reveal=el=>{
+   if (el.closest('[data-report-view]')) window.auditShowView?.(el.closest('[data-report-view]').dataset.reportView);
    for(let p=el;p;p=p.parentElement)if(p.tagName==='DETAILS')p.open=true;
    el.scrollIntoView({block:'center'});
    el.tabIndex=-1;el.focus({preventScroll:true});
@@ -1275,7 +1361,7 @@ document.addEventListener('DOMContentLoaded',()=>{
      if(results.childElementCount>=40)break;
      if(el.closest('#findings'))continue;
      const label=el.textContent.replace(/\s+/g,' ').trim();
-     if(!label.toLowerCase().includes(q)||el.closest('[hidden]'))continue;
+     if(!label.toLowerCase().includes(q)||el.closest('[hidden]:not([data-report-view])'))continue;
      const button=document.createElement('button');
      button.textContent=label.slice(0,160);
      button.onclick=()=>{jump.close();reveal(el)};
@@ -1286,7 +1372,7 @@ document.addEventListener('DOMContentLoaded',()=>{
      const button=document.createElement('button');button.textContent=row[1];
      button.onclick=()=>{jump.close();window.auditOpenFinding(row[0])};results.append(button);
    }
-   if(!results.childElementCount)results.textContent='No matches in this view';
+   if(!results.childElementCount)results.textContent='No matches in this report';
  };
  query.onkeydown=e=>{if(e.key==='Enter')results.firstElementChild?.click()};
  document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();window.auditJump()}});
@@ -1377,7 +1463,12 @@ document.addEventListener('DOMContentLoaded',()=>{
 
 });
 </script>)HTML";
-    out << "</header>";
+    out << "</header><nav class=report-nav aria-label='Audit workspace'>"
+           "<a data-view=overview href='#overview'>Overview</a>";
+    out << "<a data-view=findings href='#all-findings'>Findings</a>";
+    out << "<a data-view=pages href='#pages-workspace'>Pages</a>";
+    if (!report.baseline.isNull()) out << "<a data-view=changes href='#comparison'>Changes</a>";
+    out << "</nav><section id=overview data-report-view=overview aria-labelledby=review-first>";
     if (report.profile["retest"].isString()) {
         const auto status=report.diagnostics["retest_status"].asString();
         out<<"<p>Retest "<<badge(report.profile["retest"].asString())
@@ -1426,7 +1517,7 @@ document.addEventListener('DOMContentLoaded',()=>{
         for (const auto& [name,rules]:causes) {
             out<<"<h3>"<<escape(name)<<"</h3>";
             for (const auto& [code,row]:rules)
-                out<<"<p><a href='#finding-"<<row.first<<"'>"<<escape(report.findings[row.first].message)<<"</a>"
+                out<<"<p><a href='#finding-"<<row.first<<"'>"<<escape(finding_heading(report.findings[row.first]))<<"</a>"
                    <<badge(std::to_string(row.second)+(row.second==1?" occurrence":" occurrences"))<<"</p>";
         }
         out<<"</details>";
@@ -1454,57 +1545,123 @@ document.addEventListener('DOMContentLoaded',()=>{
     }
     if (report.findings.empty() && report.baseline.isNull())
         out << (report.complete ? "<p role=status>No findings.</p>" : "<p role=status>No findings in completed checks.</p>");
+    out << "</section>";
     if (!report.baseline.isNull()) {
-        out << "<section id=comparison aria-labelledby=changes>";
-        std::vector<size_t> actionable;
-        for (const auto& group : groups)
-            if (group.regression) actionable.push_back(group.first);
-        out << "<h2 id=changes>Changes</h2><p class=muted>Baseline comparison</p>";
-        if (actionable.empty()) {
-            const auto& delta = report.baseline["inventory"];
-            const bool inventory_changed = delta.isObject() &&
-                (!delta["added"].empty() || !delta["absent"].empty() || delta["date_changes"].asUInt() != 0);
-            if (!report.baseline["fixed_eligible"].asBool()) {
-                out << "<p>Comparison limited by coverage or different scan settings.</p>";
-            } else if (report.baseline["fixed"].empty() &&
-                report.baseline["unverified"].empty() && !inventory_changed) {
-                out << "<p>No changes.";
-                if (report.findings.empty()) out << " No findings.";
-                out << "</p>";
-            } else {
-                out << "<p>No new or worsened findings.</p>";
+        out << "<section id=comparison data-report-view=changes aria-labelledby=changes>";
+        const auto& baseline = report.baseline;
+        const bool comparable = baseline["comparable_scope"].asBool();
+        const auto& delta = baseline["inventory"];
+        const auto& fields = baseline["page_changes"];
+        const auto scan = baseline["scan_number"].asUInt();
+        out << "<h2 id=changes>Changes</h2><p class=muted>";
+        if (baseline["previous_deployment"].isString()) {
+            out << "Compared with " << escape(baseline["previous_deployment"].asString());
+        } else if (comparable && scan > 1) out << "Compared with scan " << scan-1;
+        else out << "Compared with the selected baseline";
+        if (report.diagnostics["deployment"].isString())
+            out << " · Current: " << escape(report.diagnostics["deployment"].asString());
+        out << "</p>";
+        if (!baseline["fixed_eligible"].asBool())
+            out << "<p class=scan-alert>Comparison limited by coverage or different scan settings. Unverified findings are not counted as fixed.</p>";
+        const auto count = [&](bool regression) {
+            return std::ranges::count_if(groups,[&](const auto& g) { return g.regression == regression; });
+        };
+        const auto current_count = count(true);
+        out << "<div class=change-summary><a href='#delta-current'><strong>" << current_count
+            << "</strong>" << (comparable ? "New or worse" : "Current findings") << "</a>"
+               "<a href='#delta-fixed'><strong>" << baseline["fixed"].size() << "</strong>Fixed</a>"
+               "<a href='#delta-unverified'><strong>" << baseline["unverified"].size() << "</strong>Not rechecked</a></div>";
+        out << "<section id=delta-current class=change-section><h3>"
+            << (comparable ? "New and worsened findings" : "Current findings") << "</h3>";
+        if (!current_count) out << "<p>No new or worsened findings.</p>";
+        else {
+            out << "<ul class=change-list>";
+            for (const auto& group : groups) {
+                if (!group.regression) continue;
+                const auto& issue = report.findings[group.first];
+                out << "<li><a href='#finding-" << group.first << "'>" << escape(finding_heading(issue)) << "</a>"
+                    << badge(string(severity_label(issue.severity)));
+                if (group.urls.size() > 1) out << "<small>" << group.urls.size() << " URLs</small>";
+                else if (!group.urls.empty()) out << "<small>" << escape(visible_address(group.urls.begin()->first,origin)) << "</small>";
+                out << "</li>";
             }
-        } else {
-            out << "<details data-regression-summary><summary>" << actionable.size() << " New and worsened findings" << "</summary><ul>";
-            for (auto i : actionable) {
-                const auto& issue = report.findings[i];
-                out << "<li><a href=\"#finding-" << i << "\">" << escape(finding_heading(issue)) << "</a>"
-                    << badge(issue.severity) << "</li>";
+            out << "</ul>";
+        }
+        out << "</section>";
+        for (const auto* state : {"fixed", "unverified"}) {
+            const bool fixed = std::string_view(state) == "fixed";
+            out << "<section id=delta-" << state << " class=change-section><h3>"
+                << (fixed ? "Fixed" : "Not rechecked") << "</h3>";
+            if (baseline[state].empty()) out << "<p class=muted>"
+                << (fixed ? "No verified fixes." : "No prior findings left unverified.") << "</p>";
+            else {
+                if (!fixed) out << "<p class=muted>The current scan did not collect enough comparable evidence to verify these.</p>";
+                out << "<ul class=change-list>";
+                for (const auto& entry : baseline[state]) {
+                    out << "<li><code>" << escape(entry["code"].asString()) << "</code>"
+                        << "<small>" << escape(visible_address(entry["url"].asString(),origin)) << "</small></li>";
+                }
+                out << "</ul>";
+            }
+            out << "</section>";
+        }
+        if (fields.isObject() && !fields.empty()) {
+            out << "<section class=change-section id=delta-pages><h3>Page changes</h3>"
+                   "<ul class=change-list>";
+            size_t shown = 0;
+            const auto render_value = [](const Value& value) {
+                if (value.isNull()) return string("Not captured");
+                if (value.isBool()) return string(value.asBool() ? "Yes" : "No");
+                if (value.isArray() || value.isObject()) {
+                    Json::StreamWriterBuilder writer;
+                    writer["indentation"] = "";
+                    return Json::writeString(writer,value);
+                }
+                return value.asString();
+            };
+            for (auto page = fields.begin(); page != fields.end() && shown < 40; ++page, ++shown) {
+                out << "<li><strong>" << escape(visible_address(page.name(),origin)) << "</strong><dl>";
+                for (auto field = page->begin(); field != page->end(); ++field) {
+                    auto name = field.name();
+                    std::replace(name.begin(),name.end(),'_',' ');
+                    if (name == "main content fingerprint") name = "Main text";
+                    out << "<dt>" << escape(name) << "</dt><dd>";
+                    if ((*field)["changed"].asBool()) out << "Changed";
+                    else {
+                        const auto render = [&](const Value& value) {
+                            auto text = render_value(value);
+                            if (text.starts_with(origin) && !origin.empty()) text = visible_address(text,origin);
+                            return escape(text);
+                        };
+                        out << "<del>" << render((*field)["before"]) << "</del> <span aria-label='changed to'>→</span> <ins>"
+                            << render((*field)["after"]) << "</ins>";
+                    }
+                    out << "</dd>";
+                }
+                out << "</dl></li>";
+            }
+            out << "</ul>";
+            if (fields.size()>shown) out << "<p><a href='#site-explorer'>Inspect all " << fields.size()
+                << " changed pages in Site Explorer</a></p>";
+            out << "</section>";
+        }
+        if (count(false)) {
+            out << "<details class=change-section><summary>Recurring findings" << badge(std::to_string(count(false))) << "</summary>"
+                   "<ul class=change-list>";
+            for (const auto& group : groups) {
+                if (group.regression) continue;
+                out << "<li><a href='#finding-" << group.first << "'>"
+                    << escape(finding_heading(report.findings[group.first])) << "</a></li>";
             }
             out << "</ul></details>";
         }
-        if (!report.baseline.isNull() && (!report.baseline["fixed"].empty() || !report.baseline["unverified"].empty() ||
-            !report.baseline["inventory"]["added"].empty() || !report.baseline["inventory"]["absent"].empty() ||
-            report.baseline["inventory"]["date_changes"].asUInt())) {
-            for (const auto* state : {"fixed", "unverified"}) {
-                if (report.baseline[state].empty()) continue;
-                out << "<details><summary>" << state << badge(std::to_string(report.baseline[state].size())) << "</summary><ul>";
-                for (const auto& finding : report.baseline[state]) {
-                    out << "<li><code>" << escape(finding["code"].asString()) << "</code> "
-                        << escape(visible_address(finding["url"].asString(), origin)) << "</li>";
-                }
-                out << "</ul></details>";
-            }
-            if (report.baseline["inventory"].isObject() && (!report.baseline["inventory"]["added"].empty() ||
-                !report.baseline["inventory"]["absent"].empty() || report.baseline["inventory"]["date_changes"].asUInt())) {
-                const auto& delta = report.baseline["inventory"];
-                out << "<details><summary>Sitemap URL changes</summary><p><span class=badge>" << delta["added"].size()
-                    << " added</span> <span class=badge>" << delta["absent"].size() << " absent from current inventory</span> <span class=badge>"
-                    << delta["date_changes"].asUInt() << " changed dates</span></p><ul>";
-                for (const auto* status : {"added", "absent"}) for (const auto& row : delta[status])
-                    out << "<li>" << status << " <code>" << escape(visible_address(row["url"].asString(), origin)) << "</code></li>";
-                out << "</ul></details>";
-            }
+        if (delta.isObject() && (!delta["added"].empty() || !delta["absent"].empty() || delta["date_changes"].asUInt())) {
+            out << "<details class=change-section><summary>Sitemap URL changes</summary><p><span class=badge>" << delta["added"].size()
+                << " added</span> <span class=badge>" << delta["absent"].size() << " absent from current inventory</span> <span class=badge>"
+                << delta["date_changes"].asUInt() << " changed dates</span></p><ul>";
+            for (const auto* status : {"added", "absent"}) for (const auto& row : delta[status])
+                out << "<li>" << status << " <code>" << escape(visible_address(row["url"].asString(),origin)) << "</code></li>";
+            out << "</ul></details>";
         }
         out << "</section>";
     }
@@ -1532,8 +1689,12 @@ document.addEventListener('DOMContentLoaded',()=>{
     // Link a shared resource to each page where the browser actually observed it.
     std::map<string, std::set<size_t>> by_page, changed_by_page;
     std::set<string> measured_urls;
+    for (const auto& page : report.pages)
+        if (page["url"].isString()) measured_urls.insert(page["url"].asString());
+    for (const auto& page : report.diagnostics["crawl_pages"])
+        if (page["url"].isString()) measured_urls.insert(page["url"].asString());
     for (const auto& page : report.browsers)
-        if (page["quality"].isObject()) measured_urls.insert(page["requested_url"].asString());
+        if (page["requested_url"].isString()) measured_urls.insert(page["requested_url"].asString());
     for (const auto& group : groups) {
         for (const auto& [url, statuses] : group.urls) {
             if (!measured_urls.contains(url)) continue;
@@ -1569,6 +1730,7 @@ document.addEventListener('DOMContentLoaded',()=>{
         for (const auto& [address, statuses] : group.urls)
             actions[address].emplace_back(finding.code.substr(18), group.first);
     }
+    out << "<section id=pages-workspace data-report-view=pages aria-label=Pages>";
     const auto explorer_urls = write_page_explorer(out, report, origin, nonce, !report.browsers.empty());
     const bool show_pages = !explorer_urls.empty() || !report.browsers.empty();
     std::vector<MeasuredPage> ordered;
@@ -1595,6 +1757,9 @@ document.addEventListener('DOMContentLoaded',()=>{
     std::map<string, unsigned> page_ids;
     for (const auto& page : ordered)
         if (by_page.contains(page.url)) page_ids.try_emplace(page.url, page.index);
+    unsigned next_page_id = browser_index;
+    for (const auto& [page, ids] : by_page)
+        if (!page_ids.contains(page)) page_ids.emplace(page, ++next_page_id);
     auto page_button = [&](const string& url) {
         auto found = by_page.find(url);
         if (found == by_page.end()) return;
@@ -2175,17 +2340,24 @@ document.addEventListener('DOMContentLoaded',()=>{
             out << "</details>";
         }
     }
+    if (!show_pages && report.sitemaps.empty() && report.crawl_files.empty())
+        out << "<p class=muted>No pages captured in this scan.</p>";
+    out << "</section>";
     if (report.findings.empty()) {
-        out << "</main></html>";
+        out << "<section data-report-view=findings aria-labelledby=all-findings><h2 id=all-findings>Findings</h2>"
+            << (report.complete ? "<p>No findings.</p>" : "<p>No findings in completed checks.</p>")
+            << "</section></main></html>";
         return;
     }
     std::map<string, unsigned> counts;
     for (const auto& group : groups) ++counts[report.findings[group.first].code];
-    out << "<h2 id=all-findings>Findings</h2><div class=filters>"
+    out << "<section data-report-view=findings aria-labelledby=all-findings><h2 id=all-findings>Findings</h2><div class=filters>"
            "<label>Search <input id=search type=search></label>"
-           "<label>Severity <select id=severity><option value=''>All</option><option>error</option>"
-           "<option>warning</option><option value=near_miss>Near miss</option><option>info</option></select></label>"
-           "<details id=more-filters><summary>More filters</summary><label hidden>Category <select id=topic><option value=''>All</option></select></label>"
+           "<label>Severity <select id=severity><option value=''>All</option><option value=error>Error</option>"
+           "<option value=warning>Warning</option><option value=near_miss>Near miss</option><option value=info>Info</option></select></label>";
+    if (!report.baseline.isNull())
+        out << "<label class=changes-only><input type=checkbox id=changed> New or worse</label>";
+    out << "<details id=more-filters><summary>More filters</summary><label hidden>Category <select id=topic><option value=''>All</option></select></label>"
            "<label>Rule <select id=rule><option value=''>All</option>";
     for (const auto& [code, total] : counts)
         out << "<option value=\"" << escape(code) << "\">" << escape(code) << " (" << total << ")</option>";
@@ -2193,7 +2365,7 @@ document.addEventListener('DOMContentLoaded',()=>{
     if (!page_ids.empty()) {
         out << "<label>Page<select id=findings-page-filter><option value=''>All</option>";
         for (const auto& [address, index] : page_ids) {
-            out << "<option value='" << index << "' data-ids='";
+            out << "<option value='" << index << "' data-url=\"" << escape(address) << "\" data-ids='";
             for (auto id : by_page.at(address)) out << id << " ";
             out << "' data-changes='";
             if (auto changed = changed_by_page.find(address); changed != changed_by_page.end())
@@ -2202,26 +2374,30 @@ document.addEventListener('DOMContentLoaded',()=>{
         }
         out << "</select></label>";
     }
-    if (!report.baseline.isNull())
-        out << "<label class=changes-only><input type=checkbox id=changed> New or worse</label>";
     out << "</details><span id=filter-chips></span><button id=reset type=button>Clear filters</button></div>";
-    if (ordered.size() > 1) out << "<p><a href='#pages'>Back to pages</a></p>";
-    out << "<p role=status id=count>" << groups.size() << (groups.size() == 1 ? " finding" : " findings") << "</p><div id=finding-pager hidden><button type=button id=finding-prev>Previous findings</button> <span id=finding-range role=status></span> <button type=button id=finding-next>Next findings</button></div><section id=findings><template id=finding-cards>";
+    out << "<p role=status id=count>" << groups.size() << (groups.size() == 1 ? " finding" : " findings") << "</p>"
+           "<section id=findings aria-labelledby=all-findings><div class=finding-list>"
+           "<ol id=finding-rows aria-label='Matching findings'></ol>"
+           "<div id=finding-pager hidden><button type=button id=finding-prev>Previous findings</button> "
+           "<span id=finding-range role=status></span> <button type=button id=finding-next>Next findings</button></div>"
+           "</div><div><button hidden id=finding-back type=button>Back to findings list</button>"
+           "<div id=finding-pane role=region aria-label='Selected finding'></div></div><template id=finding-cards>";
     for (const auto& group : groups) {
         const auto i = group.first;
         const auto& issue = report.findings[i];
-        out << "<details id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
-            << "\"><summary><span class=tag>"
-            << escape(severity_label(issue.severity)) << "</span>";
         const bool multiple = group.urls.size() > 1;
-        out << escape(finding_heading(issue));
+        out << "<article id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
+            << "\" aria-labelledby=finding-title-" << i << "><h3 class=finding-heading tabindex=-1 id=finding-title-" << i
+            << "><span class=tag>" << escape(severity_label(issue.severity)) << "</span> <strong class=finding-title>"
+            << escape(finding_heading(issue));
         if (issue.severity=="near_miss" && issue.evidence.isObject() && issue.evidence["margin"].isNumeric())
             out<<" +"<<display_number(issue.evidence["margin"].asDouble(),issue.code.ends_with("_ms")?2:3)<<(issue.code.ends_with("_ms")?" ms":"");
+        out << "</strong>";
         if (issue.evidence.isObject() && issue.evidence["provider"].isString()) out<<badge(issue.evidence["provider"].asString());
         if (multiple) out << badge(std::to_string(group.urls.size()) + " URLs");
         if (group.regression) out << "<span data-regression>" << (multiple ? badge("Includes changes") : "") << "</span>";
         if (!multiple) for (const auto& status : group.urls.begin()->second) out << badge(status);
-        out << "</summary><dl class=finding-meta><dt>" << (multiple ? "Affected URLs" : "Affected URL")
+        out << "</h3><dl class=finding-meta><dt>" << (multiple ? "Affected URLs" : "Affected URL")
             << "</dt><dd class=affected>";
         for (const auto& [address, statuses] : group.urls) {
             out << "<div>";
@@ -2306,7 +2482,7 @@ document.addEventListener('DOMContentLoaded',()=>{
                 adjusted.removeMember("finding");
             }
         }
-        out << "</details></details>";
+        out << "</details></article>";
         if (!evidence->empty()) {
             out << "<script type='application/x-site-audit-evidence'>";
             if (issue.code.starts_with("performance.asset_") && cache_pages && issue.evidence["observed_on"].size() > 1)
@@ -2315,10 +2491,12 @@ document.addEventListener('DOMContentLoaded',()=>{
             out << "</script>";
         }
     }
-    out << R"HTML(</template></section></main>
+    out << R"HTML(</template></section></section></main>
 <script nonce=")HTML" << nonce << R"HTML(">
-const findingList=document.getElementById('findings');
-const findingCards=[...document.getElementById('finding-cards').content.children].filter(element=>element.tagName==='DETAILS');
+const findingList=document.getElementById('finding-rows');
+const findingPane=document.getElementById('finding-pane');
+const findingBack=document.getElementById('finding-back');
+const findingCards=[...document.getElementById('finding-cards').content.children].filter(element=>element.tagName==='ARTICLE');
 const reportHost=window.chrome?.webview??window.webkit?.messageHandlers;
 if(reportHost?.postMessage){
     for(const button of [...document.querySelectorAll('button[data-retest]'),...findingCards.flatMap(card=>[...card.querySelectorAll('button[data-retest]')])]){
@@ -2343,6 +2521,7 @@ if(reportHost?.prepareRetest){
         const button=document.createElement('button');
         button.type='button';
         button.textContent='Retest finding';
+        button.className='finding-retest';
         button.addEventListener('click',event=>{
             if(event.isTrusted)reportHost.prepareRetest.postMessage([code,...urls])
         });
@@ -2398,7 +2577,7 @@ function loadFindingEvidence(row){
     evidence.insertAdjacentHTML('beforeend',row.packed.textContent);
     row.evidenceLoaded=true;
 }
-findingList.addEventListener('toggle',event=>{
+findingPane.addEventListener('toggle',event=>{
     const evidence=event.target;
     if(evidence.open && evidence.matches('.evidence'))
         loadFindingEvidence(byFinding.get(evidence.parentElement.id));
@@ -2419,41 +2598,27 @@ for (const row of rows) {
 if (topics.size > 1) {
     for (const [label,total] of [...topics].sort()) topic.add(new Option(label + ' (' + total + ')', label));
 }
-let addPin=()=>{}, refreshPinState=()=>{};
-if(rows.length>1){
-    const toggle=document.createElement('button');
-    toggle.type='button';toggle.textContent='Expand visible';
-    const pins=document.createElement('button');
-    pins.type='button';pins.hidden=true;
-    const update=()=>{
-        const visible=rows.filter(r=>!r.element.hidden);
-        toggle.disabled=!visible.length;
-        toggle.textContent=visible.length&&visible.every(r=>r.element.open)?'Collapse visible':'Expand visible';
-        const pinned=visible.filter(r=>r.element.hasAttribute('data-pinned'));
-        pins.hidden=!pinned.length;
-        pins.textContent='Copy pinned ('+pinned.length+')';
-        pins.onclick=()=>copyRows(pins,pinned);
+const pins=document.createElement('button');
+pins.type='button';pins.hidden=true;
+document.getElementById('reset').after(pins);
+function refreshPinState(){
+    const pinned=matched.filter(row=>row.element.hasAttribute('data-pinned'));
+    pins.hidden=!pinned.length;
+    pins.textContent='Copy pinned ('+pinned.length+')';
+    pins.onclick=()=>copyRows(pins,pinned);
+}
+function addPin(row){
+    const pin=document.createElement('button');
+    pin.type='button';pin.textContent='Pin';
+    pin.setAttribute('aria-pressed','false');
+    pin.onclick=()=>{
+        const active=row.element.toggleAttribute('data-pinned');
+        pin.setAttribute('aria-pressed',String(active));
+        pin.textContent=active?'Unpin':'Pin';
+        row.button?.toggleAttribute('data-pinned',active);
+        refreshPinState();
     };
-    refreshPinState=update;
-    toggle.onclick=()=>{
-        const open=rows.some(r=>!r.element.hidden&&!r.element.open);
-        for(const row of rows)if(!row.element.hidden)row.element.open=open;
-        update();
-    };
-    const reset=document.getElementById('reset');
-    reset.after(toggle,pins);
-    addPin=row=>{
-        const pin=document.createElement('button');
-        pin.type='button';pin.textContent='Pin';
-        pin.onclick=()=>{
-            const active=row.element.toggleAttribute('data-pinned');
-            pin.textContent=active?'Unpin':'Pin';
-            update();
-        };
-        row.element.querySelector('.finding-actions').append(pin);
-    }
-    new MutationObserver(update).observe(document.getElementById('findings'),{subtree:true,attributes:true,attributeFilter:['hidden','open']});
-    update();
+    row.element.querySelector('.finding-actions').append(pin);
 }
 const copyVisible=document.createElement('button');
 copyVisible.type='button';
@@ -2470,10 +2635,9 @@ async function copyRows(button, selection){
             const n=(variants.get(path)||0)+1;variants.set(path,n);
             return path+' [variant '+n+']';
         });
-        const message=el.firstElementChild.cloneNode(true);
-        for(const tag of message.querySelectorAll('span'))tag.remove();
+        const message=el.querySelector('.finding-title').textContent;
         const fix=el.querySelector(':scope > p')?.textContent.replace(/^What to do/,'')||'';
-        lines.push([row.severity,row.rule,message.textContent,urls.join(', '),fix].filter(Boolean).join(' | '));
+        lines.push([row.severity,row.rule,message,urls.join(', '),fix].filter(Boolean).join(' | '));
     }
     const text=lines.join('\n');
     try{await navigator.clipboard.writeText(text);button.textContent='Copied'}
@@ -2484,7 +2648,7 @@ async function copyRows(button, selection){
         else box.onblur=()=>box.remove();
     }
 };
-copyVisible.onclick=()=>copyRows(copyVisible,rows.filter(row=>!row.element.hidden));
+copyVisible.onclick=()=>copyRows(copyVisible,matched);
 function hydrateFinding(row){
     if(row.hydrated)return;
     row.hydrated=true;
@@ -2507,6 +2671,7 @@ function hydrateFinding(row){
         a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
     };
     const actions=row.element.querySelector('.finding-actions');
+    row.element.firstElementChild.after(actions);
     actions.append(button);
     const copy=document.createElement('button');
     copy.type='button';copy.textContent='Copy issue';
@@ -2523,20 +2688,6 @@ function hydrateFinding(row){
     actions.append(copy);
     if(!window.webkit?.messageHandlers?.categoryPrefs)actions.append(download);
 }
-document.addEventListener('keydown',e=>{
-    if(e.ctrlKey||e.altKey||e.metaKey||e.shiftKey||e.defaultPrevented||
-       e.target.closest('input,textarea,select,dialog,[contenteditable]')||!['j','k'].includes(e.key))return;
-    const visible=rows.filter(row=>!row.element.hidden);
-    if(!visible.length)return;
-    const current=visible.findIndex(row=>row.element.contains(document.activeElement));
-    const i=current<0?(e.key==='j'?0:visible.length-1):current+(e.key==='j'?1:-1);
-    if(!visible[i])return;
-    e.preventDefault();
-    const el=visible[i].element;
-    if(!el.isConnected){offset=Math.floor(i/windowSize)*windowSize;mountFindings();}
-    el.open=true;el.firstElementChild.focus({preventScroll:true});
-    el.firstElementChild.scrollIntoView({block:'center'});
-});
 const excluded=new Set();
 const included=label=>topic.value ? topic.value===label : !excluded.has(label);
 const chooser=document.createElement('dialog');
@@ -2546,7 +2697,7 @@ chooser.innerHTML='<header><strong>Finding categories</strong><button type="butt
 const switches=new Map(), openers=[];
 if(topics.size>1){
     document.body.append(chooser);
-    for(const host of [document.querySelector('.jump'),document.getElementById('more-filters')]){
+    for(const host of [document.querySelector('.jump'),document.getElementById('more-filters')].filter(Boolean)){
         const button=document.createElement('button');
         button.type='button';
         button.setAttribute('aria-haspopup','dialog');
@@ -2580,19 +2731,98 @@ if(topics.size>1){
 const pager=document.getElementById('finding-pager'), previous=document.getElementById('finding-prev'),
     next=document.getElementById('finding-next'), range=document.getElementById('finding-range');
 const windowSize=40;
-let matched=[], offset=0;
-function mountFindings(){
-    const view=matched.slice(offset,offset+windowSize);
-    for(const row of view)hydrateFinding(row);
-    findingList.replaceChildren(...view.map(row=>row.element));
+let matched=[], offset=0, selected=null, mounted=[];
+function selectFinding(row, focus=''){
+    if(selected&&selected!==row&&selected.button){
+        selected.button.removeAttribute('aria-current');
+        selected.button.tabIndex=-1;
+    }
+    selected=row;
+    if(!row){
+        findingPane.replaceChildren();
+        findingBack.hidden=true;
+        return;
+    }
+    hydrateFinding(row);
+    if(findingPane.firstElementChild!==row.element)findingPane.replaceChildren(row.element);
+    if(row.button){
+        row.button.setAttribute('aria-current','true');
+        row.button.tabIndex=0;
+    }
+    findingBack.hidden=false;
+    if(focus==='detail'){
+        row.element.firstElementChild.focus({preventScroll:true});
+        row.element.scrollIntoView({block:'nearest'});
+    }else if(focus==='row'){
+        row.button?.focus({preventScroll:true});
+        row.button?.scrollIntoView({block:'nearest'});
+    }
+}
+function selectIndex(index, focus=''){
+    if(index<0||index>=matched.length)return;
+    const target=matched[index];
+    const start=Math.floor(index/windowSize)*windowSize;
+    if(start!==offset){offset=start;mountFindings(target)}
+    selectFinding(target,focus);
+}
+function issueRow(row){
+    const li=document.createElement('li'), button=document.createElement('button');
+    const meta=document.createElement('span'), tag=document.createElement('span'),
+          title=document.createElement('span'), page=document.createElement('span');
+    button.type='button';button.className='finding-row';button.dataset.finding=row.element.id;button.tabIndex=-1;
+    button.dataset.severity=row.severity;
+    button.setAttribute('aria-controls','finding-pane');
+    button.toggleAttribute('data-pinned',row.element.hasAttribute('data-pinned'));
+    meta.className='finding-row-meta';tag.className='tag';
+    tag.textContent=row.element.querySelector('.tag').textContent;
+    meta.append(tag);
+    if(row.regression)meta.append('New or worse');
+    title.className='finding-row-title';title.textContent=row.element.querySelector('.finding-title').textContent;
+    page.className='finding-row-page';
+    const affected=row.element.querySelector('.affected');
+    const total=affected.childElementCount;
+    page.textContent=total>1 ? total+' URLs' : affected.querySelector('code')?.textContent||'';
+    button.append(meta,title,page);
+    button.onclick=event=>{
+        // Keep navigation local to the list on wide layouts. On compact
+        // layouts move to the detail below the bounded list.
+        selectFinding(row, event.detail===0||matchMedia('(max-width:50rem)').matches ? 'detail' : '');
+    };
+    row.button=button;
+    li.append(button);
+    return li;
+}
+function mountFindings(preferred=selected){
+    for(const row of mounted)row.button=null;
+    mounted=matched.slice(offset,offset+windowSize);
+    findingList.replaceChildren(...mounted.map(issueRow));
+    const current=mounted.includes(preferred)?preferred:mounted[0];
+    selectFinding(current||null);
     refreshPinState();
     pager.hidden=matched.length<=windowSize;
     previous.disabled=offset===0;
     next.disabled=offset+windowSize>=matched.length;
-    range.textContent=(offset+1)+'–'+Math.min(offset+windowSize,matched.length)+' of '+matched.length;
+    range.textContent=mounted.length?(offset+1)+'–'+Math.min(offset+windowSize,matched.length)+' of '+matched.length:'';
 }
-previous.onclick=()=>{offset-=windowSize;mountFindings()};
-next.onclick=()=>{offset+=windowSize;mountFindings()};
+previous.onclick=()=>selectIndex(offset-windowSize,'row');
+next.onclick=()=>selectIndex(offset+windowSize,'row');
+findingBack.onclick=()=>selected&&selectFinding(selected,'row');
+findingList.addEventListener('keydown',event=>{
+    if(!event.target.matches('.finding-row'))return;
+    const index=matched.indexOf(byFinding.get(event.target.dataset.finding));
+    const target={ArrowUp:index-1,ArrowDown:index+1,Home:0,End:matched.length-1}[event.key];
+    if(target===undefined)return;
+    event.preventDefault();
+    selectIndex(target,'row');
+});
+document.addEventListener('keydown',event=>{
+    if(event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||event.defaultPrevented||
+       event.target.closest('input,textarea,select,dialog,[contenteditable]')||!['j','k'].includes(event.key)||
+       !findingList.getClientRects().length)return;
+    const index=matched.indexOf(selected);
+    event.preventDefault();
+    selectIndex(index+(event.key==='j'?1:-1),'row');
+});
 const related=[...document.querySelectorAll('a[href^="#finding-"]')].map(a=>[a,byFinding.get(a.hash.slice(1))]);
 let categoryState;
 function syncCategories(){
@@ -2621,8 +2851,8 @@ function syncCategories(){
         link.querySelector('.badge').textContent=counts.get(key)||0;
     }
     for(const [link,row] of related)if(row){
-        const owner=link.closest('#causes p,section[aria-labelledby=changes] li')||link;
-        owner.hidden=!included(row.topic);
+        const owner=link.closest('#causes p,.priority');
+        if(owner)owner.hidden=!included(row.topic);
     }
     if(pages){
         const countsByPage=new Map();
@@ -2640,8 +2870,6 @@ function syncCategories(){
             if(button.parentElement.matches('td'))button.parentElement.dataset.value=n;
         }
     }
-    const heading=document.getElementById('review-first');
-    if(heading)heading.hidden=!document.querySelector('.priority:not([hidden])');
     const causes=document.getElementById('causes');
     if(causes){
         let n=0;
@@ -2693,6 +2921,7 @@ if (pages) {
         excluded.clear();
         topic.value = topics.size > 1 ? labels[i] : '';
         filter();
+        showFindingView();
         search.focus({preventScroll:true});
         document.getElementById('all-findings').scrollIntoView();
       });
@@ -2731,8 +2960,8 @@ function filter(save = true) {
   const ids = pages?.selectedOptions[0]?.dataset[changesOnly ? 'changes' : 'ids'];
   const allowed = ids === undefined ? null : new Set(ids.trim().split(' '));
   for (const link of document.querySelectorAll('.jump a')) {
-    const selected = !query && !rule.value && !allowed && link.hasAttribute('data-changed') === changesOnly && (link.dataset.severityLink || '') === severity.value;
-    if (selected) link.setAttribute('aria-current', 'true');
+    const activeLink = !query && !rule.value && !allowed && link.hasAttribute('data-changed') === changesOnly && (link.dataset.severityLink || '') === severity.value;
+    if (activeLink) link.setAttribute('aria-current', 'true');
     else link.removeAttribute('aria-current');
   }
   let visible = 0;
@@ -2744,7 +2973,8 @@ function filter(save = true) {
     if (!hidden) visible++;
   }
   matched=rows.filter(row=>!row.element.hidden);
-  offset=0;
+  const preferred=matched.indexOf(selected);
+  offset=preferred<0 ? 0 : Math.floor(preferred/windowSize)*windowSize;
   mountFindings();
   copyVisible.disabled=!visible;copyVisible.textContent='Copy visible';
   document.querySelector('#count').textContent = visible ? visible + ' of ' + rows.length +
@@ -2814,26 +3044,20 @@ window.auditOpenFinding=id=>{
     if(location.hash==='#'+id)reveal();
     else location.hash=id;
 };
+function showFindingView(){
+  window.auditShowView?.('findings');
+}
 function reveal() {
   const match = /^#(finding-\d+|all-findings)$/.exec(location.hash);
-  if (!match && location.hash.includes('=')) document.getElementById('all-findings').scrollIntoView();
+  if (!match && location.hash.includes('=')) {
+    showFindingView();
+    document.getElementById('all-findings').scrollIntoView();
+  }
   if (!match) return;
+  showFindingView();
   const row=byFinding.get(match[1]);
-  if(row){
-    const index=matched.indexOf(row);
-    if(index>=0&&Math.floor(index/windowSize)*windowSize!==offset){
-      offset=Math.floor(index/windowSize)*windowSize;mountFindings();
-    }
-  }
-  const target = document.getElementById(match[1]);
-  if (!target) return;
-  if (target.tagName === 'DETAILS') {
-    target.open = true;
-    const evidence = target.querySelector('.evidence');
-    if (evidence) {loadFindingEvidence(row);evidence.open = true;}
-    target.querySelector('summary').focus({preventScroll:true});
-  }
-  target.scrollIntoView();
+  if(row){selectIndex(matched.indexOf(row),'detail');return}
+  document.getElementById('all-findings').scrollIntoView();
 }
 reveal();
 window.addEventListener('hashchange', () => {
@@ -2848,8 +3072,22 @@ window.addEventListener('hashchange', () => {
     }
     reveal();return;
   }
+  if (document.getElementById(location.hash.slice(1))?.closest('[data-report-view]')) return;
   if (/^#(experiments|[a-z]+-score-\d+|page-\d+|pages|site-explorer|downloads|controls|overview|lab|setup|comparison|all-findings|pages-overview)$/.test(location.hash)) return;
   restore(); filter(false); reveal();
+});
+document.addEventListener('audit:page-findings',event=>{
+  const option=pages&&[...pages.options].find(option=>option.dataset.url===event.detail?.url);
+  if(!option)return;
+  search.value=severity.value=rule.value=topic.value='';
+  delete chooser.dataset.custom;
+  excluded.clear();
+  if(changed)changed.checked=false;
+  pages.value=option.value;
+  filter();
+  showFindingView();
+  search.focus({preventScroll:true});
+  document.getElementById('all-findings').scrollIntoView();
 });
 pages?.addEventListener('change', () => filter());
 changed?.addEventListener('change', () => filter());
@@ -2866,6 +3104,7 @@ document.querySelectorAll('.jump a, button[data-page]').forEach(link => link.add
     if (pages) pages.value = link.dataset.page || '';
     if (changed) changed.checked = link.hasAttribute('data-changed');
     filter();
+    showFindingView();
     search.focus({preventScroll:true});
     document.getElementById('all-findings').scrollIntoView();
 }));

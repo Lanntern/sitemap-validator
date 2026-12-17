@@ -504,9 +504,16 @@ final class Workspace: ObservableObject {
         selection = .compose
     }
 
-    func startSelectedSite() {
-        guard let site = selectedSite else { return }
-        start(site.target.absoluteString, options: site.options, title: site.name)
+    var canRunSelectedScan: Bool {
+        loaded && !phase.isBusy && !restartingForUpdate &&
+            (selectedSite != nil || selectedReport != nil || (try? ScanTarget.parse(address)) != nil)
+    }
+
+    func runSelectedScan() {
+        guard canRunSelectedScan else { return }
+        if let site = selectedSite { startSavedSite(site) }
+        else if let record = selectedReport { rescan(record) }
+        else { startComposedScan() }
     }
 
     func startComposedScan() { start(address, options: options, title: nil) }
@@ -854,6 +861,12 @@ final class Workspace: ObservableObject {
     func availableHTML(_ record: ReportRecord) -> URL? {
         guard displayedReport?.id == record.id else { return nil }
         return try? displayedReport?.content.get()
+    }
+
+    // Native preview, browser and sharing actions should use the version on screen.
+    func visibleHTML(_ record: ReportRecord) -> URL? {
+        if let comparison, comparison.currentID == record.id { return comparison.html }
+        return availableHTML(record)
     }
 
     private struct CachedReport {

@@ -120,9 +120,25 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         explicit ScriptData(std::ostream& target) : out(target) {}
     };
     out << R"HTML(<section id=site-explorer>
-<h2>Site Explorer</h2>
-
-<div class=page-controls>
+<h3>Site Explorer</h3>
+<style>
+#page-workspace{display:grid;grid-template-columns:minmax(0,1fr);gap:1rem}
+#page-directory,#page-detail{min-width:0}
+#page-workspace #page-detail{width:auto;max-height:none;overflow:visible;border:1px solid var(--line);border-radius:.7rem;padding:1rem;overflow-wrap:anywhere;align-self:start}
+#page-heading{margin:.5rem 0;font-size:1.05rem}
+#page-detail [data-page-view][aria-pressed=true]{color:var(--link);box-shadow:inset 0 -2px var(--link)}
+#page-detail pre{white-space:pre-wrap;overflow:auto;max-height:18rem}
+#page-detail dd{margin-inline-start:0;margin-block-end:.5rem}
+#page-rows button[aria-current=true]{font-weight:700;color:var(--link);outline:1px solid var(--link)}
+#page-workspace[data-inspecting] .page-compact-extra{display:none}
+@media(min-width:57rem){
+  #page-workspace[data-inspecting]{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+}
+@media(max-width:56.999rem){
+  #page-workspace[data-inspecting] #page-directory{display:none}
+}
+</style>
+<div id=page-workspace><div id=page-directory><div class=page-controls>
 <label>Search <input type=search id=page-query placeholder="URL, title or description"></label>
 <label>Show <select id=page-filter><option value=all>All pages</option><option value=errors>HTTP and fetch errors</option>
 <option value=changed>Changed fields</option><option value=rendered>Rendered text</option><option value=browser>Browser tested</option><option value=listed>In sitemap</option></select></label>
@@ -132,14 +148,18 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
 </div>
 <p role=status id=page-count></p><p id=page-export-status role=status hidden></p>
 <textarea id=page-export-fallback aria-label="Filtered CSV" rows=6 readonly hidden></textarea>
-<div class=table-scroll><table><thead><tr><th scope=col>Page</th><th scope=col>HTTP</th><th scope=col>Noindex</th>
-<th scope=col>Sitemap</th><th scope=col>Depth</th><th scope=col>Inlinks</th><th class=page-secondary scope=col>Clicks</th>
-<th class=page-secondary scope=col>Impressions</th></tr></thead><tbody id=page-rows></tbody></table></div>
-<div class=page-controls><button type=button id=page-prev>Previous</button><button type=button id=page-next>Next</button></div>
-<dialog id=page-detail aria-labelledby=page-heading>
-<button type=button id=page-close>Close</button><h3 id=page-heading></h3>
-<dl id=page-fields></dl><div id=page-sections></div>
-</dialog><script id=page-model type=application/json>[)HTML";
+<div class=table-scroll><table><thead><tr><th scope=col>Page</th><th scope=col>HTTP</th><th class=page-compact-extra scope=col>Noindex</th>
+<th class=page-compact-extra scope=col>Sitemap</th><th class=page-compact-extra scope=col>Depth</th><th class=page-compact-extra scope=col>Inlinks</th><th class="page-secondary page-compact-extra" scope=col>Clicks</th>
+<th class="page-secondary page-compact-extra" scope=col>Impressions</th></tr></thead><tbody id=page-rows></tbody></table></div>
+<div class=page-controls><button type=button id=page-prev>Previous</button><button type=button id=page-next>Next</button></div></div>
+<section id=page-detail hidden aria-labelledby=page-heading>
+<button type=button id=page-close>Back to URL list</button><h3 id=page-heading tabindex=-1></h3>
+<div role=group aria-label="Page detail view" class=page-controls>
+<button type=button data-page-view=overview aria-pressed=true>Overview</button>
+<button type=button data-page-view=links aria-pressed=false>Links</button>
+<button type=button data-page-view=text aria-pressed=false>Text</button>
+</div><dl id=page-fields></dl><div id=page-sections></div>
+</section></div><script id=page-model type=application/json>[)HTML";
     std::set<string> urls;
     const auto& changes = report.baseline["page_changes"];
     ScriptData buffer(out);
@@ -171,7 +191,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         .some(value=>value?.toLowerCase().includes(query))).slice(0,20).map(([url])=>url);
     window.auditOpenPage=(url,trigger)=>open(url,trigger);
     const query = byId('page-query'), filter = byId('page-filter'), sort = byId('page-sort');
-    const dialog = byId('page-detail'), title = byId('page-heading'), fields = byId('page-fields');
+    const workspace = byId('page-workspace'), inspector = byId('page-detail'), title = byId('page-heading'), fields = byId('page-fields');
     const sections = byId('page-sections'), list = byId('page-rows'), count = byId('page-count');
     const prev = byId('page-prev'), next = byId('page-next');
     const exportButton = byId('page-export'), exportStatus = byId('page-export-status'), exportFallback = byId('page-export-fallback');
@@ -182,7 +202,8 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     }
     const inlinks = row => row.inlinks?.length ?? row.inlink_count;
     const size = 40;
-    let offset = 0, selection = [], opener;
+    let offset = 0, selection = [], selectedUrl, opener;
+    const views = [...inspector.querySelectorAll('[data-page-view]')];
     const make = (tag, value) => {
         const node = document.createElement(tag);
         if (value !== undefined) node.textContent = value;
@@ -253,8 +274,8 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         });
     }
     function crawlerText(row) {
-        const panel = disclosure('Crawler text comparison');
-        panel.open = true;
+        const panel = make('div');
+        sections.append(panel);
         panel.append(make('p','Rendered samples are from local Chromium, not Google’s indexed copy.'));
         const input = make('input'), label = make('label','Check a phrase ');
         input.type = 'search';
@@ -280,25 +301,45 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         });
         panel.append(label,result);
         for (const [name,value,limited] of samples) {
-            if (value == null) continue;
-            const sample = make('details'), summary = make('summary',name + (limited ? ' (sample)' : ''));
-            sample.open = name === 'Rendered visible text' || !row.rendered_text && name === 'Initial HTML text';
-            const pre = make('pre',value || 'No text captured');
+            const sample = make('details'), summary = make('summary',name + (value == null ? ' · Not captured' : limited ? ' · Partial sample' : ''));
+            sample.open = value != null && (name === 'Rendered visible text' || !row.rendered_text && name === 'Initial HTML text');
+            const pre = value == null ? make('p','Not captured in this scan.') : make('pre',value || 'Captured, but empty.');
             sample.append(summary,pre);
             panel.append(sample);
         }
         if (!samples.some(([,value]) => value != null)) panel.append(make('p','No text captured. Scan this URL with browser checks enabled.'));
     }
-    function open(url, trigger) {
-        const row = byUrl.get(url);
+    function renderView(view) {
+        const url = selectedUrl, row = byUrl.get(url);
         if (!row) return;
-        if (!dialog.open) opener = trigger;
-        title.textContent = url;
+        for (const button of views) button.setAttribute('aria-pressed',String(button.dataset.pageView === view));
         fields.replaceChildren();
         sections.replaceChildren();
-        for (const key of Object.keys(names)) if (key !== 'main_content_fingerprint') field(names[key],row[key]);
+        fields.hidden = view !== 'overview';
+        if (view === 'text') { crawlerText(row); return; }
+        if (view === 'links') {
+            if (!row.inlinks?.length && !row.outlinks?.length && !row.links_limited)
+                sections.append(make('p','No incoming or outgoing links observed in this scan.'));
+            links('Inlinks',row.inlinks);
+            links('Outlinks',row.outlinks,row.links_limited);
+            return;
+        }
+        field('HTTP',row.status === 0 ? 'Fetch failed' : row.status ?? 'Not captured');
+        field('Canonical',row.canonical ?? 'Not captured');
+        field('Rendered canonical',row.rendered_canonical);
+        field('Noindex directive',row.noindex ?? 'Not captured');
+        field('In sitemap',row.sitemap ? 'Yes' : 'Not observed');
+        if (row.title || row.rendered_title) field('Title',row.rendered_title ?? row.title);
+        if (row.description || row.rendered_description) field('Meta description',row.rendered_description ?? row.description);
+        const related = make('button','View related findings');
+        related.type = 'button';
+        related.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('audit:page-findings',{detail:{url}})));
+        sections.append(related);
         if (row.final_url !== url) field('Final URL',row.final_url);
-        field('Google index verdict',row.google_index);
+        field('Search Console index verdict',row.google_index);
+        field('Crawl depth',row.link_depth);
+        field('H1 count',row.headings);
+        field('Rendered word count',row.word_count);
         field('Organic clicks',row.traffic?.clicks);
         field('Impressions',row.traffic?.impressions);
         if (row.traffic?.ctr != null) field('CTR',(row.traffic.ctr*100).toFixed(2) + '%');
@@ -315,26 +356,57 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
                 make('dd',change.changed ? 'Changed' : label(change.before) + ' → ' + label(change.after)));
             panel.append(list);
         }
-        links('Inlinks',row.inlinks);
-        links('Outlinks',row.outlinks,row.links_limited);
         const browserAnchor = browserDetail(url);
         if (browserAnchor) {
             const detailLink = make('a','Open browser evidence');
             detailLink.href = '#' + browserAnchor.id;
             detailLink.addEventListener('click', () => {
-                opener = undefined;
-                dialog.close();
                 browserAnchor.tabIndex = -1;
                 browserAnchor.focus({preventScroll:true});
             });
             sections.append(detailLink);
         }
-        crawlerText(row);
-        if (!dialog.open) dialog.showModal();
-        byId('page-close').focus();
     }
-    byId('page-close').addEventListener('click', () => dialog.close());
-    dialog.addEventListener('close', () => opener?.focus());
+    function syncSelection() {
+        for (const button of list.querySelectorAll('[data-explore-url]')) {
+            if (button.dataset.exploreUrl === selectedUrl) button.setAttribute('aria-current','true');
+            else button.removeAttribute('aria-current');
+        }
+    }
+    function open(url, trigger) {
+        if (!byUrl.has(url)) return;
+        if (workspace.closest('[data-report-view]')?.hidden) {
+            window.auditShowView?.('pages');
+            location.hash = 'site-explorer';
+        }
+        if (trigger && !inspector.contains(trigger)) opener = trigger;
+        const view = trigger && inspector.contains(trigger)
+            ? views.find(button=>button.getAttribute('aria-pressed') === 'true')?.dataset.pageView || 'overview'
+            : 'overview';
+        selectedUrl = url;
+        title.textContent = url;
+        inspector.hidden = false;
+        workspace.dataset.inspecting = 'true';
+        renderView(view);
+        syncSelection();
+        title.focus({preventScroll:true});
+        title.scrollIntoView({block:'nearest'});
+    }
+    for (const button of views) button.addEventListener('click',()=>renderView(button.dataset.pageView));
+    byId('page-close').addEventListener('click', () => {
+        inspector.hidden = true;
+        delete workspace.dataset.inspecting;
+        selectedUrl = undefined;
+        syncSelection();
+        (opener?.isConnected && !opener.closest('[hidden]') ? opener : query).focus();
+        opener = undefined;
+    });
+    inspector.addEventListener('keydown',event => {
+        if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+            event.preventDefault();
+            byId('page-close').click();
+        }
+    });
     document.addEventListener('click',event => {
         const button = event.target.closest('button[data-explore-url]');
         if (button) open(button.dataset.exploreUrl,button);
@@ -371,12 +443,14 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             metrics.forEach((value,i) => {
                 const cell = make('td',number(value));
                 if (value == null) cell.setAttribute('aria-label','Not observed');
+                if (i >= 1) cell.classList.add('page-compact-extra');
                 if (i >= 5) cell.classList.add('page-secondary');
                 tr.append(cell);
             });
             rows.append(tr);
         }
         list.replaceChildren(rows);
+        syncSelection();
         count.textContent = selection.length ? (offset+1) + '–' + Math.min(offset+size,selection.length) + ' of ' + selection.length + ' pages' : 'No matching pages';
         prev.disabled = offset === 0;
         next.disabled = offset+size >= selection.length;
