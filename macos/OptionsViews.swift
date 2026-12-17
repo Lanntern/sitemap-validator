@@ -3,22 +3,29 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UserNotifications
 
+struct ScanScopePicker: View {
+    @Binding var mode: ScanMode
+
+    var body: some View {
+        Picker("Scope", selection: $mode) {
+            ForEach(ScanMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+            }
+        }
+        .help(mode.description)
+    }
+}
+
 struct AuditOptionsView: View {
     @Binding var options: ScanOptions
     var browserAvailable = false
+    var showScope = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var advanced = false
 
     var body: some View {
-        Section("Scan Options") {
-            Picker("Scope", selection: $options.mode) {
-                ForEach(ScanMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            }
-            Text(options.mode.description)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+        Section {
+            if showScope { ScanScopePicker(mode: $options.mode) }
             if options.mode.supportsBrowser {
                 if let rule = options.focusedRule {
                     LabeledContent("Retest") {
@@ -114,6 +121,8 @@ struct AuditOptionsView: View {
                     Text("Select an installed browser in Settings → General.").foregroundStyle(.secondary)
                 }
             }
+        } header: {
+            if showScope { Text("Scan options") }
         }
         Section {
             Button {

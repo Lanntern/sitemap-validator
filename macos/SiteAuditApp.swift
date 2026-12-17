@@ -112,30 +112,18 @@ struct SiteAuditApplication: App {
                     .disabled(workspace.phase.isBusy)
             }
             CommandMenu("Audit") {
-                Button("Run Scan") { runCurrent() }
+                Button("Run scan") { workspace.runSelectedScan() }
                     .keyboardShortcut("r")
-                    .disabled(workspace.phase.isBusy)
+                    .disabled(!workspace.canRunSelectedScan)
                 Button("Cancel Operation") { workspace.cancel() }
                     .keyboardShortcut(".", modifiers: .command)
                     .disabled(!workspace.phase.canCancel)
                 Divider()
                 Button("Quick Look Report") {
-                    if let report = workspace.selectedReport { workspace.previewURL = workspace.availableHTML(report) }
+                    if let report = workspace.selectedReport { workspace.previewURL = workspace.visibleHTML(report) }
                 }
                     .keyboardShortcut("y")
                     .disabled(workspace.selectedReport == nil)
-                Button(workspace.comparison == nil ? "Copy all findings for AI" : "Copy changes for AI") {
-                    if let report = workspace.selectedReport { workspace.copyAgentReport(report) }
-                }
-                .disabled(workspace.selectedReport == nil || workspace.phase.isBusy)
-                Menu("Export Report") {
-                    ForEach(ReportFormat.allCases) { format in
-                        Button(format.title + "…") {
-                            if let record = workspace.selectedReport { workspace.prepareExport(format, record: record) }
-                        }
-                    }
-                }
-                .disabled(workspace.selectedReport == nil || workspace.phase.isBusy)
                 Button("Reveal Report in Finder") {
                     if let record = workspace.selectedReport {
                         NSWorkspace.shared.activateFileViewerSelecting([record.directory])
@@ -148,12 +136,6 @@ struct SiteAuditApplication: App {
         Settings {
             ApplicationSettings(workspace: workspace, updates: updates)
         }
-    }
-
-    private func runCurrent() {
-        if let site = workspace.selectedSite { workspace.startSavedSite(site) }
-        else if let record = workspace.selectedReport { workspace.rescan(record) }
-        else { workspace.startComposedScan() }
     }
 
     private func openReport() {
@@ -229,7 +211,9 @@ private struct ScanPresetMenu: View {
 struct WorkspaceView: View {
     @ObservedObject var workspace: Workspace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var collapsedHistory = Set<String>()
+    @State private var expandedHistory = Set<String>()
+    @State private var sidebarVisibility: NavigationSplitViewVisibility = .all
+    @State private var narrow = false
     @State private var inspector = false
     @State private var saveSite = false
     @State private var showOptions = false
@@ -238,7 +222,7 @@ struct WorkspaceView: View {
     @FocusState private var focusURL: Bool
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $sidebarVisibility) {
             sidebar
                 .navigationSplitViewColumnWidth(min: 200, ideal: 252, max: 380)
         } detail: {
@@ -263,23 +247,45 @@ struct WorkspaceView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
-                .frame(minWidth: 450, minHeight: 440)
-                .inspector(isPresented: $inspector) {
+                .frame(minWidth: 355, minHeight: 375)
+                .inspector(isPresented: inspectorPresentation(compact: false)) {
                     if let report = workspace.selectedReport {
                         ReportInspector(workspace: workspace, report: report)
                             .id(report.id)
                             .inspectorColumnWidth(min: 228, ideal: 254, max: 320)
-                    } else {
-                        ContentUnavailableView("No report selected", systemImage: "doc.text.magnifyingglass")
+                    }
+                }
+                .sheet(isPresented: inspectorPresentation(compact: true)) {
+                    if let report = workspace.selectedReport {
+                        VStack(spacing: 0) {
+                            ReportInspector(workspace: workspace, report: report)
+                                .id(report.id)
+                            HStack {
+                                Spacer()
+                                Button("Done") { inspector = false }.keyboardShortcut(.cancelAction)
+                            }
+                            .padding(12)
+                        }
+                        .frame(minWidth: 340, minHeight: 360)
                     }
                 }
                 .toolbar { toolbar }
         }
-        .frame(minWidth: 740, minHeight: 480)
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 450, minHeight: 430)
+        .background {
+            GeometryReader { geometry in
+                Color.clear.onChange(of: geometry.size.width < 700, initial: true) { _, isNarrow in
+                    narrow = isNarrow
+                    sidebarVisibility = isNarrow ? .detailOnly : .all
+                }
+            }
+        }
         .onChange(of: workspace.selection) { _, selected in
             if selected == .compose { focusURL = true }
+            if narrow, selected != nil { sidebarVisibility = .detailOnly }
             if let report = workspace.selectedReport {
-                if case .report = selected { collapsedHistory.remove(report.siteKey) }
+                if case .report = selected { expandedHistory.insert(report.siteKey) }
             } else {
                 inspector = false
             }
@@ -319,13 +325,21 @@ struct WorkspaceView: View {
         }
     }
 
+    private func inspectorPresentation(compact: Bool) -> Binding<Bool> {
+        Binding {
+            inspector && narrow == compact && workspace.selectedReport != nil
+        } set: { showing in
+            if narrow == compact { inspector = showing }
+        }
+    }
+
     private var sidebar: some View {
         let sites = workspace.filteredSites
         let groups = historyGroups
         return List(selection: $workspace.selection) {
-            Label("New Scan", systemImage: "plus.circle").tag(SidebarSelection.compose)
+            Label("New scan", systemImage: "plus").tag(SidebarSelection.compose)
             if !sites.isEmpty {
-                Section("Saved Sites") {
+                Section("Saved sites") {
                     ForEach(sites) { site in
                         Label {
                             Text(site.name).lineLimit(1)
@@ -334,7 +348,7 @@ struct WorkspaceView: View {
                         }
                             .tag(SidebarSelection.site(site.id))
                             .contextMenu {
-                                Button("Scan") { workspace.startSavedSite(site) }
+                                Button("Run scan") { workspace.startSavedSite(site) }
                                     .disabled(workspace.phase.isBusy)
                                 Button("Edit Options") { workspace.edit(site) }
                                 Divider()
@@ -344,33 +358,34 @@ struct WorkspaceView: View {
                 }
             }
             if !groups.isEmpty {
-                Section("History") {
+                Section("Scan history") {
                     ForEach(groups) { group in
                         let expanded = historyExpansion(group.id)
-                        Button {
-                            workspace.selection = .history(group.id)
-                            expanded.wrappedValue.toggle()
-                        } label: {
-                            HStack(spacing: 7) {
-                                SiteBadge(store: workspace.favicons, target: URL(string: group.id))
-                                Text(group.name).lineLimit(1).truncationMode(.middle)
-                                Spacer(minLength: 2)
-                                Text(group.reports.count, format: .number)
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                                if workspace.search.isEmpty {
-                                    Image(systemName: "chevron.right")
+                        HStack(spacing: 7) {
+                            if workspace.search.isEmpty {
+                                Button {
+                                    expanded.wrappedValue.toggle()
+                                } label: {
+                                    Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.right")
                                         .font(.caption.weight(.semibold))
-                                        .rotationEffect(.degrees(expanded.wrappedValue ? 90 : 0))
+                                        .frame(width: 14, height: 24)
                                 }
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                                .help(expanded.wrappedValue ? "Hide scans" : "Show scans")
+                                .accessibilityLabel(expanded.wrappedValue ? "Hide scans for \(group.name)" : "Show scans for \(group.name)")
                             }
-                            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                            .contentShape(Rectangle())
+                            SiteBadge(store: workspace.favicons, target: URL(string: group.id))
+                            Text(group.name).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 2)
+                            Text(group.reports.count, format: .number)
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
-                        .help(group.name)
-                        .accessibilityValue(workspace.search.isEmpty && !expanded.wrappedValue ? "Collapsed" : "Expanded")
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                        .contentShape(Rectangle())
                         .tag(SidebarSelection.history(group.id))
-                        if historyExpansion(group.id).wrappedValue {
+                        .help(group.name)
+                        if expanded.wrappedValue {
                             ForEach(group.reports) { report in
                                 historyRow(report).padding(.leading, 17)
                             }
@@ -406,12 +421,12 @@ struct WorkspaceView: View {
 
     private func historyExpansion(_ origin: String) -> Binding<Bool> {
         Binding {
-            !collapsedHistory.contains(origin) || !workspace.search.isEmpty
+            expandedHistory.contains(origin) || !workspace.search.isEmpty
         } set: { expanded in
             guard workspace.search.isEmpty else { return }
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                if expanded { collapsedHistory.remove(origin) }
-                else { collapsedHistory.insert(origin) }
+                if expanded { expandedHistory.insert(origin) }
+                else { expandedHistory.remove(origin) }
             }
         }
     }
@@ -439,15 +454,8 @@ struct WorkspaceView: View {
                 Section {
                     Text(site.target.absoluteString).textSelection(.enabled).font(.title3)
                     LabeledContent("Scope", value: site.options.mode.title)
-                    Button("Run Scan", systemImage: "play.fill") { workspace.startSelectedSite() }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .disabled(workspace.phase.isBusy || !workspace.loaded)
-                    Button("Edit Scan Options") { workspace.edit(site) }
-                }
-                Section("Scheduled Scans") {
-                    ScheduleMenu(schedule: site.schedule, denied: workspace.scheduledNotificationDenied) {
-                        workspace.setSchedule($0, for: site)
+                    if let schedule = site.schedule {
+                        LabeledContent("Schedule", value: schedule.frequency.title)
                     }
                 }
             }
@@ -456,17 +464,11 @@ struct WorkspaceView: View {
         } else {
             Form {
                 Section {
-                    HStack(alignment: .center, spacing: 10) {
-                        TextField("Website URL", text: $workspace.address, prompt: Text("example.com"))
-                            .textFieldStyle(.roundedBorder)
-                            .focused($focusURL)
-                            .onSubmit { workspace.startComposedScan() }
-                            .accessibilityIdentifier("scan-address")
-                        Button("Scan", systemImage: "play.fill") { workspace.startComposedScan() }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(workspace.phase.isBusy || !workspace.loaded || validAddress == nil)
-                            .accessibilityIdentifier("start-scan")
-                    }
+                    TextField("Website URL", text: $workspace.address, prompt: Text("example.com"))
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focusURL)
+                        .onSubmit { workspace.runSelectedScan() }
+                        .accessibilityIdentifier("scan-address")
                     if !workspace.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && validAddress == nil {
                         Label("Enter a website address such as example.com", systemImage: "info.circle")
                             .font(.caption).foregroundStyle(.secondary)
@@ -474,17 +476,24 @@ struct WorkspaceView: View {
                 }
                 Section {
                     ScanPresetMenu(workspace: workspace)
-                    Button(showOptions ? "Hide scan options" : "Show scan options") { showOptions.toggle() }
+                    ScanScopePicker(mode: $workspace.options.mode)
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { showOptions.toggle() }
+                    } label: {
+                        Label("Scan options", systemImage: showOptions ? "chevron.down" : "chevron.right")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityValue(showOptions ? "Expanded" : "Collapsed")
                 }
                 if showOptions {
-                    AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil)
+                    AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil, showScope: false)
                 }
             }
             .onChange(of: workspace.options.focusedRule, initial: true) { _, rule in
                 if rule != nil { showOptions = true }
             }
             .formStyle(.grouped)
-            .navigationTitle("New Scan")
+            .navigationTitle("New scan")
             .onAppear { focusURL = true }
         }
     }
@@ -492,12 +501,21 @@ struct WorkspaceView: View {
     private var validAddress: URL? { try? ScanTarget.parse(workspace.address) }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem {
-            Button("New Scan", systemImage: "plus") {
-                workspace.newScan()
-                focusURL = true
+        ToolbarItem(placement: .primaryAction) {
+            if workspace.phase.isBusy {
+                Button(workspace.phase.canCancel ? "Cancel" : "Cancelling…", systemImage: "xmark") {
+                    workspace.cancel()
+                }
+                .labelStyle(.titleAndIcon)
+                .disabled(!workspace.phase.canCancel)
+                .accessibilityIdentifier("cancel-operation")
+            } else {
+                Button("Run scan", systemImage: "play.fill") { workspace.runSelectedScan() }
+                    .labelStyle(.titleAndIcon)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!workspace.canRunSelectedScan)
+                    .accessibilityIdentifier("start-scan")
             }
-            .help("New Scan")
         }
         if let report = workspace.selectedReport {
             ToolbarItem {
@@ -508,7 +526,7 @@ struct WorkspaceView: View {
                     ForEach(ReportFormat.allCases) { format in
                         Button("Export " + format.title + "…") { workspace.prepareExport(format, record: report) }
                     }
-                    if let html = workspace.availableHTML(report) {
+                    if let html = workspace.visibleHTML(report) {
                         ShareLink(item: html) { Label("Share HTML Report", systemImage: "square.and.arrow.up") }
                     }
                 } label: {
@@ -516,18 +534,6 @@ struct WorkspaceView: View {
                 }
                 .help("Share report")
                 .disabled(workspace.phase.isBusy)
-            }
-            ToolbarItem {
-                Menu {
-                    ScheduleMenu(schedule: workspace.savedSite(for: report)?.schedule,
-                                 denied: workspace.scheduledNotificationDenied) {
-                        workspace.setSchedule($0, for: report)
-                    }
-                    if let site = workspace.savedSite(for: report) {
-                        Button("Edit Scan Options") { workspace.edit(site) }
-                    }
-                } label: { Label("Site", systemImage: "bookmark") }
-                .help("Site and schedule")
             }
             ToolbarItem {
                 Menu {
@@ -539,11 +545,25 @@ struct WorkspaceView: View {
                 Button("Inspector", systemImage: "sidebar.right") { inspector.toggle() }
                     .help("Show or Hide Inspector")
             }
-        } else if workspace.selection == .compose {
-            ToolbarItem {
-                Menu {
+        }
+        ToolbarItem {
+            Menu {
+                if let report = workspace.selectedReport {
+                    let site = workspace.savedSite(for: report)
+                    ScheduleMenu(schedule: site?.schedule, denied: workspace.scheduledNotificationDenied) {
+                        workspace.setSchedule($0, for: report)
+                    }
+                    if let site {
+                        Button("Edit scan options") { workspace.edit(site) }
+                    }
+                } else if let site = workspace.selectedSite {
+                    ScheduleMenu(schedule: site.schedule, denied: workspace.scheduledNotificationDenied) {
+                        workspace.setSchedule($0, for: site)
+                    }
+                    Button("Edit scan options") { workspace.edit(site) }
+                } else {
                     let saved = workspace.sites.first { $0.target == validAddress }
-                    Button("Save Site…") {
+                    Button("Save site…") {
                         siteName = saved?.name ?? validAddress?.host ?? ""
                         saveSite = true
                     }
@@ -552,17 +572,15 @@ struct WorkspaceView: View {
                             workspace.setSchedule($0, for: saved)
                         }
                     }
-                } label: { Label("Site", systemImage: "bookmark") }
-                .disabled(validAddress == nil)
-                .help("Save site and manage schedule")
-            }
+                }
+            } label: { Label("Site", systemImage: "bookmark") }
+            .disabled(workspace.selectedReport == nil && workspace.selectedSite == nil && validAddress == nil)
+            .help("Save site, edit scan options or manage schedule")
         }
     }
 
     @ViewBuilder private func reportActions(_ report: ReportRecord) -> some View {
-        Button("Scan Again", systemImage: "arrow.clockwise") { workspace.rescan(report) }
-            .disabled(workspace.phase.isBusy)
-        if let html = workspace.availableHTML(report) {
+        if let html = workspace.visibleHTML(report) {
             Button("Quick Look", systemImage: "eye") { workspace.previewURL = html }
             Button("Open in Browser", systemImage: "safari") { NSWorkspace.shared.open(html) }
         }
@@ -675,7 +693,7 @@ struct ReportDetail: View {
             }
             .padding(.horizontal, 16).padding(.vertical, 8)
             Divider()
-            if let html = activeComparison?.html ?? workspace.availableHTML(report) {
+            if let html = workspace.visibleHTML(report) {
                 ReportReader(url: html) { workspace.prepareRetest(report, values: $0) }
                     .id(html)
                     .transition(.opacity)
@@ -731,15 +749,7 @@ struct ReportDetail: View {
             Button("Scan history", systemImage: "chart.xyaxis.line") { showTrends = true }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).help("Trends for the same scan settings")
             compareButton.buttonStyle(.borderless).fixedSize()
-            Divider().frame(height: 18)
-            Button("Run Again", systemImage: "arrow.clockwise") {
-                if let site = workspace.selectedSite { workspace.startSavedSite(site) }
-                else { workspace.rescan(report) }
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .disabled(workspace.phase.isBusy)
-            .accessibilityIdentifier("rerun-scan")
+
         }
     }
 
@@ -913,11 +923,6 @@ private struct ScanStatusView: View {
                             .accessibilityLabel("Elapsed time")
                     }
                 }
-                Button("Cancel", systemImage: "xmark.circle") { workspace.cancel() }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .disabled(!workspace.phase.canCancel)
-                    .help("Cancel the current operation")
             }
             if scanning, let total = progress.total, total > 0 {
                 ProgressView(value: Double(min(max(progress.completed, 0), total)), total: Double(total))

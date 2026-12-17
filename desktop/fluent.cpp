@@ -226,7 +226,7 @@ struct Workspace {
     void findIssues() {
         if (!reportReady) return;
         browser.Focus(x::FocusState::Programmatic);
-        browser.CoreWebView2().ExecuteScriptAsync(L"(()=>{const e=document.getElementById('search');if(e){e.focus({preventScroll:true});e.scrollIntoView({block:'center'});e.select()}})()");
+        browser.CoreWebView2().ExecuteScriptAsync(L"(()=>{const e=document.getElementById('search');if(e){window.auditShowView?.('findings');e.focus({preventScroll:true});e.scrollIntoView({block:'center'});e.select()}})()");
     }
     void zoom(int delta) {
         reportZoom=delta?std::clamp(reportZoom+delta,75,175):100;
@@ -259,6 +259,7 @@ struct Workspace {
         bar.ButtonInactiveForegroundColor(inactive);
     }
     void showSettings(bool show) {
+        if (show && compact) showSidebar(false);
         settingsOpen=show;
         for (auto name:{L"ScanControls",L"ScanBody"}) display(name,!show);
         display(L"SettingsHost",show);
@@ -461,7 +462,7 @@ struct Workspace {
         auto mode=get<c::DropDownButton>(L"Mode");
         auto title=profiles::preset_title(currentScanOptions());
         mode.Content(winrt::box_value(label(title)));
-        x::Automation::AutomationProperties::SetName(mode,label("Scan preset: "+title));
+        x::Automation::AutomationProperties::SetName(mode,label("Scan scope: "+title));
     }
     void setupScanMenus() {
         c::MenuFlyout presets;
@@ -498,6 +499,10 @@ struct Workspace {
         presets.Items().Append(advanced);
         presets.Items().Append(c::MenuFlyoutSeparator());
         add(L"Restore scan settings",0);
+        c::MenuFlyoutItem customize;
+        customize.Text(L"Customize scan…");
+        customize.Click([this](auto&&,auto&&){guard([this]{editScanOptions(false);});});
+        presets.Items().Append(customize);
         get<c::DropDownButton>(L"Mode").Flyout(presets);
         c::MenuFlyout site;
         c::MenuFlyoutItem saveItem,removeItem;
@@ -521,7 +526,7 @@ struct Workspace {
         auto url=target();
         scheduleStatus(url);
         auto row=engine.historyModel().selected();
-        if (!engine.busy()) button(L"Run").Content(winrt::box_value(hstring(row && url==row->target?L"Run again":L"Scan")));
+        if (!engine.busy()) button(L"Run").Content(winrt::box_value(hstring(row && url==row->target?L"Run again":L"Run scan")));
     }
     void scheduleStatus(const string& url) {
         auto status=engine.scheduleStatus(url);
@@ -1168,7 +1173,7 @@ struct Workspace {
         });
     }
     void savedSiteList() {
-        auto list=combo(L"SavedSites");
+        auto list=get<c::ListView>(L"SavedSites");
         syncingSites=true;
         list.Items().Clear();
         savedSites.clear();
@@ -1193,7 +1198,7 @@ struct Workspace {
             savedSites.push_back(address);
         }
         list.SelectedIndex(-1);
-        list.Visibility(savedSites.empty()?hidden:shown);
+        display(L"SavedSitesSection",!savedSites.empty());
         syncingSites=false;
     }
     void nameSavedSite() {
@@ -1327,7 +1332,6 @@ struct Workspace {
         settingBaseline=false;
         if (!pending.valid()) loading.clear();
         resetReport();
-        display(L"Start",!row);
         display(L"ReportHost",row!=nullptr);
         auto badge=get<c::StackPanel>(L"ReportBadge");
         badge.Children().Clear();
@@ -1335,8 +1339,8 @@ struct Workspace {
         address().Text(row?label(row->target):hstring{});
         resetOptions();
         notice(L"");
-        if (!row) address().Focus(x::FocusState::Programmatic);
         if (compact) showSidebar(false);
+        if (!row) address().Focus(x::FocusState::Programmatic);
     }
     void reportStatus(const wchar_t* status) {
         get<c::TextBlock>(L"ReportStatus").Text(status);
@@ -1345,7 +1349,6 @@ struct Workspace {
     void showReportView(ReportKey key,ReportView view) {
         reportViewKey=std::move(key);
         report=std::move(view);
-        button(L"Open").IsEnabled(true);
         prepareBrowser();
     }
     void resetReport() {
@@ -1361,7 +1364,6 @@ struct Workspace {
         reportUri.clear();
         reportReady=false;
         if (browser) browser.Visibility(hidden);
-        button(L"Open").IsEnabled(false);
         reportStatus(requested.empty()?L"":requestedBaseline.empty()?L"Opening scan…":L"Loading comparison…");
     }
     void unavailable() {
@@ -1391,6 +1393,7 @@ struct Workspace {
         if (!report || !browserReady) return;
         reportUri=L"https://site-audit-reports.invalid/"+report->file.filename().wstring();
         navigationId=0;
+        trace("report navigation requested");
         browser.CoreWebView2().Navigate(hstring(reportUri));
     }
     void onMessage(web::CoreWebView2WebMessageReceivedEventArgs const& event) {
@@ -1416,6 +1419,7 @@ struct Workspace {
         });
     }
     void configureBrowser() {
+        trace("WebView2 initialized");
         auto core=browser.CoreWebView2();
         core.SetVirtualHostNameToFolderMapping(L"site-audit-reports.invalid",hstring(reportDirectory.wstring()),
                                                web::CoreWebView2HostResourceAccessKind::Deny);
@@ -1513,6 +1517,7 @@ struct Workspace {
             browser=c::WebView2();
             browser.DefaultBackgroundColor(Color{0,0,0,0});
             get<c::Grid>(L"ReportSurface").Children().InsertAt(0,browser);
+            trace("initializing WebView2");
             initializing=browser.EnsureCoreWebView2Async();
         } catch (const std::exception& e) { trace(e.what()); unavailable(); }
         catch (const winrt::hresult_error& e) { trace(to_string(e.message())); unavailable(); }
@@ -1528,7 +1533,7 @@ struct Workspace {
     void busy(bool active) {
         running=active;
         display(L"Activity",active);
-        for (auto name:{L"History",L"New",L"Address",L"Mode",L"SiteMenu",L"Baseline",L"SavedSites",L"EditScanOptions",L"ImportReport"})
+        for (auto name:{L"History",L"New",L"Address",L"Mode",L"SiteMenu",L"Baseline",L"SavedSites",L"ImportReport"})
             get<c::Control>(name).IsEnabled(!active && !settingsOpen);
         button(L"OpenSettings").IsEnabled(!active);
         if (active) {
@@ -1536,7 +1541,7 @@ struct Workspace {
             notice(L"");
             button(L"Run").Content(winrt::box_value(L"Cancel"));
         } else {
-            button(L"Run").Content(winrt::box_value(L"Scan"));
+            button(L"Run").Content(winrt::box_value(L"Run scan"));
             if (engine.statusText().find(L" finding")!=std::wstring::npos) {
                 historyList();
                 select();
@@ -1699,6 +1704,9 @@ struct Workspace {
                     throw std::runtime_error("Report surface has no rounded clip");
                 if (!get<c::TextBlock>(L"ReportStatus").Text().empty() || !get<c::TextBlock>(L"Notice").Text().empty())
                     throw std::runtime_error("Report loading remained visible after navigation");
+                const auto wasCompact=compact;
+                compact=false;
+                showSidebar(true);
                 resizeSidebar(312);
                 if (get<c::Grid>(L"Side").Width()!=std::clamp(root.ActualWidth()-400,184.0,312.0))
                     throw std::runtime_error("History sidebar did not resize");
@@ -1707,6 +1715,18 @@ struct Workspace {
                     !get<c::DropDownButton>(L"ShareReport").Flyout() ||
                     !button(L"TestBrowser").IsEnabled())
                     throw std::runtime_error("Scan, site, share or browser-test controls unavailable");
+                compact=true;
+                showSidebar(true);
+                if (get<c::Grid>(L"Main").Visibility()!=hidden ||
+                    get<c::Grid>(L"Side").Visibility()!=shown ||
+                    !button(L"CloseSidebar").IsEnabled())
+                    throw std::runtime_error("Narrow layout does not switch to a single pane");
+                showSidebar(false);
+                if (get<c::Grid>(L"Main").Visibility()!=shown ||
+                    get<c::Grid>(L"Side").Visibility()!=hidden)
+                    throw std::runtime_error("Closing the sidebar did not restore the workspace");
+                compact=wasCompact;
+                showSidebar(!compact);
                 trace("testing settings and baseline selection");
                 smokeStep=1;
                 window.AppWindow().Resize({730,680});
@@ -1759,12 +1779,15 @@ struct Workspace {
     }
     void showSidebar(bool visible) {
         display(L"Side",visible);
-        display(L"SideGrip",visible);
+        display(L"SideGrip",visible && !compact);
+        display(L"CloseSidebar",visible && compact);
+        display(L"Main",!(visible && compact));
+        resizeSidebar(sidebarWidth);
     }
     void resizeSidebar(double width) {
         sidebarWidth=std::clamp(width,184.0,420.0);
         const auto limit=std::max(184.0,root.ActualWidth()-400);
-        get<c::Grid>(L"Side").Width(std::min(sidebarWidth,limit));
+        get<c::Grid>(L"Side").Width(compact ? std::max(0.0,root.ActualWidth()) : std::min(sidebarWidth,limit));
     }
     void saveSidebarWidth() {
         auto config=profiles::settings(engine.storage());
@@ -1871,7 +1894,15 @@ struct Workspace {
         keyboard(winrt::Windows::System::VirtualKey::Add,[this]{ zoom(25); });
         keyboard(winrt::Windows::System::VirtualKey::Subtract,[this]{ zoom(-25); });
         keyboard(winrt::Windows::System::VirtualKey::Number0,[this]{ zoom(0); });
-        click(L"Menu",[this]{ showSidebar(get<c::Grid>(L"Side").Visibility()==hidden); });
+        click(L"Menu",[this]{
+            const bool show=get<c::Grid>(L"Side").Visibility()==hidden;
+            showSidebar(show);
+            if (show && compact) button(L"CloseSidebar").Focus(x::FocusState::Programmatic);
+        });
+        click(L"CloseSidebar",[this]{
+            showSidebar(false);
+            button(L"Menu").Focus(x::FocusState::Programmatic);
+        });
         auto grip=get<c::Primitives::Thumb>(L"SideGrip");
         grip.DragStarted([this](auto&&,auto&&){sidebarDragWidth=get<c::Grid>(L"Side").ActualWidth();});
         grip.DragDelta([this](auto&&,auto const& event){
@@ -1892,7 +1923,6 @@ struct Workspace {
         click(L"New",[this]{ if (settingsOpen) showSettings(false); engine.choose(SIZE_MAX); historyList(); select(); });
         click(L"Run",[this]{ run(); });
         setupScanMenus();
-        click(L"EditScanOptions",[this]{ editScanOptions(false); });
         click(L"EditDefaults",[this]{ editScanOptions(true); });
         click(L"EditCredentials",[this]{ editCredentials(); });
         click(L"InstallationFolder",[this]{ openLocation(engine.installLocation().c_str()); });
@@ -1905,20 +1935,25 @@ struct Workspace {
                 notice(L"Scan defaults restored.");
             });
         });
-        combo(L"SavedSites").SelectionChanged([this](auto&&,auto&&) {
+        get<c::ListView>(L"SavedSites").SelectionChanged([this](auto&&,auto&&) {
             if (syncingSites || engine.busy()) return;
             guard([this]{
-                auto index=combo(L"SavedSites").SelectedIndex();
+                auto list=get<c::ListView>(L"SavedSites");
+                auto index=list.SelectedIndex();
                 if (index<0 || static_cast<size_t>(index)>=savedSites.size()) return;
                 const auto url=savedSites[index];
+                list.SelectedIndex(-1);
                 if (settingsOpen) showSettings(false);
-                engine.choose(SIZE_MAX);
+                const auto& rows=engine.historyModel().rows();
+                size_t latest=SIZE_MAX;
+                for (size_t i=0;i<rows.size();++i)
+                    if (rows[i].target==url && !rows[i].focused) { latest=i; break; }
+                engine.choose(latest);
                 historyList();
                 select();
-                address().Text(label(url));
+                if (latest==SIZE_MAX) address().Text(label(url));
             });
         });
-        click(L"Open",[this]{ openReportInBrowser(); });
         click(L"ImportReport",[this]{ if (!engine.busy() && !reportFile.valid()) if (auto file=reportPicker()) importReport(*file); });
         click(L"FindIssues",[this]{findIssues();});
         auto tools=get<c::DropDownButton>(L"ReportTools");
@@ -1937,6 +1972,12 @@ struct Workspace {
             if (std::wstring_view(command)==L"reveal") reportMenu.Items().Append(item);
             else shareMenu.Items().Append(item);
         }
+        c::MenuFlyoutItem open;
+        open.Text(L"Open in browser");
+        open.Click([this](auto&&,auto&&){guard([this]{openReportInBrowser();});});
+        shareMenu.Items().Append(c::MenuFlyoutSeparator());
+        shareMenu.Items().Append(open);
+        shareMenu.Opening([this,open](auto&&,auto&&){open.IsEnabled(report.has_value());});
         get<c::DropDownButton>(L"ShareReport").Flyout(shareMenu);
         auto reportAction=[this,&reportMenu](const wchar_t* title,auto handler) {
             c::MenuFlyoutItem item;

@@ -15,16 +15,22 @@
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
+      <StackPanel Spacing="8">
+      <Button x:Name="CloseSidebar" Visibility="Collapsed" Content="Back to workspace" Style="{ThemeResource SubtleButtonStyle}"/>
       <Button x:Name="New" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="10,8">
         <StackPanel Orientation="Horizontal" Spacing="9">
           <FontIcon Glyph="&#xE710;" FontSize="14"/>
           <TextBlock Text="New scan" FontWeight="SemiBold"/>
         </StackPanel>
       </Button>
-      <TextBox Grid.Row="1" x:Name="Search" PlaceholderText="Search history" AutomationProperties.Name="Search history"/>
-      <StackPanel Grid.Row="2" Spacing="8">
-       <ComboBox x:Name="SavedSites" Visibility="Collapsed" HorizontalAlignment="Stretch"
-                 PlaceholderText="Saved sites" AutomationProperties.Name="Saved sites"/>
+      <TextBox x:Name="Search" PlaceholderText="Search sites and scans" AutomationProperties.Name="Search sites and scans"/>
+      </StackPanel>
+      <StackPanel Grid.Row="1" x:Name="SavedSitesSection" Visibility="Collapsed" Spacing="4">
+        <TextBlock Text="Saved sites" Margin="6,0,0,0" FontSize="12" FontWeight="SemiBold"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+        <ListView x:Name="SavedSites" MaxHeight="144" SelectionMode="Single" AutomationProperties.Name="Saved sites"/>
+      </StackPanel>
+      <StackPanel Grid.Row="2" Spacing="4">
        <Grid Margin="6,0,0,0">
         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
         <TextBlock Text="Recent scans" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
@@ -69,28 +75,20 @@
           <Button Grid.Column="2" x:Name="CancelUpdate" Content="Cancel" Style="{ThemeResource SubtleButtonStyle}"/>
         </Grid>
       </Border>
-      <Border Grid.Row="1" x:Name="ScanControls" CornerRadius="12" Padding="12" Margin="0,0,0,12"
-              BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-              Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+      <Border Grid.Row="1" x:Name="ScanControls" Margin="0,0,0,12">
         <StackPanel Spacing="8">
           <Grid ColumnSpacing="8">
             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <Button x:Name="Menu" Style="{ThemeResource SubtleButtonStyle}" ToolTipService.ToolTip="Toggle history" AutomationProperties.Name="Toggle history">
+            <Button x:Name="Menu" Style="{ThemeResource SubtleButtonStyle}" ToolTipService.ToolTip="Toggle sites and scans" AutomationProperties.Name="Toggle sites and scans">
               <FontIcon Glyph="&#xE700;" FontSize="15"/>
             </Button>
             <TextBox Grid.Column="1" x:Name="Address" AutomationProperties.AutomationId="Address"
                      PlaceholderText="example.com" AutomationProperties.Name="Website URL" MaxLength="2047"/>
-            <Button Grid.Column="2" x:Name="Run" AutomationProperties.AutomationId="Run" Content="Scan" Padding="16,5" Style="{ThemeResource AccentButtonStyle}"/>
+            <Button Grid.Column="2" x:Name="Run" AutomationProperties.AutomationId="Run" Content="Run scan" Padding="16,5" Style="{ThemeResource AccentButtonStyle}"/>
           </Grid>
           <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
             <StackPanel Orientation="Horizontal" Spacing="7">
               <DropDownButton x:Name="Mode" Content="Quick scan" AutomationProperties.Name="Scan preset"/>
-              <Button x:Name="EditScanOptions" AutomationProperties.Name="Scan options" Style="{ThemeResource SubtleButtonStyle}">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                  <FontIcon Glyph="&#xE9E9;" FontSize="14"/>
-                  <TextBlock Text="Scan options"/>
-                </StackPanel>
-              </Button>
               <DropDownButton x:Name="SiteMenu" Content="Site" AutomationProperties.Name="Save and schedule site"/>
             </StackPanel>
           </ScrollViewer>
@@ -105,10 +103,6 @@
         </StackPanel>
       </Border>
       <Grid Grid.Row="2" x:Name="ScanBody">
-        <StackPanel x:Name="Start" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6,32,12,0" Spacing="9" MaxWidth="440">
-          <FontIcon Glyph="&#xE721;" FontSize="23" HorizontalAlignment="Left" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
-          <TextBlock Text="Scan a website" FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap"/>
-        </StackPanel>
         <Grid x:Name="ReportHost" Visibility="Collapsed"/>
       </Grid>
       <Grid Grid.Row="1" Grid.RowSpan="2" x:Name="SettingsHost" Visibility="Collapsed"/>
