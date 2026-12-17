@@ -99,6 +99,20 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         description:'Meta description',link_depth:'Crawl depth',rendered_title:'Rendered title',
         rendered_description:'Rendered description',rendered_canonical:'Rendered canonical',
         headings:'H1 count',inlink_count:'Crawl inlinks',outlink_count:'Crawl outlinks',word_count:'Rendered word count',main_content_fingerprint:'Main content'};
+    const changedFields = new Set();
+    for (const [,row] of pages) if (row.changes)
+        for (const key of Object.keys(row.changes)) changedFields.add(key);
+    if (changedFields.size) {
+        const group = make('optgroup');
+        group.label = 'Changed field';
+        for (const [key,name] of Object.entries(names)) {
+            if (!changedFields.has(key)) continue;
+            const option = make('option',name);
+            option.value = 'changed:' + key;
+            group.append(option);
+        }
+        filter.append(group);
+    }
     function field(name,value) {
         if (value == null) return;
         fields.append(make('dt',name),make('dd',label(value)));
@@ -222,7 +236,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
                 case 'changed': return Boolean(row.changes);
                 case 'rendered': return Boolean(row.rendered_text);
                 case 'listed': return row.sitemap === true;
-                default: return true;
+                default: return !filter.value.startsWith('changed:') || Boolean(row.changes?.[filter.value.slice(8)]);
             }
         };
         selection = pages.filter(([url,row]) => matches(row) && (!term ||
@@ -264,10 +278,11 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             if (/^\s*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
             return '"' + text.replaceAll('"','""') + '"';
         };
-        const csv = [['URL','HTTP','Title','Description','Canonical','Noindex','Sitemap','Depth','Inlinks','Clicks','Impressions','CTR','Position']];
+        const csv = [['URL','HTTP','Title','Description','Canonical','Noindex','Sitemap','Depth','Inlinks','Clicks','Impressions','CTR','Position','Changed fields']];
         for (const [url,row] of selection) csv.push([url,row.status,row.rendered_title??row.title,row.rendered_description??row.description,
             row.canonical?.join(' '),row.noindex,row.sitemap,row.link_depth,row.inlinks?.length,row.traffic?.clicks,
-            row.traffic?.impressions,row.traffic?.ctr,row.traffic?.position]);
+            row.traffic?.impressions,row.traffic?.ctr,row.traffic?.position,
+            Object.keys(row.changes || {}).map(key => names[key] || key).join(', ')]);
         const content = csv.map(row=>row.map(csvField).join(',')).join('\r\n');
         if (document.documentElement.dataset.embedded) {
             exportStatus.hidden = false;
