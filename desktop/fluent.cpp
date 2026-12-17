@@ -148,6 +148,7 @@ struct Workspace {
     HMODULE webLoader=nullptr, webCore=nullptr;
     std::wstring reportUri;
     std::wstring requested,loading,requestedBaseline,loadingBaseline;
+    std::chrono::steady_clock::time_point reportRequestedAt{};
     uint64_t navigationId=0;
     unsigned generated=0;
     bool browserReady=false,browserFailed=false,reportReady=false;
@@ -460,7 +461,15 @@ struct Workspace {
     }
     void refreshPreset() {
         auto mode=get<c::DropDownButton>(L"Mode");
-        auto title=profiles::preset_title(currentScanOptions());
+        auto options=currentScanOptions();
+        auto title=profiles::preset_title(options);
+        auto verify=get<c::TextBox>(L"VerifyPaths");
+        const auto paths=label(options.get("changes","").asString());
+        const bool inlinePaths=options.get("verify_routes",false).asBool() &&
+            options.get("focused_rule","").asString().empty() && !profiles::policy_only(options);
+        display(L"VerifyPaths",inlinePaths);
+        if (inlinePaths && verify.Text()!=paths) verify.Text(paths);
+        get<c::TextBlock>(L"ScanScope").Text(label(profiles::scope_summary(options)));
         mode.Content(winrt::box_value(label(title)));
         x::Automation::AutomationProperties::SetName(mode,label("Scan scope: "+title));
     }
@@ -468,37 +477,39 @@ struct Workspace {
         c::MenuFlyout presets;
         c::MenuFlyoutSubItem advanced;
         advanced.Text(L"Advanced");
-        auto add=[this,&presets,&advanced](const wchar_t* name,int level) {
+        using P=profiles::Preset;
+        auto add=[this,&presets,&advanced](const wchar_t* name,P preset,bool extra=false) {
             c::MenuFlyoutItem item;
             item.Text(name);
-            item.Click([this,level](auto&&,auto&&) {guard([this,level]{
-                if (level==0) draftOptions=Value{};
-                else {
-                    auto options=currentScanOptions();
-                    options["kind"]="";
-                    options["browser"]=level>=2;
-                    options["quality"]=level>=3;
-                    options["deep"]=level>=4;
-                    options["experiments"]=level==5;
-                    if (options.isMember("focused_rule")) {
-                        options.removeMember("focused_rule");
-                        options.removeMember("changes");
-                    }
-                    draftOptions=std::move(options);
-                }
+            item.Click([this,preset](auto&&,auto&&) {guard([this,preset]{
+                auto options=currentScanOptions();
+                profiles::apply_preset(options,preset);
+                draftOptions=std::move(options);
                 refreshPreset();
+                if (preset==P::verify) get<c::TextBox>(L"VerifyPaths").Focus(x::FocusState::Programmatic);
             });});
-            if (level>2) advanced.Items().Append(item);
-            else presets.Items().Append(item);
+            (extra?advanced.Items():presets.Items()).Append(item);
         };
-        add(L"Quick scan",1);
-        add(L"Browser checks",2);
-        add(L"Quality",3);
-        add(L"Deep",4);
-        add(L"Experiments",5);
+        add(L"Quick check",P::quick);
+        add(L"Verify a fix",P::verify);
+        add(L"Full audit",P::full);
+        add(L"Browser checks",P::browser,true);
+        add(L"Quality",P::quality,true);
+        add(L"Deep",P::deep,true);
+        add(L"Experiments",P::experiments,true);
         presets.Items().Append(advanced);
         presets.Items().Append(c::MenuFlyoutSeparator());
-        add(L"Restore scan settings",0);
+        add(L"Restore scan settings",P::restore);
+        get<c::TextBox>(L"VerifyPaths").TextChanged([this](auto&&,auto&&){guard([this]{
+            auto options=currentScanOptions();
+            if (!options.get("verify_routes",false).asBool() ||
+                !options.get("focused_rule","").asString().empty()) return;
+            auto routes=to_string(get<c::TextBox>(L"VerifyPaths").Text());
+            if (routes==options.get("changes","").asString()) return;
+            options["changes"]=std::move(routes);
+            draftOptions=std::move(options);
+            get<c::TextBlock>(L"ScanScope").Text(label(profiles::scope_summary(draftOptions)));
+        });});
         c::MenuFlyoutItem customize;
         customize.Text(L"Customize scan…");
         customize.Click([this](auto&&,auto&&){guard([this]{editScanOptions(false);});});
@@ -1070,11 +1081,13 @@ struct Workspace {
                 else control.as<c::TextBox>().Text(label(item.asString()));
             }
         };
-        auto collect=[inputs,scanKind,speed,focusedRule] {
+        auto collect=[inputs,scanKind,speed,focusedRule,initial] {
             Value value(Json::objectValue);
             value["kind"]=kinds[static_cast<size_t>(std::max(0,scanKind.SelectedIndex()))];
             value["pagespeed"]=speeds[static_cast<size_t>(std::max(0,speed.SelectedIndex()))];
             value["focused_rule"]=trim(to_string(focusedRule.Text()));
+            if (initial.get("verify_routes",false).asBool() && value["kind"].asString().empty())
+                value["verify_routes"]=true;
             for (const auto& [field,control]:*inputs) {
                 if (field.kind==Kind::toggle) {
                     auto checked=control.as<c::CheckBox>().IsChecked();
@@ -1364,7 +1377,18 @@ struct Workspace {
         reportUri.clear();
         reportReady=false;
         if (browser) browser.Visibility(hidden);
-        reportStatus(requested.empty()?L"":requestedBaseline.empty()?L"Opening scan…":L"Loading comparison…");
+        reportRequestedAt=std::chrono::steady_clock::now();
+        reportStatus(L"");
+    }
+    void updateReportLoadingLabel() {
+        if (requested.empty() || reportReady) return;
+        auto label=get<c::TextBlock>(L"ReportStatus").Text();
+        const auto elapsed=std::chrono::steady_clock::now()-reportRequestedAt;
+        if (label.empty() && elapsed>=300ms)
+            reportStatus(requestedBaseline.empty()?L"Opening scan…":L"Loading comparison…");
+        if (elapsed>=30s && (label==L"Opening scan…" || label==L"Loading comparison…"))
+            reportStatus(report?L"The report is taking longer than usual. Use Open in browser to read it."
+                               :L"The report is taking longer than usual.");
     }
     void unavailable() {
         browserFailed=true;
@@ -1676,6 +1700,7 @@ struct Workspace {
             try { completed.GetResults(); configureBrowser(); }
             catch (const winrt::hresult_error& e) { trace(to_string(e.message())); unavailable(); }
         }
+        updateReportLoadingLabel();
 #ifdef SITE_AUDIT_UI_SMOKE
         driveSmokeTest();
 #endif
@@ -1772,8 +1797,26 @@ struct Workspace {
     void run() {
         if (engine.busy()) engine.stop();
         else {
-            engine.begin(to_string(address().Text()),0,currentScanOptions());
-            if (!engine.busy()) notice(hstring(engine.statusText()));
+            const auto website=to_string(address().Text());
+            auto options=currentScanOptions();
+            // Report validation errors before proposing a browser fallback.
+            scan_profiles::arguments(options,profiles::wants_browser(options));
+            try {
+                engine.begin(website,0,options);
+                if (!engine.busy()) notice(hstring(engine.statusText()));
+            } catch (const BrowserUnavailable& failure) {
+                if (!profiles::wants_browser(options)) throw;
+                auto body=text(label(string(failure.what())+
+                    " Continue with HTTP and crawler-file checks only? Rendered text, accessibility, and browser performance will not be checked."));
+                body.TextWrapping(x::TextWrapping::Wrap);
+                showDialog(L"Browser checks unavailable",body,L"Continue without browser",
+                    [this,website,options=std::move(options)]() mutable {
+                        profiles::skip_browser(options);
+                        engine.begin(website,0,std::move(options));
+                        notice(engine.busy()?hstring(L"Continuing without browser checks."):hstring(engine.statusText()));
+                        tick();
+                    });
+            }
         }
         tick();
     }

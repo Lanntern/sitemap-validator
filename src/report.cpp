@@ -1168,38 +1168,65 @@ document.addEventListener('DOMContentLoaded', () => {
     const panes = [...document.querySelectorAll('main > [data-report-view]')];
     const links = [...nav.querySelectorAll('a[data-view]')];
     let active;
-    const show = view => {
-        if (!panes.some(pane => pane.dataset.reportView === view)) return;
+    const positions = new Map(), hashes = new Map();
+    const viewForHash = hash => {
+        const id = hash.slice(1);
+        return document.getElementById(id)?.closest('[data-report-view]')?.dataset.reportView ||
+          (/^finding-\d+$/.test(id) || id.includes('=') ? 'findings' : !id ? 'overview' : '');
+    };
+    const jump = top => window.scrollTo({top, behavior:'instant'});
+    const show = (view, restore = false, previousHash = location.hash) => {
+        if (!panes.some(pane => pane.dataset.reportView === view) || view === active) return;
+        if (active) {
+            positions.set(active, window.scrollY);
+            if (viewForHash(previousHash) === active) hashes.set(active, previousHash);
+        }
         active = view;
         for (const pane of panes) pane.hidden = pane.dataset.reportView !== view;
         for (const link of links) {
             if (link.dataset.view === view) link.setAttribute('aria-current','page');
             else link.removeAttribute('aria-current');
         }
+        document.dispatchEvent(new CustomEvent('audit:view-changed',{detail:{view}}));
+        if (restore) jump(positions.get(view) ?? 0);
     };
     window.auditShowView = show;
-    const route = () => {
+    window.auditSwitchView = (view, fallbackHash) => {
+        if (view === active) return;
+        const hash = hashes.get(view) ?? fallbackHash;
+        show(view, true);
+        try { history.replaceState({auditPane:view}, '', hash || location.pathname); }catch{}
+    };
+    const route = event => {
         const id = location.hash.slice(1);
         const target = document.getElementById(id);
         const pane = target?.closest('[data-report-view]');
-        const view = pane?.dataset.reportView ||
-          (/^finding-\d+$/.test(id) || id.includes('=') ? 'findings' : !id ? 'overview' : active || 'overview');
+        const saved = history.state?.auditPane;
+        const view = saved || viewForHash(location.hash) || active || 'overview';
         const from = active;
-        show(view);
+        show(view, !!saved, event?.oldURL ? new URL(event.oldURL).hash : location.hash);
+        if (saved && from) return;
         if (id === 'controls' || id === 'metrics') document.getElementById('metrics')?.setAttribute('open','');
         if (target && panes.some(p => p === pane) && view !== from && target !== pane)
-            requestAnimationFrame(() => target.scrollIntoView({block:'start'}));
-        else if (view !== from && (target === pane || !id)) window.scrollTo(0,0);
+            requestAnimationFrame(() => { if (active === view) target.scrollIntoView({block:'start'}); });
+        else if (view !== from && (target === pane || !id)) jump(0);
     };
     nav.addEventListener('click', event => {
         const link = event.target.closest('a[data-view]');
         if (!link || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        show(link.dataset.view);
-        window.scrollTo(0,0);
-        const heading = document.getElementById(link.hash.slice(1));
-        if (heading) {
-            heading.tabIndex = -1;
-            heading.focus({preventScroll:true});
+        event.preventDefault();
+        const view = link.dataset.view;
+        if (view === active) return;
+        const hash = hashes.get(view) ?? link.hash;
+        const returning = positions.has(view);
+        show(view, true);
+        try { history.pushState({auditPane:view}, '', hash || location.pathname); }catch{}
+        if (!returning) {
+            const heading = document.getElementById(link.hash.slice(1));
+            if (heading) {
+                heading.tabIndex = -1;
+                heading.focus({preventScroll:true});
+            }
         }
     });
     new ResizeObserver(() => document.documentElement.style.setProperty('--nav-height',nav.offsetHeight+'px')).observe(nav);
@@ -1899,7 +1926,7 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         report_url(out, page["requested_url"].asString(), origin);
         out << "</h4><div class=page-actions>";
         page_button(page["requested_url"].asString());
-        if (ordered.size() > 1) out << "<a href='#pages'>All pages</a>";
+        if (ordered.size() > 1) out << "<a href='#pages'>All browser scores</a>";
         out << "</div><div class=score-cards>";
         const auto& policy=quality["cache"];
         const auto& axe=quality["accessibility"];

@@ -48,11 +48,29 @@ int main() {
     check(args==std::vector<string>{"--max-pages","2","--deep"});
     check(profiles::preset_title(profiles::options(config,"https://test/"))=="Deep");
     Value options(Json::objectValue);
-    check(profiles::preset_title(options)=="Quick scan");
+    check(profiles::preset_title(options)=="Quick check");
     options["browser"]=true;
     check(profiles::preset_title(options)=="Browser checks");
     options["kind"]="robots";
     check(profiles::preset_title(options)=="Robots.txt");
+    using P=profiles::Preset;
+    profiles::apply_preset(options,P::quick);
+    check(profiles::scope_summary(options)=="Up to 100 URLs get HTTP checks. No browser checks.");
+    profiles::apply_preset(options,P::full);
+    check(profiles::preset_title(options)=="Full audit" &&
+          profiles::scope_summary(options)=="Up to 250000 URLs get HTTP checks. Up to 3 URLs get browser checks.");
+    options["max_pages"]=80;
+    options["quality_pages"]=5;
+    check(profiles::scope_summary(options)=="Up to 80 URLs get HTTP checks. Up to 5 URLs get browser checks.");
+    profiles::apply_preset(options,P::verify);
+    check(profiles::preset_title(options)=="Verify a fix");
+    options["changes"]="/docs\n/learn";
+    auto verify=scan_profiles::arguments(options,true);
+    check(std::ranges::count(verify,"--browser-url")==2 && std::ranges::count(verify,"--changed-only")==1);
+    profiles::skip_browser(options);
+    verify=scan_profiles::arguments(options,false);
+    check(!profiles::wants_browser(options) && std::ranges::count(verify,"--changed")==2 &&
+          std::ranges::count(verify,"--browser-url")==0 && profiles::scope_summary(options).ends_with("No browser checks."));
     unsigned char pk[crypto_sign_PUBLICKEYBYTES],sk[crypto_sign_SECRETKEYBYTES];
     crypto_sign_keypair(pk,sk);
     char encoded[48];

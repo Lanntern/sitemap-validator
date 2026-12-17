@@ -153,7 +153,8 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
 <th class="page-secondary page-compact-extra" scope=col>Impressions</th></tr></thead><tbody id=page-rows></tbody></table></div>
 <div class=page-controls><button type=button id=page-prev>Previous</button><button type=button id=page-next>Next</button></div></div>
 <section id=page-detail hidden aria-labelledby=page-heading>
-<button type=button id=page-close>Back to URL list</button><h3 id=page-heading tabindex=-1></h3>
+<button type=button id=page-close>Back to URL list</button>
+<button type=button id=page-return-finding hidden>Return to finding</button><h3 id=page-heading tabindex=-1></h3>
 <div role=group aria-label="Page detail view" class=page-controls>
 <button type=button data-page-view=overview aria-pressed=true>Overview</button>
 <button type=button data-page-view=links aria-pressed=false>Links</button>
@@ -202,7 +203,17 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     }
     const inlinks = row => row.inlinks?.length ?? row.inlink_count;
     const size = 40;
-    let offset = 0, selection = [], selectedUrl, opener;
+    let offset = 0, selection = [], selectedUrl, opener, findingOpener;
+    const returnFinding = byId('page-return-finding');
+    returnFinding.addEventListener('click',()=>{
+        if(!findingOpener) return;
+        const origin = findingOpener;
+        findingOpener = undefined;
+        returnFinding.hidden = true;
+        window.auditSwitchView?.('findings','#all-findings');
+        if(origin.isConnected && !origin.closest('[hidden]')) origin.focus({preventScroll:true});
+        else document.getElementById('search')?.focus({preventScroll:true});
+    });
     const views = [...inspector.querySelectorAll('[data-page-view]')];
     const make = (tag, value) => {
         const node = document.createElement(tag);
@@ -379,11 +390,13 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     }
     function open(url, trigger) {
         if (!byUrl.has(url)) return;
-        if (workspace.closest('[data-report-view]')?.hidden) {
-            window.auditShowView?.('pages');
-            location.hash = 'site-explorer';
+        if (trigger?.matches('[data-inspect-finding]')) {
+            findingOpener = trigger;
+            returnFinding.hidden = false;
         }
-        if (trigger && !inspector.contains(trigger)) opener = trigger;
+        if (workspace.closest('[data-report-view]')?.hidden)
+            window.auditSwitchView?.('pages','#site-explorer');
+        if (trigger && !inspector.contains(trigger) && trigger !== findingOpener) opener = trigger;
         const view = trigger && inspector.contains(trigger)
             ? views.find(button=>button.getAttribute('aria-pressed') === 'true')?.dataset.pageView || 'overview'
             : 'overview';
@@ -401,6 +414,8 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         inspector.hidden = true;
         delete workspace.dataset.inspecting;
         selectedUrl = undefined;
+        findingOpener = undefined;
+        returnFinding.hidden = true;
         syncSelection();
         (opener?.isConnected && !opener.closest('[hidden]') ? opener : query).focus();
         opener = undefined;

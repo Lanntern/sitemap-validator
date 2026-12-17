@@ -5,6 +5,52 @@
 #include <vector>
 
 namespace profiles {
+enum class Preset { restore, quick, verify, full, browser, quality, deep, experiments };
+
+inline void apply_preset(Value& options, Preset preset) {
+    if (preset==Preset::restore) { options=Value{}; return; }
+    if (preset!=Preset::verify && (options.get("verify_routes",false).asBool() ||
+        !options.get("focused_rule","").asString().empty())) options.removeMember("changes");
+    options.removeMember("focused_rule");
+    options["kind"]=preset==Preset::full?"full":"";
+    options["verify_routes"]=preset==Preset::verify;
+    options["browser"]=preset!=Preset::quick;
+    options["quality"]=preset==Preset::verify || preset==Preset::full || preset==Preset::quality ||
+        preset==Preset::deep || preset==Preset::experiments;
+    options["deep"]=preset==Preset::deep || preset==Preset::experiments;
+    options["experiments"]=preset==Preset::experiments;
+}
+
+inline void skip_browser(Value& options) {
+    for (auto key:{"browser","quality","deep","experiments","journeys","crux"}) options[key]=false;
+}
+
+inline string scope_summary(const Value& options) {
+    const auto kind=options.get("kind","").asString();
+    if (kind=="sitemap") return "Sitemap files only. No page HTTP or browser checks.";
+    if (kind=="robots") return "Robots.txt only. No page HTTP or browser checks.";
+    if (kind=="llms") return "LLMs.txt and its linked resources. No browser checks.";
+    const bool targeted=options.get("verify_routes",false).asBool() ||
+        !options.get("focused_rule","").asString().empty();
+    const auto fallback=kind=="full"?250000:100;
+    const auto budget=options.get("max_pages",fallback).asUInt();
+    string result;
+    if (targeted) {
+        const auto routes=trim(options.get("changes","").asString());
+        if (routes.empty()) return "Add affected paths, one per line.";
+        result="HTTP checks on the supplied paths";
+        if (budget<20) result+=" (up to "+std::to_string(budget)+")";
+        result+=". ";
+    } else result="Up to "+std::to_string(budget)+" URLs get HTTP checks. ";
+    if (!scan_profiles::wants_browser(options)) return result+"No browser checks.";
+    if (targeted) return result+"Browser checks on the supplied paths.";
+    const bool strict=options["quality"].asBool() || options["deep"].asBool() || options["experiments"].asBool();
+    const auto extra=options.get("explore_pages",0).asUInt();
+    const auto changed=trim(options.get("changes","").asString());
+    const auto count=(strict?options.get("quality_pages",3).asUInt():(changed.empty()?2:7))+extra;
+    return result+"Up to "+std::to_string(count)+" URLs get browser checks.";
+}
+
 inline Value settings(const std::filesystem::path& data) {
     auto path=data/"settings.json";
     if (!std::filesystem::exists(path)) return Value(Json::objectValue);
@@ -39,11 +85,12 @@ inline string preset_title(const Value& options) {
     if (kind=="robots") return "Robots.txt";
     if (kind=="llms") return "LLMs.txt";
     if (!options.get("focused_rule","").asString().empty()) return "Focused retest";
+    if (options.get("verify_routes",false).asBool()) return "Verify a fix";
+    if (kind=="full") return "Full audit";
     if (options["experiments"].asBool()) return "Experiments";
     if (options["deep"].asBool()) return "Deep";
     if (options["quality"].asBool()) return "Quality";
-    if (kind=="full") return options["browser"].asBool() ? "Full site + browser" : "Full site";
-    return options["browser"].asBool() ? "Browser checks" : "Quick scan";
+    return options["browser"].asBool() ? "Browser checks" : "Quick check";
 }
 using scan_profiles::FieldKind;
 using scan_profiles::Field;

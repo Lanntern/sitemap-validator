@@ -251,7 +251,13 @@ final class Workspace: ObservableObject {
     @Published var options = ScanOptions()
     @Published private(set) var presets: [String: ScanOptions] = [:]
     @Published var search = ""
+    struct BrowserFallback {
+        let target: String
+        let options: ScanOptions
+        let title: String?
+    }
     @Published var issue: String?
+    @Published var browserFallback: BrowserFallback?
     @Published private(set) var phase: Phase = .ready
     @Published private(set) var progress = ScanProgress(stage: "preparing")
     @Published private(set) var lastProgress = Date()
@@ -522,7 +528,15 @@ final class Workspace: ObservableObject {
         start(record.snapshot.target, options: record.metadata.options ?? defaultOptions, title: record.metadata.title)
     }
 
-    private func start(_ text: String, options: ScanOptions, title: String?, scheduledSite: UUID? = nil, attempt: Date? = nil) {
+    func startWithoutBrowser(_ fallback: BrowserFallback) {
+        browserFallback = nil
+        var limited = fallback.options
+        limited.skipBrowserChecks()
+        start(fallback.target, options: limited, title: fallback.title, browserWaived: true)
+    }
+
+    private func start(_ text: String, options: ScanOptions, title: String?, scheduledSite: UUID? = nil,
+                       attempt: Date? = nil, browserWaived: Bool = false) {
         let scheduled = scheduledSite != nil
         guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
@@ -531,7 +545,11 @@ final class Workspace: ObservableObject {
             let profileData = try JSONSerialization.data(withJSONObject: profile)
             var audit: [String] = []
             if options.requiresBrowser {
-                guard let browser = configuredBrowser() else { throw AppError.browserMissing }
+                guard let browser = configuredBrowser() else {
+                    if scheduled { throw AppError.browserMissing }
+                    browserFallback = BrowserFallback(target: target.absoluteString, options: options, title: title)
+                    return
+                }
                 audit += ["--browser", browser.path]
             }
             if profile["quality"] as? Bool == true,
@@ -553,8 +571,8 @@ final class Workspace: ObservableObject {
             let startingSelection = selection
             if !scheduled {
                 completedInBackground = nil
-                self.options = options
-                if options.focusedRule == nil, let data = try? encodePreference(options) {
+                if !browserWaived { self.options = options }
+                if !browserWaived, options.focusedRule == nil, let data = try? encodePreference(options) {
                     defaults.set(data, forKey: "LastScanOptions")
                 }
             }

@@ -420,10 +420,10 @@ class Window final : public desktop::Shell {
             if (!browserPath.empty()) {
                 auto selected=fs::path(win::wide(browserPath));
                 if (!selected.is_absolute() || !fs::is_regular_file(selected))
-                    throw std::runtime_error("The Chromium browser selected in Settings is unavailable.");
+                    throw desktop::BrowserUnavailable("The Chromium browser selected in Settings is unavailable.");
                 selectedBrowser=std::move(selected);
             }
-            if (!selectedBrowser) throw std::runtime_error("Install Chrome or Edge, or choose another Chromium browser in Settings.");
+            if (!selectedBrowser) throw desktop::BrowserUnavailable("Install Chrome or Edge, or choose another Chromium browser in Settings.");
         }
         opts["browser"]=useBrowser;
         opts["schema_version"]=1;

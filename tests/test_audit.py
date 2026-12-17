@@ -379,6 +379,31 @@ class AuditTest(unittest.TestCase):
             self.assertEqual("scan.profile_invalid", failure["code"])
             self.assertTrue(failure["remedy"])
 
+    def test_verify_preset_limits_checks_and_allows_browser_waiver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile.json"
+            options = {"schema_version": 1, "verify_routes": True, "changes": "/good\n\n /jump ",
+                       "browser": False, "quality": False}
+            profile.write_text(json.dumps(options))
+            report = self.audit("--scan-profile", profile, "--fail-on", "never")
+            self.assertEqual(2, report["summary"]["page_http_checks"])
+            self.assertEqual(0, report["summary"]["browser_checks"])
+            self.assertEqual({self.base + "/good", self.base + "/jump"},
+                             {page["url"] for page in report["pages"]})
+            profile.write_text(json.dumps({**options, "browser": True, "quality": True}))
+            failed_browser = self.audit("--scan-profile", profile, "--browser", str(Path(tmp) / "missing-chromium.exe"),
+                                        "--fail-on", "never")
+            self.assertEqual(2, failed_browser["summary"]["page_http_checks"])
+            self.assertEqual(0, failed_browser["summary"]["browser_checks"])
+            self.assertFalse(failed_browser["coverage_complete"])
+            self.assertTrue(any(f["code"] == "browser.unavailable" for f in failed_browser["findings"]))
+            for invalid in ("", "\n".join(f"/route/{n}" for n in range(21))):
+                profile.write_text(json.dumps({**options, "changes": invalid}))
+                result = subprocess.run([BINARY, self.base, "--scan-profile", profile],
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(2, result.returncode)
+                self.assertRegex(result.stderr, "at least one path|up to 20 paths")
+
     def test_live_output_aliases_are_rejected_before_writing(self):
         with tempfile.TemporaryDirectory() as tmp:
             file = Path(tmp)/"baseline.json"

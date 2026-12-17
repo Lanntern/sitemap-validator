@@ -166,9 +166,11 @@ private struct ScanPresetMenu: View {
     var body: some View {
         LabeledContent("Preset") {
             Menu {
-                Button("Quick scan") { workspace.options.applyPreset(.quick) }
-                Button("Browser checks") { workspace.options.applyPreset(.browser) }
+                Button("Quick check") { workspace.options.applyPreset(.quick) }
+                Button("Verify a fix") { workspace.options.applyPreset(.verify) }
+                Button("Full audit") { workspace.options.applyPreset(.full) }
                 Menu("Advanced") {
+                    Button("Browser checks") { workspace.options.applyPreset(.browser) }
                     Button("Quality") { workspace.options.applyPreset(.quality) }
                     Button("Deep") { workspace.options.applyPreset(.deep) }
                     Button("Experiments") { workspace.options.applyPreset(.experiments) }
@@ -306,6 +308,14 @@ struct WorkspaceView: View {
         )) {
             Button("OK") { workspace.issue = nil }
         } message: { Text(workspace.issue ?? "") }
+        .alert("Browser checks unavailable", isPresented: Binding(
+            get: { workspace.browserFallback != nil }, set: { if !$0 { workspace.browserFallback = nil } }
+        ), presenting: workspace.browserFallback) { fallback in
+            Button("Continue without browser") { workspace.startWithoutBrowser(fallback) }
+            Button("Cancel", role: .cancel) { workspace.browserFallback = nil }
+        } message: { _ in
+            Text("No Chromium browser is available. You can still run HTTP and crawler-file checks. Rendered text, accessibility, and browser performance will not be checked.")
+        }
         .alert("Save Site", isPresented: $saveSite) {
             TextField("Name", text: $siteName)
             Button("Save") { workspace.saveSite(name: siteName) }
@@ -453,7 +463,8 @@ struct WorkspaceView: View {
             Form {
                 Section {
                     Text(site.target.absoluteString).textSelection(.enabled).font(.title3)
-                    LabeledContent("Scope", value: site.options.mode.title)
+                    LabeledContent("Preset", value: site.options.presetTitle)
+                    Text(site.options.scopeSummary).font(.caption).foregroundStyle(.secondary)
                     if let schedule = site.schedule {
                         LabeledContent("Schedule", value: schedule.frequency.title)
                     }
@@ -476,7 +487,15 @@ struct WorkspaceView: View {
                 }
                 Section {
                     ScanPresetMenu(workspace: workspace)
-                    ScanScopePicker(mode: $workspace.options.mode)
+                    Text(workspace.options.scopeSummary).font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("scan-scope-summary")
+                    if workspace.options.verifyRoutes == true && workspace.options.mode.supportsBrowser && workspace.options.focusedRule == nil {
+                        TextField("Affected paths", text: Binding(
+                            get: { workspace.options.changedRoutes ?? "" },
+                            set: { workspace.options.changedRoutes = $0.isEmpty ? nil : $0 }
+                        ), prompt: Text("/docs/page (one per line, up to 20)"), axis: .vertical)
+                        .lineLimit(1...5)
+                    }
                     Button {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { showOptions.toggle() }
                     } label: {
@@ -486,7 +505,7 @@ struct WorkspaceView: View {
                     .accessibilityValue(showOptions ? "Expanded" : "Collapsed")
                 }
                 if showOptions {
-                    AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil, showScope: false)
+                    AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil)
                 }
             }
             .onChange(of: workspace.options.focusedRule, initial: true) { _, rule in
