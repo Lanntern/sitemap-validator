@@ -124,7 +124,7 @@ struct SiteAuditApplication: App {
                 }
                     .keyboardShortcut("y")
                     .disabled(workspace.selectedReport == nil)
-                Button("Copy Findings for Agent") {
+                Button(workspace.comparison == nil ? "Copy all findings for AI" : "Copy changes for AI") {
                     if let report = workspace.selectedReport { workspace.copyAgentReport(report) }
                 }
                 .disabled(workspace.selectedReport == nil || workspace.phase.isBusy)
@@ -178,13 +178,20 @@ private struct ScanPresetMenu: View {
 
     private var title: String {
         if let saved = names.first(where: { workspace.presets[$0] == workspace.options }) { return saved }
-        if workspace.options == workspace.defaultOptions { return "Scan Defaults" }
-        return workspace.options == workspace.lastOptions ? "Last Scan" : "Custom"
+        return workspace.options.presetTitle
     }
 
     var body: some View {
         LabeledContent("Preset") {
             Menu {
+                Button("Quick scan") { workspace.options.applyPreset(.quick) }
+                Button("Browser checks") { workspace.options.applyPreset(.browser) }
+                Menu("Advanced") {
+                    Button("Quality") { workspace.options.applyPreset(.quality) }
+                    Button("Deep") { workspace.options.applyPreset(.deep) }
+                    Button("Experiments") { workspace.options.applyPreset(.experiments) }
+                }
+                Divider()
                 Button("Last Scan") { workspace.options = workspace.lastOptions }
                 Button("Scan Defaults") { workspace.options = workspace.defaultOptions }
                 Divider()
@@ -225,6 +232,7 @@ struct WorkspaceView: View {
     @State private var collapsedHistory = Set<String>()
     @State private var inspector = false
     @State private var saveSite = false
+    @State private var showOptions = false
     @State private var siteName = ""
     @State private var removeReport: ReportRecord?
     @FocusState private var focusURL: Bool
@@ -464,8 +472,16 @@ struct WorkspaceView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Section { ScanPresetMenu(workspace: workspace) }
-                AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil)
+                Section {
+                    ScanPresetMenu(workspace: workspace)
+                    Button(showOptions ? "Hide scan options" : "Show scan options") { showOptions.toggle() }
+                }
+                if showOptions {
+                    AuditOptionsView(options: $workspace.options, browserAvailable: workspace.configuredBrowser() != nil)
+                }
+            }
+            .onChange(of: workspace.options.focusedRule, initial: true) { _, rule in
+                if rule != nil { showOptions = true }
             }
             .formStyle(.grouped)
             .navigationTitle("New Scan")
@@ -485,12 +501,33 @@ struct WorkspaceView: View {
         }
         if let report = workspace.selectedReport {
             ToolbarItem {
-                Button(workspace.agentCopyID == report.id ? "Copied" : "Copy Findings for Agent",
-                       systemImage: workspace.agentCopyID == report.id ? "checkmark" : "doc.on.doc") {
-                    workspace.copyAgentReport(report)
+                Menu {
+                    Button(workspace.comparison?.currentID == report.id ? "Copy changes for AI" : "Copy all findings for AI",
+                           systemImage: "doc.on.doc") { workspace.copyAgentReport(report) }
+                    Divider()
+                    ForEach(ReportFormat.allCases) { format in
+                        Button("Export " + format.title + "…") { workspace.prepareExport(format, record: report) }
+                    }
+                    if let html = workspace.availableHTML(report) {
+                        ShareLink(item: html) { Label("Share HTML Report", systemImage: "square.and.arrow.up") }
+                    }
+                } label: {
+                    Label("Share", systemImage: workspace.agentCopyID == report.id ? "checkmark" : "square.and.arrow.up")
                 }
-                .help("Copy Findings for Agent")
-                    .disabled(workspace.phase.isBusy)
+                .help("Share report")
+                .disabled(workspace.phase.isBusy)
+            }
+            ToolbarItem {
+                Menu {
+                    ScheduleMenu(schedule: workspace.savedSite(for: report)?.schedule,
+                                 denied: workspace.scheduledNotificationDenied) {
+                        workspace.setSchedule($0, for: report)
+                    }
+                    if let site = workspace.savedSite(for: report) {
+                        Button("Edit Scan Options") { workspace.edit(site) }
+                    }
+                } label: { Label("Site", systemImage: "bookmark") }
+                .help("Site and schedule")
             }
             ToolbarItem {
                 Menu {
@@ -504,12 +541,20 @@ struct WorkspaceView: View {
             }
         } else if workspace.selection == .compose {
             ToolbarItem {
-                Button("Save Site", systemImage: "bookmark") {
-                    siteName = (try? ScanTarget.parse(workspace.address))?.host ?? ""
-                    saveSite = true
-                }
-                .disabled((try? ScanTarget.parse(workspace.address)) == nil)
-                .help("Save Site and Scan Options")
+                Menu {
+                    let saved = workspace.sites.first { $0.target == validAddress }
+                    Button("Save Site…") {
+                        siteName = saved?.name ?? validAddress?.host ?? ""
+                        saveSite = true
+                    }
+                    if let saved {
+                        ScheduleMenu(schedule: saved.schedule, denied: workspace.scheduledNotificationDenied) {
+                            workspace.setSchedule($0, for: saved)
+                        }
+                    }
+                } label: { Label("Site", systemImage: "bookmark") }
+                .disabled(validAddress == nil)
+                .help("Save site and manage schedule")
             }
         }
     }
@@ -523,17 +568,6 @@ struct WorkspaceView: View {
         }
         Button("Reveal in Finder", systemImage: "folder") {
             NSWorkspace.shared.activateFileViewerSelecting([report.directory])
-        }
-        Button("Copy Findings for Agent", systemImage: "doc.on.doc") { workspace.copyAgentReport(report) }
-            .disabled(workspace.phase.isBusy)
-        Menu("Export") {
-            ForEach(ReportFormat.allCases) { format in
-                Button(format.title + "…") { workspace.prepareExport(format, record: report) }
-            }
-        }
-        .disabled(workspace.phase.isBusy)
-        if let html = workspace.availableHTML(report) {
-            ShareLink(item: html) { Label("Share Report", systemImage: "square.and.arrow.up") }
         }
         Divider()
         Button(role: .destructive) { removeReport = report } label: {
@@ -697,12 +731,6 @@ struct ReportDetail: View {
             Button("Scan history", systemImage: "chart.xyaxis.line") { showTrends = true }
                 .labelStyle(.iconOnly).buttonStyle(.borderless).help("Trends for the same scan settings")
             compareButton.buttonStyle(.borderless).fixedSize()
-            ScheduleMenu(schedule: workspace.savedSite(for: report)?.schedule,
-                         denied: workspace.scheduledNotificationDenied) {
-                workspace.setSchedule($0, for: report)
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
             Divider().frame(height: 18)
             Button("Run Again", systemImage: "arrow.clockwise") {
                 if let site = workspace.selectedSite { workspace.startSavedSite(site) }
@@ -730,8 +758,6 @@ struct ReportDetail: View {
                 }
             }
             HStack(spacing: 12) {
-                Label("\(summary.pageHTTPChecks) HTTP", systemImage: "network")
-                Label("\(summary.browserChecks) browser", systemImage: "safari")
                 if !report.snapshot.coverageComplete {
                     Label("Limited coverage", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)

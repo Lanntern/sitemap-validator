@@ -46,6 +46,10 @@
                    AutomationProperties.Name="Chromium browser executable"/>
           <Button Grid.Column="1" x:Name="BrowseBrowser" Content="Browse…" VerticalAlignment="Bottom"/>
         </Grid>
+        <StackPanel Spacing="6">
+          <Button x:Name="TestBrowser" Content="Test browser"/>
+          <TextBlock x:Name="BrowserTestStatus" TextWrapping="Wrap" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
         <Button x:Name="EditCredentials" Content="Service credentials…" Style="{ThemeResource SubtleButtonStyle}"/>
       </StackPanel>
     </Border>

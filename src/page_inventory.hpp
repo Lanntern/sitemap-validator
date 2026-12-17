@@ -43,7 +43,7 @@ inline Rows collect(const Value& pages, const Value& browser_pages, const Value&
                     if (indexing[key].isString()) (*row)[key] = indexing[key];
             }
             if (detail) {
-                for (auto key : {"redirects", "redirect_statuses", "source_text", "source_text_limited"})
+                for (auto key : {"redirects", "redirect_statuses", "source_text", "source_text_limited", "links_limited"})
                     if (page.isMember(key)) (*row)[key] = page[key];
             }
         }
@@ -60,6 +60,10 @@ inline Rows collect(const Value& pages, const Value& browser_pages, const Value&
                 {"rendered_canonical","canonical"},{"main_content_fingerprint","main_content_fingerprint"}})
             if (page.isMember(field)) (*row)[key] = page[field];
         if (page["crawler_text"]["words"].isUInt()) (*row)["word_count"] = page["crawler_text"]["words"];
+        if (detail) {
+            (*row)["browser_tested"] = true;
+            if (page["crawler_links_limited"].asBool()) (*row)["links_limited"] = true;
+        }
         if (detail && page["crawler_text"]["visible"].isString()) (*row)["rendered_text"] = page["crawler_text"];
     }
     for (const auto& issue : diagnostics["search_console"]["inspections"])

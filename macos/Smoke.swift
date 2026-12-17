@@ -26,6 +26,16 @@ struct MacSmoke {
             _ = try ScanTarget.parse("https://user@example.com")
             throw SmokeFailure("Unexpected credentialed URL")
         } catch AppError.invalidAddress {}
+        var preset = ScanOptions()
+        try check(preset.presetTitle == "Quick scan", "Incorrect default preset")
+        preset.applyPreset(.experiments)
+        try check(preset.requiresBrowser && preset.experiments == true && preset.browserScenarios == true,
+                  "Experiments must enable browser measurements")
+        preset.applyPreset(.browser)
+        try check(preset.presetTitle == "Browser checks" && preset.strictQuality == nil && preset.experiments == nil,
+                  "Browser preset retained experimental checks")
+        preset.applyPreset(.quick)
+        try check(!preset.requiresBrowser, "Quick scan must not start a browser")
         var remote = ScanOptions()
         remote.pageSpeed = "both"
         try check((try remote.scanProfile()["pagespeed_pages"] as? Int) == 1,
@@ -96,6 +106,12 @@ struct MacSmoke {
         try check(workspace.selectBrowser(ordinaryApp, allowPersonal: true), "Regular Chrome could not be selected")
         try check(workspace.configuredBrowser()?.path == ordinary.resolvingSymlinksInPath().path &&
                   workspace.usesPersonalBrowser, "The explicit Chrome selection was not respected")
+        do {
+            try await workspace.testBrowser()
+            throw SmokeFailure("An executable without a DevTools connection passed the browser test")
+        } catch AppError.processFailed(let detail) {
+            try check(!detail.isEmpty, "Missing browser-test diagnostic")
+        }
         let reopenedBrowser = Workspace(disk: ReportDisk(root: root), defaults: defaults, engineOverride: engine)
         try check(reopenedBrowser.configuredBrowser()?.path == ordinary.resolvingSymlinksInPath().path,
                   "The explicit Chrome selection was not persisted")

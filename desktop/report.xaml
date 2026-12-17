@@ -9,6 +9,7 @@
       <Button x:Name="FindIssues" AutomationProperties.Name="Find issues" ToolTipService.ToolTip="Find issues" Style="{ThemeResource SubtleButtonStyle}">
         <FontIcon Glyph="&#xE721;" FontSize="16"/>
       </Button>
+      <DropDownButton x:Name="ShareReport" Content="Share" AutomationProperties.Name="Share report"/>
       <DropDownButton x:Name="ReportTools" AutomationProperties.Name="Report actions" ToolTipService.ToolTip="Report actions">
         <FontIcon Glyph="&#xE712;" FontSize="16"/>
       </DropDownButton>
