@@ -309,7 +309,9 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         }
         if (!samples.some(([,value]) => value != null)) panel.append(make('p','No text captured. Scan this URL with browser checks enabled.'));
     }
-    function renderView(view) {
+)HTML";
+    // Keep individual literals below the native MSVC size limit.
+    out << R"HTML(    function renderView(view) {
         const url = selectedUrl, row = byUrl.get(url);
         if (!row) return;
         for (const button of views) button.setAttribute('aria-pressed',String(button.dataset.pageView === view));

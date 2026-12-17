@@ -1333,7 +1333,9 @@ document.getElementById('copy-agent').addEventListener('click', async () => {
         } else status.textContent = 'Press your copy shortcut to copy the selected findings.';
     }
 });
-document.addEventListener('DOMContentLoaded',()=>{
+)HTML";
+    // Keep individual literals below the native MSVC size limit.
+    out << R"HTML(document.addEventListener('DOMContentLoaded',()=>{
  const nav=document.querySelector('.report-nav');
  const jump=document.createElement('dialog');
  jump.innerHTML='<input type=search aria-label="Search report" placeholder="Find a page, check or resource"><div></div>';
@@ -2903,7 +2905,9 @@ function syncCategories(){
         changes.querySelector('summary').textContent=n+' new or worsened '+(n===1?'finding':'findings');
     }
 }
-// Index once by the existing page membership, including shared asset findings.
+)HTML";
+    // Keep individual literals below the native MSVC size limit.
+    out << R"HTML(// Index once by the existing page membership, including shared asset findings.
 if (pages) {
   const byId = new Map(rows.map(row => [row.element.id.slice(8), row.topic]));
   const topicsByPage = new Map([...pages.options].slice(1).map(option =>
