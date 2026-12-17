@@ -17,12 +17,22 @@ string decode_attribute(std::string_view input) {
             auto stop = input.find(';', i + 1);
             if (stop != input.npos && stop - i <= 12) {
                 auto entity = input.substr(i + 1, stop - i - 1);
-                char ch = 0;
-                if (entity == "amp") ch = '&';
-                else if (entity == "quot") ch = '"';
-                else if (entity == "apos") ch = '\'';
-                else if (entity == "lt") ch = '<';
-                else if (entity == "gt") ch = '>';
+                unsigned point = 0;
+                if (entity == "amp") point = '&';
+                else if (entity == "quot") point = '"';
+                else if (entity == "apos") point = 39;
+                else if (entity == "lt") point = '<';
+                else if (entity == "gt") point = '>';
+                else if (entity == "nbsp") point = 160;
+                else if (entity == "ndash") point = 8211;
+                else if (entity == "mdash") point = 8212;
+                else if (entity == "hellip") point = 8230;
+                else if (entity == "copy") point = 169;
+                else if (entity == "reg") point = 174;
+                else if (entity == "eacute") point = 233;
+                else if (entity == "aring") point = 229;
+                else if (entity == "auml") point = 228;
+                else if (entity == "ouml") point = 246;
                 else if (entity.starts_with('#')) {
                     entity.remove_prefix(1);
                     int base = 10;
@@ -30,13 +40,25 @@ string decode_attribute(std::string_view input) {
                         entity.remove_prefix(1);
                         base = 16;
                     }
-                    unsigned point = 0;
-                    auto parsed = std::from_chars(entity.data(), entity.data() + entity.size(), point, base);
-                    if (parsed.ec == std::errc{} && parsed.ptr == entity.data() + entity.size() &&
-                        point >= 32 && point < 127) ch = static_cast<char>(point);
+                    const auto parsed = std::from_chars(entity.data(), entity.data() + entity.size(), point, base);
+                    if (parsed.ec != std::errc{} || parsed.ptr != entity.data() + entity.size()) point = 0;
+                    else if (!point || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) point = 0xfffd;
                 }
-                if (ch) {
-                    output += ch;
+                if (point) {
+                    const auto append = [&](unsigned byte) { output += static_cast<char>(byte); };
+                    if (point < 0x80) append(point);
+                    else if (point < 0x800) {
+                        append(0xc0 | (point >> 6));
+                        append(0x80 | (point & 0x3f));
+                    } else {
+                        if (point < 0x10000) append(0xe0 | (point >> 12));
+                        else {
+                            append(0xf0 | (point >> 18));
+                            append(0x80 | ((point >> 12) & 0x3f));
+                        }
+                        append(0x80 | ((point >> 6) & 0x3f));
+                        append(0x80 | (point & 0x3f));
+                    }
                     i = stop;
                     continue;
                 }
@@ -455,9 +477,10 @@ void capture_source_text(const Response& response, Value& page) {
             if (end == body.npos) break;
             pos = end;
         }
-        if (in_body && (name == "p" || name == "div" || name == "br" || name == "li" ||
-                        name == "section" || name == "h1" || name == "h2") &&
-            !result.empty() && result.back() != ' ') result += ' ';
+        static const std::set<string> blocks{"address","article","aside","blockquote","br","caption","dd",
+            "details","div","dl","dt","fieldset","figcaption","figure","footer","form","h1","h2","h3","h4",
+            "h5","h6","header","hr","li","main","nav","ol","p","pre","section","summary","table","tbody","td","th","tr","ul"};
+        if (in_body && blocks.contains(name) && !result.empty() && result.back() != ' ') result += ' ';
     }
     // A byte cap can cut a UTF-8 code point.
     if (limited && result.size() >= 8192) {

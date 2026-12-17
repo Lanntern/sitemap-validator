@@ -22,6 +22,7 @@ constexpr auto help = "site-audit " SITE_AUDIT_VERSION R"HELP(
 Usage: site-audit SITE [options]
        site-audit mcp SITE [options]
        site-audit profile-schema
+       site-audit browser-test --browser EXECUTABLE
        site-audit report INPUT [--baseline JSON] [--html PATH] [--csv PATH]
                          [--diagnostics FILE] [--field-samples FILE] [--policy FILE] [--sarif PATH] [--new-only] [--fail-on error|warning|never]
 
@@ -422,6 +423,19 @@ int run_cli(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 #endif
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "browser-test") {
+            if (argc != 4 || std::string_view(argv[2]) != "--browser" || !*argv[3])
+                throw std::runtime_error("Usage: site-audit browser-test --browser EXECUTABLE");
+            const auto result = browser_startup_probe(argv[3]);
+            if (result["ok"].asBool()) {
+                const auto product = result["product"].asString();
+                std::cout << (product.empty() ? "Browser" : product) << " is ready for scans.\n";
+                return 0;
+            }
+            std::cerr << result["phase"].asString() << ": " << result["message"].asString() << '\n';
+            if (result.isMember("stderr_tail")) std::cerr << result["stderr_tail"].asString() << '\n';
+            return 1;
+        }
         if (argc > 1 && string(argv[1]) == "report") return render_saved_report(argc, argv);
         if (argc > 1 && string(argv[1]) == "archive") {
             if (argc>=5 && std::string_view(argv[2])=="seal") {

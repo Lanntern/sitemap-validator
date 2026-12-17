@@ -317,25 +317,52 @@ constexpr auto inspection = R"JS((() => {
     .filter(x => ['robots','googlebot'].includes(x.name.toLowerCase())).map(x => x.content);
   let text = {};
   if (html && d.body) {
-    const main = d.querySelector('main,[role="main"],article') || d.body;
+    const rendered = el => el.getClientRects().length &&
+      getComputedStyle(el).visibility === 'visible' && !el.closest('[hidden]');
+    const main = [...d.querySelectorAll('main,[role="main"]')].find(rendered) ||
+      [...d.querySelectorAll('article')].find(rendered) || d.body;
     const visible = (main.innerText || '').trim();
     const body = (d.body.innerText || '').trim();
-    const skipped = 'script,style,template,noscript,svg,canvas';
-    const walker = d.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
-      acceptNode: node => node.parentElement?.closest(skipped) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
-    });
-    let dom = '', node;
-    while (dom.length < 8192 && (node = walker.nextNode())) dom += node.data.slice(0,8192) + ' ';
+    const skipped = 'SCRIPT STYLE TEMPLATE NOSCRIPT SVG CANVAS'.split(' ');
+    const blocks = new Set('ADDRESS ARTICLE ASIDE BLOCKQUOTE BR CAPTION DD DETAILS DIV DL DT FIELDSET FIGCAPTION FIGURE FOOTER FORM H1 H2 H3 H4 H5 H6 HEADER HR LI MAIN NAV OL P PRE SECTION SUMMARY TABLE TBODY TD TH TR UL'.split(' '));
+    let dom = '', domLimited = false;
+    const walk = node => {
+      if (domLimited) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        const remaining = 8192 - dom.length;
+        domLimited = node.data.length > remaining;
+        dom += node.data.slice(0, remaining);
+      } else if (node.nodeType === Node.ELEMENT_NODE && !skipped.includes(node.tagName.toUpperCase())) {
+        const block = blocks.has(node.tagName.toUpperCase());
+        const boundary = () => { if (dom && !/\s$/.test(dom)) {
+          if (dom.length < 8192) dom += ' ';
+        }};
+        if (block) boundary();
+        for (const child of node.childNodes) {
+          walk(child);
+          if (domLimited) break;
+        }
+        if (block) boundary();
+      }
+    };
+    walk(main);
     const head = value => value.slice(0,8192).replace(/[\uD800-\uDBFF]$/u,'');
     text = {visible:head(visible), body:head(body), dom:head(dom.trim()),
-      scope:main === d.body ? 'body' : 'main content',
-      limited:visible.length > 8192 || body.length > 8192 || dom.length > 8192,
+      scope:main === d.body ? 'body' : main.matches('article') ? 'article' : 'main content',
+      visible_limited:visible.length > 8192, body_limited:body.length > 8192, dom_limited:domLimited,
+      limited:visible.length > 8192 || body.length > 8192 || domLimited,
       words:(visible.match(/\S+/g)||[]).length};
+  }
+  const anchors = html ? d.querySelectorAll('a[href]') : [];
+  const crawlerLinks = new Set();
+  for (let i=0; i<Math.min(anchors.length,512) && crawlerLinks.size<=256; ++i) {
+    const href = anchors[i].href;
+    if (href && href.length <= 2048) crawlerLinks.add(href);
   }
   return {url: location.href, content_type: d.contentType, html, title: d.title,
     crawler_text:text,
-    crawler_links:html ? Array.from(new Set(Array.from(d.querySelectorAll('a[href]')).slice(0,512)
-      .map(a=>a.href).filter(h=>h && h.length <= 2048))).slice(0,256) : [],
+    crawler_links:[...crawlerLinks].slice(0,256),
+    crawler_links_limited:anchors.length > 512 || crawlerLinks.size > 256,
     canonical, robots, h1: d.querySelectorAll('h1').length, language: d.documentElement?.lang || '',
     description_text: d.querySelector('head meta[name="description" i]')?.content.trim().slice(0,2048)||'',
     description: [...d.querySelectorAll('head meta[name]')].some(x => x.name.toLowerCase() === 'description' && x.content.trim())};
@@ -947,9 +974,10 @@ public:
         if (options.focused_retest || !document_success || limited) {
             metadata.removeMember("crawler_text");
             metadata.removeMember("crawler_links");
+            metadata.removeMember("crawler_links_limited");
         }
         const auto& crawler_text = static_cast<const Value&>(metadata)["crawler_text"];
-        if (crawler_text.isMember("words") && !crawler_text["limited"].asBool() && crawler_text["words"].asUInt() >= 20)
+        if (crawler_text.isMember("words") && !crawler_text["visible_limited"].asBool() && crawler_text["words"].asUInt() >= 20)
             metadata["main_content_fingerprint"] = body_fingerprint(crawler_text["visible"].asString());
         if (inline_csp && xml) {
             finding("warning", "browser.xml_viewer_csp",
@@ -2235,6 +2263,41 @@ public:
 };
 }
 
+namespace {
+Value browser_startup_evidence(const string& executable, const char* phase) {
+    Value evidence;
+    evidence["phase"] = phase;
+    evidence["browser_executable"] = executable.substr(executable.find_last_of("/\\") + 1);
+    return evidence;
+}
+
+string browser_launch_message(const string& executable, const std::exception& error) {
+    std::error_code status;
+    const auto path = utf8_path(executable);
+    if (path.has_parent_path() && !std::filesystem::exists(path, status) && !status)
+        return "Chromium executable not found: " + executable.substr(executable.find_last_of("/\\") + 1) + ".";
+    return error.what();
+}
+}
+
+Value browser_startup_probe(const string& executable) {
+    auto result = browser_startup_evidence(executable, "Launch");
+    std::unique_ptr<DevTools> browser;
+    try {
+        browser = std::make_unique<DevTools>(executable);
+        result["phase"] = "DevTools handshake";
+        auto version = browser->command("Browser.getVersion", Value(Json::objectValue), {},
+                                        Clock::now() + 5s, [](const Value&) {});
+        result["ok"] = true;
+        result["product"] = version.get("product", "");
+    } catch (const std::exception& error) {
+        result["ok"] = false;
+        result["message"] = browser ? error.what() : browser_launch_message(executable, error);
+        if (browser) browser->capture_startup_evidence(result);
+    }
+    return result;
+}
+
 void run_browser(const Options& options, const std::vector<Url>& urls, const std::set<string>& origins, Report& report) {
     try {
         string axe_source;
@@ -2251,7 +2314,16 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
         // and one disposable profile. Timing and cross-page checks stay serial.
         const size_t width = options.quality ? 1 : std::min<size_t>(options.browser_jobs, urls.size());
         std::vector<std::unique_ptr<DevTools>> workers;
-        for (size_t i = 0; i < width; ++i) workers.push_back(std::make_unique<DevTools>(options.browser));
+        try {
+            for (size_t i = 0; i < width; ++i) workers.push_back(std::make_unique<DevTools>(options.browser));
+        } catch (const std::exception& error) {
+            auto evidence = browser_startup_evidence(options.browser, "Launch");
+            evidence["launch_error"] = error.what();
+            report.complete = false;
+            report.add("error", "browser.unavailable", report.target, browser_launch_message(options.browser, error), {}, 0,
+                       "Test the selected browser in Settings or check the executable passed to --browser.", evidence);
+            return;
+        }
         auto scan = [&](DevTools& browser, const Options& options, const std::vector<Url>& urls, Report& report) {
         auto ignore = [](const Value&) {};
         auto call = [&](const string& method, Value params = Value(Json::objectValue)) {
@@ -2261,9 +2333,7 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
         try {
             version = call("Browser.getVersion");
         } catch (const std::exception& error) {
-            Value evidence;
-            evidence["phase"] = "DevTools handshake";
-            evidence["browser_executable"] = options.browser.substr(options.browser.find_last_of("/\\") + 1);
+            auto evidence = browser_startup_evidence(options.browser, "DevTools handshake");
             browser.capture_startup_evidence(evidence);
             report.complete = false;
             report.add("error", "browser.unavailable", report.target, error.what(), {}, 0,

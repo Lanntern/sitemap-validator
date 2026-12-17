@@ -179,6 +179,9 @@ final class Engine {
                     throw AppError.processFailed(failure.detail + "\n" + failure.remedy)
                 }
             }
+            if arguments.first == "browser-test", let reason = lines.first {
+                throw AppError.processFailed(String(reason))
+            }
             let detail = lines.last(where: { !$0.hasPrefix("{") }).map(String.init)
             throw AppError.processFailed(detail ?? "The audit engine exited with status \(status).")
         }
@@ -939,6 +942,15 @@ final class Workspace: ObservableObject {
         exportCandidate = nil
         if let exportWork { try? FileManager.default.removeItem(at: exportWork) }
         exportWork = nil
+    }
+
+    func testBrowser() async throws {
+        guard let browser = configuredBrowser() else { throw AppError.browserMissing }
+        let directory = try disk.createTemporaryWork()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let probe = Engine()
+        probe.executableOverride = engine.executableOverride
+        try await probe.run(["browser-test", "--browser", browser.path], in: directory, findingsAreSuccess: false)
     }
 
     struct InstalledBrowser: Identifiable {

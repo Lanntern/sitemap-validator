@@ -816,6 +816,34 @@ class AuditTest(unittest.TestCase):
         self.assertNotIn("CSS-only Skill", text["dom"])
         self.assertIn("Hidden Skill", text["dom"])
 
+    def test_explorer_chromium_inspection_boundaries(self):
+        chrome = os.environ.get("SITE_AUDIT_CHROME")
+        if not chrome:
+            self.skipTest("Set SITE_AUDIT_CHROME for browser extraction")
+        import importlib.util
+        if importlib.util.find_spec("playwright") is None:
+            self.skipTest("Install Playwright for isolated browser extraction")
+        from playwright.sync_api import sync_playwright
+        code = (PROJECT / "src/browser.cpp").read_text().split('constexpr auto inspection = R"JS(')[1].split(')JS"')[0]
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=chrome)
+            page = browser.new_page()
+            page.set_content('<article>Teaser</article><main hidden>Hidden title</main><main><b>Fire</b>ball<h3>Ice</h3><h3>Storm</h3></main>')
+            evidence = page.evaluate(code)["crawler_text"]
+            self.assertIn("Fireball Ice Storm", evidence["dom"])
+            self.assertNotIn("Teaser", evidence["visible"])
+            self.assertNotIn("Hidden title", evidence["visible"])
+            page.set_content('<nav>' + 'x'*8200 + '</nav><main>Ice Storm</main>')
+            evidence = page.evaluate(code)["crawler_text"]
+            self.assertTrue(evidence["body_limited"])
+            self.assertFalse(evidence["visible_limited"])
+            self.assertEqual("Ice Storm", evidence["visible"])
+            page.set_content('<main>' + ''.join(f'<a href="https://example.test/{i}">link</a>' for i in range(300)) + '</main>')
+            evidence = page.evaluate(code)
+            self.assertTrue(evidence["crawler_links_limited"])
+            self.assertEqual(256, len(evidence["crawler_links"]))
+            browser.close()
+
     def test_site_explorer_links_traffic_and_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -955,13 +983,13 @@ class AuditTest(unittest.TestCase):
             probe = """<script nonce="NONCE">
             window.addEventListener('load', () => {
                 if (document.querySelectorAll('.priority').length !== 3 ||
-                    !document.querySelector('.report-nav a[href="#pages"]') ||
+                    !document.querySelector('.report-nav a[href="#pages-overview"]') ||
                     !document.querySelectorAll('.priority')[1].textContent.includes('2 URLs')) return;
                 const shown = () => [...document.querySelectorAll('#findings > details:not([hidden])')]
                     .map(el => el.id).join(',');
                 const first = () => document.querySelector('#matrix tbody a').textContent;
                 document.querySelector('#matrix tbody .score-link').click();
-                if (shown() !== 'finding-3' || document.querySelector('#page-filter').value !== '2') return;
+                if (shown() !== 'finding-3' || document.querySelector('#findings-page-filter').value !== '2') return;
                 document.querySelector('#reset').click();
                 const categoryButton = document.querySelector('.jump button');
                 categoryButton.click();
@@ -1000,7 +1028,7 @@ class AuditTest(unittest.TestCase):
                                      "--disable-background-networking", "--disable-extensions",
                                      "--user-data-dir=" + str(Path(tmp) / "profile"), "--dump-dom", html.as_uri()],
                                     capture_output=True, text=True, timeout=30, check=True)
-            self.assertIn('data-triage="pass"', result.stdout[:20000])
+            self.assertIn('data-triage="pass"', result.stdout[:30000])
 
     def test_render_saved_report_offline(self):
         report = self.audit("--sitemap-only", target="/discovery.xml")
@@ -1030,6 +1058,10 @@ class AuditTest(unittest.TestCase):
             rendered = html.read_text(encoding="utf-8")
             self.assertIn('href="#finding-0"', rendered)
             self.assertIn("id=finding-0", rendered)
+            self.assertEqual(1, rendered.count("id=comparison"))
+            self.assertNotIn("<dt>Confidence</dt>", rendered)
+            self.assertNotIn("<dt>Reproduce</dt>", rendered)
+            self.assertIn("<p class=standalone-copy", rendered)
             self.assertIn("What to do", rendered)
             self.assertIn("Technical evidence", rendered)
             self.assertLess(rendered.index("New and worsened findings"), rendered.index("<h2>Sitemaps"))
@@ -1109,6 +1141,29 @@ class AuditTest(unittest.TestCase):
             self.assertFalse(report["coverage_complete"])
             self.assertFalse(report["browser_pages"])
             self.assertTrue(any("Download policy rejected" in issue["message"] for issue in report["findings"]))
+
+    def test_browser_startup_probe_and_scan_launch_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing-chromium.exe"
+            probe = subprocess.run([BINARY, "browser-test", "--browser", missing],
+                                   capture_output=True, text=True, timeout=15)
+            self.assertEqual(1, probe.returncode, probe.stderr)
+            self.assertIn("Launch: Chromium executable not found: missing-chromium.exe", probe.stderr)
+            self.assertNotIn(tmp, probe.stderr)
+            report = self.audit("--sitemap-only", "--browser", str(missing), "--browser-url", "/good",
+                                "--fail-on", "never")
+            start = next(issue for issue in report["findings"] if issue["code"] == "browser.unavailable")
+            self.assertFalse(report["coverage_complete"])
+            self.assertEqual("Launch", start["evidence"]["phase"])
+            self.assertEqual(missing.name, start["evidence"]["browser_executable"])
+        browser = os.environ.get("SITE_AUDIT_CHROME")
+        if not browser and os.name != "nt":
+            browser = str(PROJECT / "tests/fake-chromium")
+        if browser:
+            probe = subprocess.run([BINARY, "browser-test", "--browser", browser],
+                                   capture_output=True, text=True, timeout=15)
+            self.assertEqual(0, probe.returncode, probe.stderr)
+            self.assertIn("is ready for scans", probe.stdout)
 
     def test_page_rings_match_overview_and_show_only_exception_status(self):
         report = {"schema_version": 1, "summary": {}, "target": self.base, "coverage_complete": True,

@@ -122,6 +122,31 @@ struct ScanOptions: Codable, Equatable, Sendable {
 
     var requiresBrowser: Bool { mode.supportsBrowser && (browser || strictQuality == true) }
 
+    enum Preset: String {
+        case quick = "Quick scan", browser = "Browser checks", quality = "Quality"
+        case deep = "Deep", experiments = "Experiments"
+    }
+
+    var presetTitle: String {
+        if !mode.supportsBrowser { return mode.title }
+        if focusedRule != nil { return "Focused retest" }
+        if strictQuality == true {
+            if experiments == true { return Preset.experiments.rawValue }
+            return browserScenarios == true ? Preset.deep.rawValue : Preset.quality.rawValue
+        }
+        if mode == .deep { return requiresBrowser ? "Full site + browser" : "Full site" }
+        return requiresBrowser ? Preset.browser.rawValue : Preset.quick.rawValue
+    }
+
+    mutating func applyPreset(_ preset: Preset) {
+        mode = .standard
+        if focusedRule != nil { focusedRule = nil; changedRoutes = nil }
+        browser = preset != .quick
+        strictQuality = preset == .quick || preset == .browser ? nil : true
+        browserScenarios = preset == .deep || preset == .experiments ? true : nil
+        experiments = preset == .experiments ? true : nil
+    }
+
     func scanProfile() throws -> [String: Any] {
         let kinds: [ScanMode: String] = [.deep: "full", .sitemap: "sitemap", .robots: "robots", .llms: "llms"]
         var profile: [String: Any] = ["schema_version": 1, "kind": kinds[mode] ?? "",

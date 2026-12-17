@@ -47,11 +47,11 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     writer["emitUTF8"] = true;
     out << R"HTML(<section id=site-explorer>
 <h2>Site Explorer</h2>
-<p>Find pages and trace observed links. Unobserved values appear as dashes.</p>
+
 <div class=page-controls>
 <label>Search <input type=search id=page-query placeholder="URL, title or description"></label>
 <label>Show <select id=page-filter><option value=all>All pages</option><option value=errors>HTTP and fetch errors</option>
-<option value=changed>Changed fields</option><option value=rendered>Rendered text</option><option value=listed>In sitemap</option></select></label>
+<option value=changed>Changed fields</option><option value=rendered>Rendered text</option><option value=browser>Browser tested</option><option value=listed>In sitemap</option></select></label>
 <label>Sort <select id=page-sort><option value=url>URL</option><option value=clicks>Organic clicks</option>
 <option value=impressions>Impressions</option><option value=inlinks>Inlinks</option><option value=depth>Crawl depth</option></select></label>
 <button type=button id=page-export><span class=page-download>Export filtered CSV</span><span class=page-copy>Copy filtered CSV</span></button>
@@ -59,8 +59,8 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
 <p role=status id=page-count></p><p id=page-export-status role=status hidden></p>
 <textarea id=page-export-fallback aria-label="Filtered CSV" rows=6 readonly hidden></textarea>
 <div class=table-scroll><table><thead><tr><th scope=col>Page</th><th scope=col>HTTP</th><th scope=col>Noindex</th>
-<th scope=col>Sitemap</th><th scope=col>Depth</th><th scope=col>Inlinks</th><th scope=col>Clicks</th>
-<th scope=col>Impressions</th></tr></thead><tbody id=page-rows></tbody></table></div>
+<th scope=col>Sitemap</th><th scope=col>Depth</th><th scope=col>Inlinks</th><th class=page-secondary scope=col>Clicks</th>
+<th class=page-secondary scope=col>Impressions</th></tr></thead><tbody id=page-rows></tbody></table></div>
 <div class=page-controls><button type=button id=page-prev>Previous</button><button type=button id=page-next>Next</button></div>
 <dialog id=page-detail aria-labelledby=page-heading>
 <button type=button id=page-close>Close</button><h3 id=page-heading></h3>
@@ -79,11 +79,19 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     const pages = JSON.parse(model.value);
     model.remove();
     const byUrl = new Map(pages);
+    window.auditPageMatches=query=>pages.filter(([url,row])=>[url,row.title,row.rendered_title]
+        .some(value=>value?.toLowerCase().includes(query))).slice(0,20).map(([url])=>url);
+    window.auditOpenPage=(url,trigger)=>open(url,trigger);
     const query = byId('page-query'), filter = byId('page-filter'), sort = byId('page-sort');
     const dialog = byId('page-detail'), title = byId('page-heading'), fields = byId('page-fields');
     const sections = byId('page-sections'), list = byId('page-rows'), count = byId('page-count');
     const prev = byId('page-prev'), next = byId('page-next');
     const exportButton = byId('page-export'), exportStatus = byId('page-export-status'), exportFallback = byId('page-export-fallback');
+    function browserDetail(url) {
+        const node = [...document.querySelectorAll('[data-browser-detail-url]')]
+            .find(node => node.dataset.browserDetailUrl === url);
+        return node?.querySelector('[id^="page-"]');
+    }
     const inlinks = row => row.inlinks?.length ?? row.inlink_count;
     const size = 40;
     let offset = 0, selection = [], opener;
@@ -129,9 +137,11 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         button.dataset.exploreUrl = url;
         return button;
     }
-    function links(name, urls) {
-        if (!urls?.length) return;
-        const panel = disclosure(name + ' (' + urls.length + ')');
+    function links(name, urls, limited = false) {
+        if (!urls?.length && !limited) return;
+        urls ||= [];
+        const panel = disclosure(name + ' (' + (limited ? '≥' : '') + urls.length + ')');
+        if (limited) panel.append(make('p','Partial link capture. Scan this page directly for another sample.'));
         panel.addEventListener('toggle', () => {
             if (!panel.open || panel.dataset.loaded) return;
             panel.dataset.loaded = 'true';
@@ -154,9 +164,9 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         });
     }
     function crawlerText(row) {
-        const panel = disclosure('Crawler text');
+        const panel = disclosure('Crawler text comparison');
         panel.open = true;
-        panel.append(make('p','Initial HTML is parsed without scripts. Rendered text comes from local Chromium without clicking or scrolling. Google’s indexed copy may differ.'));
+        panel.append(make('p','Rendered samples are from local Chromium, not Google’s indexed copy.'));
         const input = make('input'), label = make('label','Check a phrase ');
         input.type = 'search';
         label.append(input);
@@ -164,9 +174,9 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         result.setAttribute('aria-live','polite');
         const samples = [
             ['Initial HTML text',row.source_text,row.source_text_limited],
-            ['Rendered visible text',row.rendered_text?.body,row.rendered_text?.limited],
-            ['Rendered main text',row.rendered_text?.visible,row.rendered_text?.limited],
-            ['Rendered DOM text',row.rendered_text?.dom,row.rendered_text?.limited]
+            ['Rendered visible text',row.rendered_text?.body,row.rendered_text?.body_limited ?? row.rendered_text?.limited],
+            ['Rendered ' + (row.rendered_text?.scope || 'main text'),row.rendered_text?.visible,row.rendered_text?.visible_limited ?? row.rendered_text?.limited],
+            ['Rendered DOM text (includes hidden text)',row.rendered_text?.dom,row.rendered_text?.dom_limited ?? row.rendered_text?.limited]
         ];
         const normalize = value => value.normalize('NFKC').replace(/\s+/g,' ').trim().toLowerCase();
         input.addEventListener('input', () => {
@@ -217,7 +227,19 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             panel.append(list);
         }
         links('Inlinks',row.inlinks);
-        links('Outlinks',row.outlinks);
+        links('Outlinks',row.outlinks,row.links_limited);
+        const browserAnchor = browserDetail(url);
+        if (browserAnchor) {
+            const detailLink = make('a','Open browser evidence');
+            detailLink.href = '#' + browserAnchor.id;
+            detailLink.addEventListener('click', () => {
+                opener = undefined;
+                dialog.close();
+                browserAnchor.tabIndex = -1;
+                browserAnchor.focus({preventScroll:true});
+            });
+            sections.append(detailLink);
+        }
         crawlerText(row);
         if (!dialog.open) dialog.showModal();
         byId('page-close').focus();
@@ -234,6 +256,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             switch(filter.value) {
                 case 'errors': return row.status === 0 || row.status >= 400;
                 case 'changed': return Boolean(row.changes);
+                case 'browser': return Boolean(row.browser_tested);
                 case 'rendered': return Boolean(row.rendered_text);
                 case 'listed': return row.sitemap === true;
                 default: return !filter.value.startsWith('changed:') || Boolean(row.changes?.[filter.value.slice(8)]);
@@ -254,8 +277,14 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             const tr = make('tr'), cell = make('td');
             cell.append(inspectButton(url));
             tr.append(cell);
-            for (const value of [row.status,row.noindex == null ? null : label(row.noindex),row.sitemap ? 'Yes' : null,
-                row.link_depth,inlinks(row),row.traffic?.clicks,row.traffic?.impressions]) tr.append(make('td',number(value)));
+            const metrics = [row.status,row.noindex == null ? null : label(row.noindex),row.sitemap ? 'Yes' : null,
+                row.link_depth,inlinks(row),row.traffic?.clicks,row.traffic?.impressions];
+            metrics.forEach((value,i) => {
+                const cell = make('td',number(value));
+                if (value == null) cell.setAttribute('aria-label','Not observed');
+                if (i >= 5) cell.classList.add('page-secondary');
+                tr.append(cell);
+            });
             rows.append(tr);
         }
         list.replaceChildren(rows);
@@ -265,14 +294,17 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         exportButton.disabled = selection.length === 0;
     }
     for (const control of [filter,sort]) control.addEventListener('change',() => { offset=0;update(); });
-    let pending;
+    let pending, queryDirty = false;
     query.addEventListener('input', () => {
         clearTimeout(pending);
-        pending = setTimeout(() => { offset=0;update(); },120);
+        queryDirty = true;
+        pending = setTimeout(() => { queryDirty=false;offset=0;update(); },120);
     });
     prev.addEventListener('click',() => { offset-=size;paint(); });
     next.addEventListener('click',() => { offset+=size;paint(); });
     exportButton.addEventListener('click',async () => {
+        if (queryDirty) { clearTimeout(pending); queryDirty=false; offset=0; update(); }
+        if (!selection.length) return;
         const csvField = value => {
             let text = value == null ? '' : String(value);
             if (/^\s*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
@@ -280,7 +312,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         };
         const csv = [['URL','HTTP','Title','Description','Canonical','Noindex','Sitemap','Depth','Inlinks','Clicks','Impressions','CTR','Position','Changed fields']];
         for (const [url,row] of selection) csv.push([url,row.status,row.rendered_title??row.title,row.rendered_description??row.description,
-            row.canonical?.join(' '),row.noindex,row.sitemap,row.link_depth,row.inlinks?.length,row.traffic?.clicks,
+            row.canonical?.join(' '),row.noindex,row.sitemap,row.link_depth,inlinks(row),row.traffic?.clicks,
             row.traffic?.impressions,row.traffic?.ctr,row.traffic?.position,
             Object.keys(row.changes || {}).map(key => names[key] || key).join(', ')]);
         const content = csv.map(row=>row.map(csvField).join(',')).join('\r\n');
