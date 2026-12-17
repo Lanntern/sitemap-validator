@@ -7,6 +7,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <zlib.h>
 #include "win_process.hpp"
 #ifdef _WIN32
 #include <fstream>
@@ -16,6 +17,7 @@
 
 namespace {
 constexpr size_t metadata_limit = 128 * 1024;
+constexpr size_t compression_threshold = 4096;
 
 bool supported_vary(const Response& response) {
     auto vary = response.headers.find("vary");
@@ -70,7 +72,8 @@ CachedResponse read_cache(const Url& url, size_t limit, const HttpCache& cache) 
     char key[16];
     const auto [end, ignored] = std::to_chars(key, key + sizeof(key), hash, 16);
     (void)ignored;
-    CachedResponse entry{cache.directory / (string(key, end) + ".http"), std::nullopt};
+    CachedResponse entry;
+    entry.path = cache.directory / (string(key, end) + ".http");
     if (cache.refresh) return entry;
     std::ifstream input(entry.path, std::ios::binary);
     if (!input) return entry;
@@ -84,7 +87,7 @@ CachedResponse read_cache(const Url& url, size_t limit, const HttpCache& cache) 
     Value value;
     string errors;
     if (!reader->parse(metadata.data(), metadata.data() + metadata.size(), &value, &errors) ||
-        !value.isObject() || !value["version"].isInt() || value["version"].asInt() != 1 ||
+        !value.isObject() || !value["version"].isInt() || (value["version"].asInt() != 1 && value["version"].asInt() != 2) ||
         !value["url"].isString() || value["url"].asString() != url.absolute ||
         !value["limit"].isUInt64() || value["limit"].asUInt64() != limit ||
         !value["size"].isUInt64() || value["size"].asUInt64() > limit ||
@@ -101,11 +104,44 @@ CachedResponse read_cache(const Url& url, size_t limit, const HttpCache& cache) 
         }
     }
     if (!storable(response)) return entry;
-    response.body.resize(static_cast<size_t>(value["size"].asUInt64()));
-    if (!input.read(response.body.data(), static_cast<std::streamsize>(response.body.size())) ||
-        input.peek() != std::char_traits<char>::eof()) return entry;
+    entry.body_size = static_cast<size_t>(value["size"].asUInt64());
+    entry.compressed = value["version"].asInt() == 2;
+    if (entry.compressed) {
+        if (!value["payload_size"].isUInt64() || value["payload_size"].asUInt64() == 0 ||
+            value["payload_size"].asUInt64() >= entry.body_size) return entry;
+        entry.payload_size = static_cast<size_t>(value["payload_size"].asUInt64());
+    } else {
+        entry.payload_size = entry.body_size;
+    }
+    entry.input = std::move(input);
     entry.stored = std::move(response);
     return entry;
+}
+
+bool CachedResponse::load_body() {
+    // Defer reading/decompressing until a 304. A changed response should not
+    // cost a full cache read. Use the same open stream as the validator metadata.
+    if (!stored || !input) return false;
+    auto& body = stored->body;
+    body.resize(body_size);
+    bool ok = false;
+    if (compressed) {
+        string payload(payload_size, '\0');
+        if (input.read(payload.data(), static_cast<std::streamsize>(payload.size())) &&
+            input.peek() == std::char_traits<char>::eof()) {
+            auto unpacked = static_cast<uLongf>(body.size());
+            auto consumed = static_cast<uLong>(payload.size());
+            const auto code = uncompress2(reinterpret_cast<Bytef*>(body.data()), &unpacked,
+                                          reinterpret_cast<const Bytef*>(payload.data()), &consumed);
+            ok = code == Z_OK && unpacked == body.size() && consumed == payload.size();
+        }
+    } else {
+        ok = !!input.read(body.data(), static_cast<std::streamsize>(body.size())) &&
+             input.peek() == std::char_traits<char>::eof();
+    }
+    input.close();
+    if (!ok) body.clear();
+    return ok;
 }
 
 void save_cache(const Url& url, size_t limit, const CachedResponse& entry, const Response& response) {
@@ -120,7 +156,22 @@ void save_cache(const Url& url, size_t limit, const CachedResponse& entry, const
         return;
     }
     Value value;
-    value["version"] = 1;
+    // A small fixed header or incompressible payload keeps the v1 layout.
+    std::string_view payload = response.body;
+    string compressed;
+    if (payload.size() >= compression_threshold) {
+        const auto plain = static_cast<uLong>(payload.size());
+        auto bytes = compressBound(plain);
+        compressed.resize(bytes);
+        if (compress2(reinterpret_cast<Bytef*>(compressed.data()), &bytes,
+                      reinterpret_cast<const Bytef*>(payload.data()), plain, Z_BEST_SPEED) == Z_OK &&
+            bytes <= plain - plain / 8) {
+            compressed.resize(bytes);
+            payload = compressed;
+            value["payload_size"] = static_cast<Json::UInt64>(payload.size());
+        }
+    }
+    value["version"] = value.isMember("payload_size") ? 2 : 1;
     value["url"] = url.absolute;
     value["limit"] = static_cast<Json::UInt64>(limit);
     value["size"] = static_cast<Json::UInt64>(response.body.size());
@@ -149,7 +200,7 @@ void save_cache(const Url& url, size_t limit, const CachedResponse& entry, const
         std::ofstream output(staging, std::ios::binary);
         output.exceptions(std::ios::badbit | std::ios::failbit);
         output.write(metadata.data(), metadata.size());
-        output.write(response.body.data(), response.body.size());
+        output.write(payload.data(), payload.size());
         output.close();
         MoveFileExW(staging.c_str(), entry.path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     } catch (const std::exception&) {
@@ -166,7 +217,7 @@ void save_cache(const Url& url, size_t limit, const CachedResponse& entry, const
         return;
     }
     bool written = fwrite(metadata.data(), 1, metadata.size(), output) == metadata.size() &&
-                   fwrite(response.body.data(), 1, response.body.size(), output) == response.body.size();
+                   fwrite(payload.data(), 1, payload.size(), output) == payload.size();
     if (fclose(output) != 0) written = false;
     if (!written || rename(temporary.c_str(), entry.path.c_str()) != 0) unlink(temporary.c_str());
 #endif

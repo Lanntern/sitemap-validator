@@ -187,8 +187,8 @@ struct MacSmoke {
         let importedIndex = try ReportArchive.open(imported.directory)
         try check(oldIndex.chunks == importedIndex.chunks, "Identical scans have different chunk indexes")
         let shared = oldIndex.chunks[0]
-        let oldChunk = old.directory.appendingPathComponent("chunks/" + shared)
-        let importedChunk = imported.directory.appendingPathComponent("chunks/" + shared)
+        let oldChunk = old.directory.appendingPathComponent("chunks-v2/" + shared)
+        let importedChunk = imported.directory.appendingPathComponent("chunks-v2/" + shared)
         let oldAttrs = try FileManager.default.attributesOfItem(atPath: oldChunk.path)
         let importedAttrs = try FileManager.default.attributesOfItem(atPath: importedChunk.path)
         try check(oldAttrs[.systemFileNumber] as? NSNumber == importedAttrs[.systemFileNumber] as? NSNumber,

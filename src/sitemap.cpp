@@ -100,7 +100,7 @@ std::vector<const Element*> children(const Xml& xml, const Element& parent,
 }
 
 string attr(const Element& element, const string& key) {
-    auto entry = element.attrs.find(key);
+    auto entry = std::ranges::find(element.attrs, key, &std::pair<string, string>::first);
     return entry == element.attrs.end() ? string() : entry->second;
 }
 
@@ -671,7 +671,7 @@ private:
             const auto& node = xml.elements[id];
             if (node.ns != sm || node.name != (index ? "sitemap" : "url")) {
                 if (node.ns == sm || node.ns.empty())
-                    report.add("error", "sitemap.unexpected_entry", source.absolute, "Unexpected root child: " + node.name, source.absolute, node.line);
+                    report.add("error", "sitemap.unexpected_entry", source.absolute, "Unexpected root child: " + string(node.name), source.absolute, node.line);
                 continue;
             }
             if (++counts.entries > 50'000 || !within_entry_budget(source)) continue;
@@ -818,13 +818,25 @@ private:
     }
 
     void check_reciprocity() {
+        std::map<string, std::vector<std::string_view>, std::less<>> reverse_targets;
+        for (const auto& [key, page] : pages) {
+            if (page.alternates.size() <= 16) continue;
+            auto& targets = reverse_targets[key];
+            targets.reserve(page.alternates.size());
+            for (const auto& alternate : page.alternates) targets.emplace_back(alternate.second);
+            std::ranges::sort(targets);
+        }
         for (const auto& [key, page] : pages) {
             for (const auto& [language, target] : page.alternates) {
                 auto found = pages.find(target);
                 if (target == key || found == pages.end() || found->second.alternates.empty()) continue;
-                if (std::ranges::none_of(found->second.alternates, [&](const auto& alternate) {
+                const auto indexed = reverse_targets.find(target);
+                const bool reciprocal = indexed != reverse_targets.end()
+                    ? std::ranges::binary_search(indexed->second, std::string_view(key))
+                    : std::ranges::any_of(found->second.alternates, [&](const auto& alternate) {
                         return alternate.second == key;
-                    })) {
+                    });
+                if (!reciprocal) {
                     Value evidence;
                     evidence["alternate_url"] = target;
                     evidence["hreflang"] = language;
@@ -975,6 +987,7 @@ private:
         options.step("pages", {}, 0, selected.size());
         unsigned delivery_probes = 0;
         const auto setup_address = setup_url().absolute;
+        FetchSession http;
         for (size_t first = 0; first < selected.size(); first += 64) {
             auto end = std::min(first + 64, selected.size());
             std::vector<Url> urls;
@@ -984,7 +997,7 @@ private:
             if (options.progress) progress = [&](size_t completed) {
                 options.step("pages", {}, first + completed, selected.size());
             };
-            auto results = fetch_batch(urls, origins, options.timeout, 96 * 1024, options.jobs, true, cache, progress);
+            auto results = http.batch(urls, origins, options.timeout, 96 * 1024, options.jobs, true, cache, progress);
             std::vector<string> controls;
             if (options.diagnose) controls = prepare_controls(selected, first, results);
             for (size_t i = first; i < end; ++i) {
