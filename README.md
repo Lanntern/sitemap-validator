@@ -166,6 +166,14 @@ cmake --install build-windows --config Release --prefix site-audit-windows
 
 See [desktop invariants](desktop/invariants.md) for the state, layout and persistence guarantees tested by the build.
 
+## Site Explorer
+
+Open **Pages** in a report to filter the URL inventory, inspect incoming and outgoing links, see redirect chains, and copy the filtered rows as CSV. Standalone HTML reports can download the CSV. Select **Changed fields** with a comparable earlier scan to review differences in metadata, canonical signals, status, crawl depth and other observed fields.
+
+For crawler text, open a page and enter a phrase under **Crawler text**. The report compares a bounded initial HTML text sample with the text observed by local Chromium, before scripted audit interactions. Chromium text is an observation of this run, not Google's indexed content. Basic browser checks can render extra sitemap URLs via **Extra pages for Site Explorer** or `--explore-pages 10`; use `--browser-url` to target specific routes from the CLI.
+
+Existing Search Console project credentials also collect up to 10,000 page-level results for the latest 28-day period ending three days ago. Sort **Pages** by organic clicks or impressions. An imported Search Console export can include an optional `search_analytics` object with `start_date`, `end_date` and API-format `rows`. URLs with no returned row display a dash. Shared HTML and CSV files include the metrics they display.
+
 ## Advanced diagnostics
 
 | Task | CLI option |

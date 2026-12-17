@@ -304,7 +304,27 @@ constexpr auto inspection = R"JS((() => {
     .filter(x => x.rel.toLowerCase().split(/\s+/).includes('canonical')).map(x => x.getAttribute('href') ? x.href : '');
   const robots = [...d.querySelectorAll('head meta[name]')]
     .filter(x => ['robots','googlebot'].includes(x.name.toLowerCase())).map(x => x.content);
+  let text = {};
+  if (html && d.body) {
+    const main = d.querySelector('main,[role="main"],article') || d.body;
+    const visible = (main.innerText || '').trim();
+    const body = (d.body.innerText || '').trim();
+    const skipped = 'script,style,template,noscript,svg,canvas';
+    const walker = d.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
+      acceptNode: node => node.parentElement?.closest(skipped) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    });
+    let dom = '', node;
+    while (dom.length < 8192 && (node = walker.nextNode())) dom += node.data.slice(0,8192) + ' ';
+    const head = value => value.slice(0,8192).replace(/[\uD800-\uDBFF]$/u,'');
+    text = {visible:head(visible), body:head(body), dom:head(dom.trim()),
+      scope:main === d.body ? 'body' : 'main content',
+      limited:visible.length > 8192 || body.length > 8192 || dom.length > 8192,
+      words:(visible.match(/\S+/g)||[]).length};
+  }
   return {url: location.href, content_type: d.contentType, html, title: d.title,
+    crawler_text:text,
+    crawler_links:html ? Array.from(new Set(Array.from(d.querySelectorAll('a[href]')).slice(0,512)
+      .map(a=>a.href).filter(h=>h && h.length <= 2048))).slice(0,256) : [],
     canonical, robots, h1: d.querySelectorAll('h1').length, language: d.documentElement?.lang || '',
     description_text: d.querySelector('head meta[name="description" i]')?.content.trim().slice(0,2048)||'',
     description: [...d.querySelectorAll('head meta[name]')].some(x => x.name.toLowerCase() === 'description' && x.content.trim())};
@@ -913,6 +933,13 @@ public:
         if (state.isMember("exceptionDetails") || !state["result"]["value"].isObject())
             throw std::runtime_error("Browser DOM inspection did not return a result");
         auto& metadata = state["result"]["value"];
+        if (options.focused_retest || !document_success || limited) {
+            metadata.removeMember("crawler_text");
+            metadata.removeMember("crawler_links");
+        }
+        const auto& crawler_text = static_cast<const Value&>(metadata)["crawler_text"];
+        if (crawler_text.isMember("words") && !crawler_text["limited"].asBool() && crawler_text["words"].asUInt() >= 20)
+            metadata["main_content_fingerprint"] = body_fingerprint(crawler_text["visible"].asString());
         if (inline_csp && xml) {
             finding("warning", "browser.xml_viewer_csp",
                     "An inline-style CSP violation occurred while displaying XML. Chromium’s built-in XML tree may be affected.");
@@ -1214,22 +1241,6 @@ public:
                             if (result.isMember("shingles")) {
                                 Value sketch;
                                 result.removeMember("shingles",&sketch);
-                                std::set<unsigned> current;
-                                for (const auto& v:sketch) current.insert(v.asUInt());
-                                for (const auto& other:report.browsers) {
-                                    const auto& prior=other["content_sketch"];
-                                    if (prior.empty() || other["url"]==metadata["url"]) continue;
-                                    unsigned shared=0;
-                                    for (const auto& v:prior) shared+=current.contains(v.asUInt());
-                                    const auto overlap=100*shared/std::max(sketch.size(),prior.size());
-                                    if (overlap<85) continue;
-                                    Value detail;
-                                    detail["similar_page"]=other["url"];
-                                    detail["sample_overlap_percent"]=overlap;
-                                    report.add("info","seo.similar_content",url.absolute,"Main content closely resembles another page.",{},0,
-                                        "Compare the pages and confirm each has a distinct purpose before consolidating.",detail);
-                                    break;
-                                }
                                 metadata["content_sketch"]=sketch;
                             }
                             const auto check=[&](const char* key,const char* code,const char* message,const char* fix) {
@@ -2441,7 +2452,29 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
                 if (stop) break;
             }
         }
-        for (auto& page:report.browsers) page.removeMember("content_sketch");
+        std::vector<std::pair<string, std::set<unsigned>>> sketches;
+        for (auto& page : report.browsers) {
+            Value sketch;
+            page.removeMember("content_sketch", &sketch);
+            const auto address = field(page, "url");
+            if (sketch.empty() || address.empty()) continue;
+            std::set<unsigned> current;
+            for (const auto& value : sketch) current.insert(value.asUInt());
+            for (const auto& [other, prior] : sketches) {
+                if (other == address) continue;
+                unsigned shared = 0;
+                for (auto value : prior) shared += current.contains(value);
+                const auto overlap = 100 * shared / std::max(current.size(), prior.size());
+                if (overlap < 85) continue;
+                Value evidence;
+                evidence["similar_page"] = other;
+                evidence["sample_overlap_percent"] = static_cast<unsigned>(overlap);
+                report.add("info", "seo.similar_content", address, "Main content closely resembles another page.", {}, 0,
+                           "Compare the pages and confirm each has a distinct purpose before consolidating.", evidence);
+                break;
+            }
+            sketches.emplace_back(address, std::move(current));
+        }
         for (const string key:{"title","description_text"}) {
             std::map<string,std::set<string>> by_text;
             for (const auto& page:report.browsers) {

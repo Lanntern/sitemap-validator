@@ -1,2 +1,4 @@
-- Retest a single HTTP or browser finding without rerunning the full site audit. Retest results show the evidence used to verify the finding.
-- Windows and macOS now share report archive handling and settings metadata. Both apps can still read reports saved by earlier versions.
+- Explore discovered pages, incoming and outgoing links, redirect chains, and indexing signals. Filter the inventory and export it as CSV.
+- Check whether a phrase appears in initial HTML, visible Chromium text, or the rendered DOM.
+- Find shared titles, descriptions, and duplicate or similar rendered main content. Compare page fields with an earlier scan and filter by what changed.
+- View Search Console clicks, impressions, CTR, and position alongside audited pages when Search Console data is available.
