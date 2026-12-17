@@ -12,6 +12,9 @@
 #include <curl/curl.h>
 #include <array>
 #include <charconv>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -136,6 +139,32 @@ Value fetch_gsc(const Options& options, Report& report) {
             break;
         }
     }
+    using namespace std::chrono;
+    const auto end = floor<days>(system_clock::now()) - days(3);
+    const auto date = [](sys_days day) {
+        const year_month_day value{day};
+        std::ostringstream result;
+        result << int(value.year()) << '-' << std::setfill('0') << std::setw(2) << unsigned(value.month())
+               << '-' << std::setw(2) << unsigned(value.day());
+        return result.str();
+    };
+    Value query, analytics;
+    query["startDate"] = date(end - days(27));
+    query["endDate"] = date(end);
+    query["dimensions"].append("page");
+    query["rowLimit"] = 10000;
+    query["dataState"] = "final";
+    analytics["start_date"] = query["startDate"];
+    analytics["end_date"] = query["endDate"];
+    try {
+        auto result = google_api("https://www.googleapis.com/webmasters/v3/sites/" + string(property.get()) +
+                                 "/searchAnalytics/query", token, query, options.timeout);
+        analytics["rows"] = result.get("rows", Value(Json::arrayValue));
+        analytics["row_limit_reached"] = analytics["rows"].size() == 10000;
+    } catch (const std::exception& error) {
+        analytics["error"] = error.what();
+    }
+    data["search_analytics"] = std::move(analytics);
     return data;
 }
 
@@ -171,6 +200,32 @@ void reconcile_search_evidence(const Options& options, const Url& root, Report& 
         if (!matches) report.add("warning", "search_console.property_mismatch", root.absolute,
             "The Search Console export belongs to a different property.", {}, 0, "Verify host, protocol and any URL prefix.", sink);
         else {
+            const auto& analytics = static_cast<const Value&>(data)["search_analytics"];
+            if (analytics.isObject()) {
+                auto& summary = sink["analytics"];
+                for (auto key : {"start_date","end_date","error"})
+                    if (analytics[key].isString()) summary[key] = analytics[key].asString().substr(0, 256);
+                const auto& rows = analytics["rows"];
+                if (rows.isArray()) {
+                    summary["row_limit_reached"] = (analytics["row_limit_reached"].isBool() &&
+                        analytics["row_limit_reached"].asBool()) || rows.size() > 10000;
+                    auto& metrics = report.diagnostics["search_analytics_pages"];
+                    metrics = Value(Json::objectValue);
+                    for (Json::ArrayIndex i = 0; i < std::min<Json::ArrayIndex>(rows.size(), 10000); ++i) {
+                        const auto& row = rows[i];
+                        if (!row.isObject() || !row["keys"].isArray() || row["keys"].size() != 1 ||
+                            !row["keys"][0].isString() || row["keys"][0].asString().size() > 4096) continue;
+                        auto page = parse_url(row["keys"][0].asString());
+                        if (!page || page->origin != root.origin || page->fragment) continue;
+                        Value values;
+                        for (auto key : {"clicks","impressions","ctr","position"})
+                            if (row[key].isNumeric() && std::isfinite(row[key].asDouble()) && row[key].asDouble() >= 0)
+                                values[key] = row[key];
+                        if (!values.empty()) metrics[page->absolute] = std::move(values);
+                    }
+                    summary["matched_origin_rows"] = metrics.size();
+                }
+            }
             auto listed_api = data["sitemaps"];
             if (listed_api.isObject()) listed_api = Value(listed_api["sitemap"]);
             std::map<string, Value> by_url;

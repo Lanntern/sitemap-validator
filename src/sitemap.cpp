@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "page_inventory.hpp"
 #include "retest.hpp"
 #include "robots.hpp"
 
@@ -386,6 +387,20 @@ public:
             if (options.quality && options.browser_urls.empty() && !options.changed_only) {
                 select_quality_pages(urls, options.quality_pages);
             }
+            if (options.explore_pages && !options.changed_only) {
+                unsigned added = 0;
+                for (const auto& page : report.pages) {
+                    if (added == options.explore_pages) break;
+                    if (!page["indexing"].isObject() || !page["indexing"]["html_head_complete"].asBool()) continue;
+                    auto url = parse_url(page["url"].asString());
+                    if (url && origins.contains(url->origin) && std::ranges::none_of(urls, [&](const auto& item) {
+                        return item.absolute == url->absolute;
+                    })) {
+                        urls.push_back(*url);
+                        ++added;
+                    }
+                }
+            }
             run_browser(options, urls, origins, report);
             if (!options.webdriver.empty()) audit_webdrivers(options, urls, origins, report);
             if (options.quality) {
@@ -402,6 +417,7 @@ public:
         }
         advanced_audit(options, root, origins, report);
         if (options.deep) audit_site_graph(options, origins, report);
+        page_inventory::metadata_findings(report);
         if (!assets.isNull()) {
             options.step("media");
             audit_extensions(options, origins, assets, report);
@@ -1001,6 +1017,18 @@ private:
                             "Fix the URL or remove it from the sitemap.");
                 }
                 check_indexing(entry.url, response, options, entry.sitemap, entry.line, entry.alternates, evidence, report);
+                if (report.pages.size() < 128 && evidence.isMember("indexing")) {
+                    capture_source_text(response, evidence);
+                    std::set<string> links;
+                    for (const auto& address : document_links(response)) {
+                        if (links.size() == 256) { evidence["links_limited"] = true; break; }
+                        const auto link = parse_url(address);
+                        if (link && link->origin == entry.url.origin && link->absolute != entry.url.absolute)
+                            links.insert(link->absolute);
+                    }
+                    evidence["outlinks"] = Value(Json::arrayValue);
+                    for (const auto& address : links) evidence["outlinks"].append(address);
+                }
                 if (options.diagnose) check_soft_404(entry, response, controls[i - first]);
                 if (options.delivery || options.deep) {
                     check_delivery(entry.url, response, evidence, report);

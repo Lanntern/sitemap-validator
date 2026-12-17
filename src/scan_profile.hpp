@@ -38,6 +38,7 @@ inline constexpr Field browserFields[]{
     {"journeys","Staging interaction journeys","--journeys",FieldKind::toggle},
     {"crux","CrUX visitor measurements","--crux",FieldKind::toggle},
     {"browser_jobs","Browser workers","--browser-jobs",FieldKind::whole,1,4},
+    {"explore_pages","Extra pages for Site Explorer","--explore-pages",FieldKind::whole,1,30},
     {"quality_pages","Pages for strict checks","--quality-pages",FieldKind::whole,1,20},
     {"repeat","Cold measurements per page","--repeat",FieldKind::whole,3,9},
     {"webdriver","Local WebDriver endpoints","--webdriver",FieldKind::lines},
@@ -199,7 +200,7 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
     }
     for (const auto& field:browserFields) {
         const std::string_view key=field.key;
-        if ((!strict && key!="browser_jobs") || (strict && key=="browser_jobs") ||
+        if ((!strict && key!="browser_jobs" && key!="explore_pages") || (strict && key=="browser_jobs") ||
             (!deep && (key=="journeys" || key=="crux" || key=="repeat" || key=="webdriver"))) continue;
         emit(field);
     }

@@ -74,7 +74,7 @@ bool noindex(const string& content, bool agent_prefix) {
 }
 
 struct HtmlHead {
-    string base;
+    string base, title, description;
     std::vector<string> canonicals;
     std::vector<std::pair<string, string>> alternates;
     bool noindex = false, complete = false;
@@ -151,6 +151,7 @@ HtmlHead read_head(const Response& response, bool collect_setup = false) {
         }
         if (closing) continue;
         if (name == "script" || name == "style" || name == "title" || name == "noscript") {
+            const auto content = pos;
             auto tag = "</" + name;
             do {
                 pos = folded.find(tag, pos);
@@ -160,6 +161,8 @@ HtmlHead read_head(const Response& response, bool collect_setup = false) {
                 pos = after;
             } while (true);
             if (pos == body.npos) break;
+            if (name == "title" && !templates && result.title.empty())
+                result.title = trim(decode_attribute(body.substr(content, std::min<size_t>(pos - content, 2048))));
             continue;
         }
         if (templates) continue;
@@ -182,6 +185,8 @@ HtmlHead read_head(const Response& response, bool collect_setup = false) {
         }
         else if (name == "meta") {
             auto scope = lower(trim(attrs["name"]));
+            if (scope == "description" && result.description.empty())
+                result.description = trim(std::string_view(attrs["content"]).substr(0, 2048));
             if ((scope == "robots" || scope == "googlebot") && noindex(attrs["content"], false)) result.noindex = true;
             if (collect_setup) {
                 if (scope.empty()) scope = lower(trim(attrs["property"]));
@@ -276,6 +281,8 @@ void check_indexing(const Url& url, const Response& response, const Options& opt
     if (html) {
         indexing["html_head_complete"] = head.complete;
         indexing["html_noindex"] = head.noindex;
+        indexing["title"] = head.title;
+        indexing["description"] = head.description;
     }
     indexing["canonicals"] = Value(Json::arrayValue);
     std::set<string> targets;
@@ -402,4 +409,61 @@ std::vector<string> document_links(const Response& response) {
     for (const auto& href : hrefs)
         if (auto target = parse_url(href, base)) targets.push_back(target->absolute);
     return targets;
+}
+
+void capture_source_text(const Response& response, Value& page) {
+    if (!page["indexing"]["html_head_complete"].isBool()) return;
+    const std::string_view body(response.body);
+    const auto folded = lower(response.body);
+    string result;
+    size_t pos = 0;
+    bool in_body = false;
+    bool limited = response.truncated;
+    while (pos < body.size()) {
+        auto tag = body.find('<', pos);
+        if (tag == body.npos) tag = body.size();
+        if (in_body && tag > pos) {
+            for (char ch : decode_attribute(body.substr(pos, std::min<size_t>(8192, tag - pos)))) {
+                if (space(ch)) {
+                    if (!result.empty() && result.back() != ' ') result += ' ';
+                } else result += ch;
+                if (result.size() >= 8192) break;
+            }
+            if (result.size() >= 8192) { limited = true; break; }
+        }
+        if (tag == body.size()) break;
+        pos = tag + 1;
+        if (body.substr(tag).starts_with("<!--")) {
+            auto end = body.find("-->", tag + 4);
+            if (end == body.npos) break;
+            pos = end + 3;
+            continue;
+        }
+        bool closing = pos < body.size() && body[pos] == '/';
+        if (closing) ++pos;
+        const auto start = pos;
+        while (pos < body.size() && (std::isalnum(static_cast<unsigned char>(body[pos])) || body[pos] == '-')) ++pos;
+        if (pos == start) continue;
+        const auto name = folded.substr(start, pos - start);
+        scan_attributes(body, pos);
+        if (pos < body.size() && body[pos] == '>') ++pos;
+        if (name == "body" || (!closing && (name == "main" || name == "article" || name == "div" ||
+                                          name == "p" || name == "h1" || name == "header"))) in_body = !closing;
+        if (!closing && (name == "script" || name == "style" || name == "template" || name == "head" ||
+                         name == "noscript" || name == "textarea" || name == "svg")) {
+            auto end = folded.find("</" + name, pos);
+            if (end == body.npos) break;
+            pos = end;
+        }
+        if (in_body && (name == "p" || name == "div" || name == "br" || name == "li" ||
+                        name == "section" || name == "h1" || name == "h2") &&
+            !result.empty() && result.back() != ' ') result += ' ';
+    }
+    // A byte cap can cut a UTF-8 code point.
+    if (limited && result.size() >= 8192) {
+        while (!result.empty() && (static_cast<unsigned char>(result.back()) & 0xc0) == 0x80) result.pop_back();
+        if (!result.empty() && static_cast<unsigned char>(result.back()) >= 0xc0) result.pop_back();
+    }
+    page["source_text"] = trim(result);
+    page["source_text_limited"] = limited;
 }

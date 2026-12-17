@@ -2,6 +2,7 @@
 #include <algorithm>
 #include "lab_metrics.hpp"
 #include "audit.hpp"
+#include "page_explorer.hpp"
 #include "win_process.hpp"
 #ifndef _WIN32
 #include <unistd.h>
@@ -894,6 +895,18 @@ a.dial:hover,.jump a:hover,button:hover,.priority:hover{background:color-mix(in 
 #matrix th[aria-sort=ascending] button::after{content:" ↑"}
 #matrix th[aria-sort=descending] button::after{content:" ↓"}
 #matrix tr:hover{background:var(--wash)}
+.page-controls{display:flex;flex-wrap:wrap;align-items:end;gap:.5rem;margin-block:.5rem}
+.page-controls label{display:grid;gap:.25rem}
+.page-copy,[data-embedded] .page-download{display:none}
+[data-embedded] .page-copy{display:inline}
+#page-export-fallback{width:100%;margin-block:.5rem}
+#site-explorer td:first-child button{text-align:left;overflow-wrap:anywhere}
+#page-detail{width:min(56rem,85vw);max-height:85vh;overflow:auto}
+#page-detail #page-sections{max-height:none;overflow:visible}
+#page-detail :is(h3,dd,pre){overflow-wrap:anywhere}
+#page-detail pre{white-space:pre-wrap;max-height:18rem;overflow:auto}
+#page-detail #page-close{width:auto;margin-inline-start:auto}
+#page-detail h3{margin-top:0}
 .page-actions{display:flex;align-items:center;gap:1rem;font-size:.85rem;margin-bottom:.7rem}
 .filters .changes-only{display:flex;gap:.45rem;align-items:center;padding:.5rem 0}
 .filters .changes-only input{width:auto;margin:0}
@@ -1008,7 +1021,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const nav = document.createElement('nav');
     nav.className = 'report-nav';
     nav.setAttribute('aria-label', 'Report sections');
-    for (const [id,label] of [['overview','Overview'],['experiments','Experiments'],['all-findings','Findings'],['pages','Pages'],['downloads','Downloads'],
+    for (const [id,label] of [['overview','Overview'],['experiments','Experiments'],['all-findings','Findings'],['site-explorer','Pages'],['pages','Browser pages'],['downloads','Downloads'],
             ['lab','Page details'],['setup','Site setup'],['comparison','Changes']]) {
         if (!document.getElementById(id)) continue;
         const link = document.createElement('a');
@@ -1451,6 +1464,7 @@ document.addEventListener('DOMContentLoaded',()=>{
         for (const auto& [address, statuses] : group.urls)
             actions[address].emplace_back(finding.code.substr(18), group.first);
     }
+    const auto explorer_urls = write_page_explorer(out, report, origin, nonce);
     std::vector<MeasuredPage> ordered;
     unsigned browser_index = 0;
     for (const auto& page : report.browsers) {
@@ -2128,6 +2142,10 @@ document.addEventListener('DOMContentLoaded',()=>{
         for (const auto& [address, statuses] : group.urls) {
             out << "<div>";
             report_url(out, address, origin);
+            if (explorer_urls.contains(address))
+                out << " <button type=button data-explore-url=\"" << escape(address) << "\">Inspect page</button>";
+            const auto& traffic = report.diagnostics["search_analytics_pages"][address];
+            if (traffic["clicks"].isNumeric()) out << " " << badge(traffic["clicks"].asString() + " organic clicks");
             const auto& files = report.source_history["affected_sources"][address];
             if (files.isArray()) for (const auto& file : files)
                 if (file.isString()) out << " <code>" << escape(file.asString()) << "</code>";
@@ -2634,7 +2652,7 @@ window.addEventListener('hashchange', () => {
     }
     reveal();return;
   }
-  if (/^#(experiments|[a-z]+-score-\d+|page-\d+|pages|downloads|controls|overview|lab|setup|comparison|all-findings)$/.test(location.hash)) return;
+  if (/^#(experiments|[a-z]+-score-\d+|page-\d+|pages|site-explorer|downloads|controls|overview|lab|setup|comparison|all-findings)$/.test(location.hash)) return;
   restore(); filter(false); reveal();
 });
 pages?.addEventListener('change', () => filter());
