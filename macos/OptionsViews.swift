@@ -185,7 +185,7 @@ struct AuditOptionsView: View {
                             LabeledContent("Crawl limit", value: options.crawlBudget.formatted())
                         }
                     }
-                    if options.focusedRule == nil {
+                    if options.focusedRule == nil && options.verifyRoutes != true {
                         TextField("Changed routes", text: value($options.changedRoutes), axis: .vertical)
                             .lineLimit(1...4)
                     }

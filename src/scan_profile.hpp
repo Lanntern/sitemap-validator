@@ -124,6 +124,16 @@ inline bool wants_browser(const Value& options) {
     return !policy_only(options) && (options["browser"].asBool() || options["quality"].asBool() ||
         options["deep"].asBool() || options["experiments"].asBool());
 }
+inline unsigned line_count(std::string_view remaining) {
+    unsigned count=0;
+    while (!remaining.empty()) {
+        const auto line=remaining.find('\n');
+        if (!trim(remaining.substr(0,line)).empty()) ++count;
+        if (line==remaining.npos) break;
+        remaining.remove_prefix(line+1);
+    }
+    return count;
+}
 inline std::vector<string> arguments(const Value& options,bool browser) {
     std::vector<string> args;
     if (!options.isObject() ||
@@ -178,17 +188,22 @@ inline std::vector<string> arguments(const Value& options,bool browser) {
         args.insert(args.end(),{"--pagespeed",pageSpeed});
     }
     auto gsc=options.get("gsc_property","").asString();
+    const auto focused=trim(options.get("focused_rule","").asString());
+    const auto changes=trim(options.get("changes","").asString());
+    const bool targeted=options.get("verify_routes",false).asBool();
     for (const auto& field:reporting) {
         string key=field.key;
         if ((key=="gsc_inspect" && gsc.empty()) || (key=="gsc_export" && !gsc.empty()) ||
-            (key=="pagespeed_pages" && pageSpeed.empty())) continue;
+            (key=="pagespeed_pages" && pageSpeed.empty()) ||
+            (targeted && focused.empty() && key=="changed_since")) continue;
         emit(field);
     }
-    const auto focused=trim(options.get("focused_rule","").asString());
-    const auto changes=trim(options.get("changes","").asString());
-    if (!focused.empty()) {
-        if (changes.empty()) throw ProfileError("Add the URLs to retest in Changed routes.");
-        args.insert(args.end(),{"--changed-only","--retest",focused});
+    if (!focused.empty() || targeted) {
+        if (changes.empty()) throw ProfileError("Add at least one path to verify.");
+        if (targeted && focused.empty() && line_count(changes)>20)
+            throw ProfileError("Verify a fix accepts up to 20 paths. Use Full audit for broader checks.");
+        args.push_back("--changed-only");
+        if (!focused.empty()) args.insert(args.end(),{"--retest",focused});
         if (browser) emit({"changes","","--browser-url",FieldKind::lines});
     }
     if (!browser) return args;

@@ -106,6 +106,7 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var crawlerAgents = ""
     var llmsURLs = ""
     var previewOrigins = ""
+    var verifyRoutes: Bool?
     var focusedRule: String?
     var changedRoutes: String?
     var sourceMap: String?
@@ -123,28 +124,78 @@ struct ScanOptions: Codable, Equatable, Sendable {
     var requiresBrowser: Bool { mode.supportsBrowser && (browser || strictQuality == true) }
 
     enum Preset: String {
-        case quick = "Quick scan", browser = "Browser checks", quality = "Quality"
-        case deep = "Deep", experiments = "Experiments"
+        case quick = "Quick check", verify = "Verify a fix", full = "Full audit"
+        case browser = "Browser checks", quality = "Quality", deep = "Deep", experiments = "Experiments"
     }
 
     var presetTitle: String {
         if !mode.supportsBrowser { return mode.title }
         if focusedRule != nil { return "Focused retest" }
+        if verifyRoutes == true { return Preset.verify.rawValue }
+        if mode == .deep { return Preset.full.rawValue }
         if strictQuality == true {
             if experiments == true { return Preset.experiments.rawValue }
             return browserScenarios == true ? Preset.deep.rawValue : Preset.quality.rawValue
         }
-        if mode == .deep { return requiresBrowser ? "Full site + browser" : "Full site" }
         return requiresBrowser ? Preset.browser.rawValue : Preset.quick.rawValue
     }
 
     mutating func applyPreset(_ preset: Preset) {
-        mode = .standard
-        if focusedRule != nil { focusedRule = nil; changedRoutes = nil }
+        mode = preset == .full ? .deep : .standard
+        if preset != .verify && (verifyRoutes == true || focusedRule != nil) { changedRoutes = nil }
+        focusedRule = nil
+        verifyRoutes = preset == .verify ? true : nil
         browser = preset != .quick
         strictQuality = preset == .quick || preset == .browser ? nil : true
         browserScenarios = preset == .deep || preset == .experiments ? true : nil
         experiments = preset == .experiments ? true : nil
+    }
+
+    mutating func skipBrowserChecks() {
+        browser = false
+        strictQuality = nil
+        browserScenarios = nil
+        experiments = nil
+    }
+
+    var scopeSummary: String {
+        switch mode {
+        case .sitemap: return "Sitemap files only. No page HTTP or browser checks."
+        case .robots: return "Robots.txt only. No page HTTP or browser checks."
+        case .llms: return "LLMs.txt and its linked resources. No browser checks."
+        default: break
+        }
+        let budget = limitPages ? pageBudget.clamped(to: ScanProfileLimits.range("max_pages", 1...250_000))
+            : (mode == .deep ? 250_000 : ScanProfileLimits.number("max_pages", 100))
+        let paths = (changedRoutes ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if focusedRule != nil {
+            if paths.isEmpty { return "Add affected paths, one per line." }
+            return requiresBrowser
+                ? "Retest the selected rule on the supplied paths. Browser checks enabled."
+                : "Retest the selected rule on the supplied paths. No browser checks."
+        }
+        let targeted = verifyRoutes == true
+        var result: String
+        if targeted {
+            if paths.isEmpty { return "Add affected paths, one per line." }
+            result = "HTTP checks on the supplied paths" + (budget < 20 ? " (up to \(budget))" : "") + ". "
+        } else {
+            result = "Up to \(budget.formatted()) URLs get HTTP checks. "
+        }
+        if !requiresBrowser { result += "No browser checks." }
+        else if targeted { result += "Browser checks on the supplied paths." }
+        else {
+            let inferred = !(changedSince ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let count = inferred ? 5 : min(5, paths.split(whereSeparator: \.isNewline).filter {
+                !$0.trimmingCharacters(in: .whitespaces).isEmpty
+            }.count)
+            let rendered = strictQuality == true
+                ? (qualityPages ?? ScanProfileLimits.number("quality_pages", 3)).clamped(to: ScanProfileLimits.range("quality_pages", 1...20))
+                : 2 + count
+            result += "Up to \(rendered) URLs get browser checks."
+        }
+        if let pageSpeed, !pageSpeed.isEmpty { result += " Google PageSpeed is enabled separately." }
+        return result
     }
 
     func scanProfile() throws -> [String: Any] {
@@ -167,6 +218,13 @@ struct ScanOptions: Codable, Equatable, Sendable {
         if limitPages { profile["max_pages"] = pageBudget.clamped(to: ScanProfileLimits.range("max_pages", 1...250_000)) }
         profile["changes"] = changedRoutes
         profile["focused_rule"] = focusedRule
+        if verifyRoutes == true {
+            let paths = (changedRoutes ?? "").split(whereSeparator: \.isNewline).filter {
+                !$0.trimmingCharacters(in: .whitespaces).isEmpty
+            }
+            guard (1...20).contains(paths.count) else { throw AppError.verifyPaths }
+            profile["verify_routes"] = true
+        }
         if let sourceMap, !sourceMap.isEmpty {
             profile["source_map"] = sourceMap
             profile["source_repo"] = sourceRepository ?? URL(fileURLWithPath: sourceMap).deletingLastPathComponent().path
@@ -352,7 +410,7 @@ enum ReportFormat: String, CaseIterable, Identifiable {
 
 enum AppError: LocalizedError {
     case invalidAddress, invalidReport, engineMissing, browserMissing, needsPrevious, processFailed(String), launchFailed
-    case missingProperty, missingToken, invalidToken
+    case missingProperty, missingToken, invalidToken, verifyPaths
     var errorDescription: String? {
         switch self {
         case .invalidAddress: "Enter an HTTP or HTTPS address without a sign-in or fragment."
@@ -361,6 +419,7 @@ enum AppError: LocalizedError {
         case .browserMissing: "Pick an installed Chromium browser in Settings → General → Browser."
         case .missingProperty: "Enter the Search Console property for this site."
         case .missingToken: "Save a read-only Search Console access token in Settings."
+        case .verifyPaths: "Enter one to 20 affected paths, one per line."
         case .invalidToken: "Check the key or token for missing characters and spaces."
         case .needsPrevious: "Choose an earlier report for the same URL."
         case let .processFailed(message): message

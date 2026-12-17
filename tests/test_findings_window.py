@@ -77,6 +77,7 @@ class FindingsWindowTest(unittest.TestCase):
                        .get_by_role("link", name="Pages")).to_have_attribute("aria-current", "page")
                 page.get_by_role("button", name="View related findings").click()
                 expect(detail).to_have_attribute("id", "finding-82")
+                detail.get_by_text("More actions", exact=True).click()
                 detail.get_by_role("button", name="Pin", exact=True).click()
                 expect(active).to_have_attribute("data-pinned", "")
                 expect(page.get_by_role("button", name="Copy pinned (1)")).to_be_visible()
@@ -104,6 +105,59 @@ class FindingsWindowTest(unittest.TestCase):
                 page.locator('dialog[open] button').first.click()
                 expect(detail).to_have_attribute("id", "finding-82")
                 self.assertFalse(errors)
+            finally:
+                browser.close()
+
+    def test_shared_header_groups_and_retests_135_pages_without_overclaiming(self):
+        urls = [f"https://example.org/shared-{i:03d}" for i in range(135)]
+        sample = {"selector": ["header .logo"], "html": '<a class="logo" href="/"></a>',
+                  "explanation": "No accessible name"}
+        def finding(url, nodes, count=None):
+            return {"url": url, "severity": "error", "code": "a11y.link-name", "message": "Links need a name",
+                    "evidence": {"nodes": nodes, "count": len(nodes) if count is None else count,
+                                 "page_metadata": url}}
+        report = {"schema_version": 1, "target": "https://example.org/", "coverage_complete": True,
+                  "summary": {}, "findings": [finding(url, [sample]) for url in urls]}
+        report["findings"].append(finding("https://example.org/other", [{**sample, "selector": ["footer a"]}]))
+        report["findings"].append(finding("https://example.org/partial", [sample], 15))
+        binary = Path(os.environ.get("SITE_AUDIT_BINARY", "build/site-audit")).resolve()
+        with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
+            saved, html = Path(temp) / "report.json", Path(temp) / "report.html"
+            saved.write_text(json.dumps(report), encoding="utf-8")
+            subprocess.run([binary, "report", saved, "--html", html], check=True)
+            browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM"))
+            try:
+                page = browser.new_page()
+                page.add_init_script("""window.webkit = {messageHandlers: {
+                  prepareGroupRetest: {postMessage: args => window.groupRetest = args},
+                }};""")
+                page.goto(html.as_uri() + "#all-findings")
+                expect(page.locator("#finding-rows button")).to_have_count(3)
+                card = page.locator("#finding-pane article")
+                expect(card.locator(".finding-heading")).to_contain_text("135 URLs")
+                expect(card.locator(".group-result")).to_contain_text("135 not rechecked")
+                expect(card.locator(".affected > [data-affected-url]")).to_have_count(3)
+                card.get_by_role("button", name="Retest 3 examples").click()
+                self.assertEqual(["finding-0", "a11y.link-name", *urls[:3]], page.evaluate("window.groupRetest"))
+                page.evaluate("""urls => window.auditGroupRetestResult('finding-0', {
+                    [urls[0]]: 'verified fixed', [urls[1]]: 'still failing',
+                    [urls[2]]: 'not rechecked', [urls[4]]: 'verified fixed'
+                })""", urls[:5])
+                expect(card.locator(".group-result")).to_have_text("1 verified fixed · 1 still failing · 133 not rechecked")
+                card.get_by_text("Show remaining affected URLs (132)").click()
+                expect(card.locator(".affected-more [data-affected-url]")).to_have_count(50)
+                card.get_by_role("button", name="Verify all affected pages").click()
+                self.assertEqual(["finding-0", "a11y.link-name", *urls], page.evaluate("window.groupRetest"))
+                page.evaluate("""urls => window.auditGroupRetestResult('finding-0',
+                    Object.fromEntries(urls.map(url => [url, 'verified fixed'])))""", urls)
+                expect(card.locator(".group-result")).to_have_text("135 verified fixed · 0 still failing · 0 not rechecked")
+                # Match both the lazily mounted batch and URLs still in the template.
+                for route in ("shared-004", "shared-134"):
+                    page.locator("#search").fill(route)
+                    expect(page.locator("#finding-rows button")).to_have_count(1)
+                page2 = browser.new_page()
+                page2.goto(html.as_uri() + "#all-findings")
+                expect(page2.get_by_role("button", name="Verify all affected pages")).to_have_count(0)
             finally:
                 browser.close()
 

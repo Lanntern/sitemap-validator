@@ -27,15 +27,43 @@ struct MacSmoke {
             throw SmokeFailure("Unexpected credentialed URL")
         } catch AppError.invalidAddress {}
         var preset = ScanOptions()
-        try check(preset.presetTitle == "Quick scan", "Incorrect default preset")
+        try check(preset.presetTitle == "Quick check", "Incorrect default preset")
         preset.applyPreset(.experiments)
         try check(preset.requiresBrowser && preset.experiments == true && preset.browserScenarios == true,
                   "Experiments must enable browser measurements")
         preset.applyPreset(.browser)
         try check(preset.presetTitle == "Browser checks" && preset.strictQuality == nil && preset.experiments == nil,
                   "Browser preset retained experimental checks")
+        preset.browserScenarios = true
+        preset.stagingJourneys = true
+        preset.cruxFieldData = true
         preset.applyPreset(.quick)
-        try check(!preset.requiresBrowser, "Quick scan must not start a browser")
+        let quick = try preset.scanProfile()
+        try check(!preset.requiresBrowser && quick["browser"] as? Bool == false &&
+                  quick["crux"] == nil && quick["journeys"] == nil,
+                  "Quick check must not start local or advanced browser checks")
+        try check(preset.scopeSummary.contains("100") && preset.scopeSummary.hasSuffix("No browser checks."),
+                  "Quick check scope must state the native budget and no browser")
+        preset.applyPreset(.full)
+        try check(preset.presetTitle == "Full audit" && preset.mode == .deep && preset.requiresBrowser &&
+                  preset.scopeSummary.contains("3 URLs get browser checks"), "Full audit must budget strict checks")
+        preset.limitPages = true
+        preset.pageBudget = 17
+        try check(preset.scopeSummary.contains("17 URLs"), "Explicit page budget must override full defaults")
+        preset.applyPreset(.verify)
+        do {
+            _ = try preset.scanProfile()
+            throw SmokeFailure("Targeted verification accepted no paths")
+        } catch AppError.verifyPaths {}
+        preset.changedRoutes = "/good\n/gone"
+        let verify = try preset.scanProfile()
+        try check(preset.presetTitle == "Verify a fix" && verify["verify_routes"] as? Bool == true,
+                  "Verify a fix must explicitly narrow coverage to the supplied paths")
+        preset.skipBrowserChecks()
+        let fallback = try preset.scanProfile()
+        try check(!preset.requiresBrowser && fallback["verify_routes"] as? Bool == true &&
+                  fallback["changes"] as? String == "/good\n/gone" &&
+                  preset.scopeSummary.hasSuffix("No browser checks."), "Browser fallback must preserve focused HTTP scope")
         var remote = ScanOptions()
         remote.pageSpeed = "both"
         try check((try remote.scanProfile()["pagespeed_pages"] as? Int) == 1,

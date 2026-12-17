@@ -244,6 +244,7 @@ public:
                 evidence["url"]=targets[i].absolute;
                 report.pages.append(evidence);
                 const bool success=response.error.empty() && response.status>=200 && response.status<300;
+                report.diagnostics["retest_pages"][targets[i].absolute]=success?"verified fixed":"not rechecked";
                 if (rule=="page.redirect" && !response.redirects.empty())
                     report.add("warning",rule,targets[i].absolute,"Listed page redirects.",{},0,"List the final canonical URL.",evidence);
                 if (rule=="page.fetch" && !success)
@@ -262,9 +263,21 @@ public:
             narrow.webdriver.clear();
             run_browser(narrow,targets,origins,report);
             unsigned observed=0;
-            for (const auto& page:report.browsers)
-                if (page["retest_observed"].asBool()) ++observed;
+            for (const auto& target:targets) report.diagnostics["retest_pages"][target.absolute]="not rechecked";
+            for (const auto& page:report.browsers) {
+                if (!page["retest_observed"].asBool()) continue;
+                ++observed;
+                const auto requested=page["requested_url"].asString();
+                if (!report.incomplete_urls.contains(requested) && report.diagnostics["retest_pages"].isMember(requested))
+                    report.diagnostics["retest_pages"][requested]="verified fixed";
+            }
             report.diagnostics["retest_observed"]=observed;
+        }
+        for (const auto& finding:report.findings) {
+            if (finding.code!=rule || !report.diagnostics["retest_pages"].isMember(finding.url)) continue;
+            // HTTP rules directly diagnose the response. For browser rules a partial
+            // page can prove a recurrence, but cannot prove absence of the rule.
+            report.diagnostics["retest_pages"][finding.url]="still failing";
         }
         return std::move(report);
     }

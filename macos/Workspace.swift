@@ -251,7 +251,13 @@ final class Workspace: ObservableObject {
     @Published var options = ScanOptions()
     @Published private(set) var presets: [String: ScanOptions] = [:]
     @Published var search = ""
+    struct BrowserFallback {
+        let target: String
+        let options: ScanOptions
+        let title: String?
+    }
     @Published var issue: String?
+    @Published var browserFallback: BrowserFallback?
     @Published private(set) var phase: Phase = .ready
     @Published private(set) var progress = ScanProgress(stage: "preparing")
     @Published private(set) var lastProgress = Date()
@@ -504,6 +510,87 @@ final class Workspace: ObservableObject {
         selection = .compose
     }
 
+    func verifyGroup(_ record: ReportRecord, values: [String],
+                     completion: @escaping ([String: String], String) -> Void) {
+        guard loaded, !phase.isBusy, !restartingForUpdate, selectedReport?.id == record.id,
+              values.count >= 3, values.count <= 250_002,
+              let target = try? ScanTarget.parse(record.snapshot.target) else {
+            completion([:], "Open the source report and wait for any active scan to finish.")
+            return
+        }
+        let rule = values[1]
+        let http = ["page.redirect", "page.fetch"].contains(rule)
+        let axe = rule.range(of: "^a11y\\.[a-z0-9-]{1,80}$", options: .regularExpression) != nil
+        let browserRule = ["browser.console_error", "browser.console_warning", "browser.exception",
+                           "browser.csp", "browser.hydration_mismatch", "browser.http_error"].contains(rule)
+        let metric = ["performance.lcp_ms", "performance.blocking_ms",
+                      "performance.ttfb_ms", "performance.cls"].contains(rule)
+        guard http || axe || browserRule || metric else {
+            completion([:], "This rule does not support focused verification.")
+            return
+        }
+        var urls: [String] = []
+        var seen = Set<String>()
+        for address in values.dropFirst(2) {
+            guard address.utf8.count <= 2047, let url = try? ScanTarget.parse(address),
+                  url.scheme == target.scheme && url.host == target.host && url.port == target.port else {
+                completion([:], "The report contains an unsupported page URL.")
+                return
+            }
+            if seen.insert(url.absoluteString).inserted { urls.append(url.absoluteString) }
+        }
+        var browserArgs: [String] = []
+        if !http {
+            guard let browser = configuredBrowser() else {
+                completion([:], "Choose Chrome, Edge, or another Chromium browser in Settings.")
+                return
+            }
+            browserArgs = ["--browser", browser.path]
+            if axe {
+                guard let script = Bundle.main.url(forResource: "axe.min", withExtension: "js") else {
+                    completion([:], "The accessibility checker is unavailable.")
+                    return
+                }
+                browserArgs += ["--quality", "--axe-script", script.path]
+            }
+        }
+        scanTarget = target
+        estimateSeconds = nil
+        updateProgress(ScanProgress(stage: "preparing"))
+        run(.scan) { [self] in
+            var statuses: [String: String] = [:]
+            var note = ""
+            defer { completion(statuses, note) }
+            do {
+                for start in stride(from: 0, to: urls.count, by: 20) {
+                    try Task.checkCancellation()
+                    let stage = try disk.createWork()
+                    defer { try? FileManager.default.removeItem(at: stage) }
+                    let output = stage.appendingPathComponent("report.json")
+                    let batch = urls[start..<min(start + 20, urls.count)]
+                    let routes = batch.flatMap { http ? ["--changed", $0] : ["--browser-url", $0] }
+                    try await engine.run([target.absoluteString, "--progress", "--json", output.path,
+                                          "--retest", rule] + (http ? ["--changed-only"] : []) + browserArgs + routes,
+                                         in: stage, findingsAreSuccess: true) { [weak self] event in
+                        self?.updateProgress(event)
+                    }
+                    let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: output)) as? [String: Any]
+                    let diagnostics = raw?["diagnostics"] as? [String: Any]
+                    let pages = diagnostics?["retest_pages"] as? [String: String] ?? [:]
+                    for address in batch {
+                        if let status = pages[address], status == "verified fixed" || status == "still failing" {
+                            statuses[address] = status
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                note = "Verification cancelled."
+            } catch {
+                note = error.localizedDescription
+            }
+        }
+    }
+
     var canRunSelectedScan: Bool {
         loaded && !phase.isBusy && !restartingForUpdate &&
             (selectedSite != nil || selectedReport != nil || (try? ScanTarget.parse(address)) != nil)
@@ -522,7 +609,15 @@ final class Workspace: ObservableObject {
         start(record.snapshot.target, options: record.metadata.options ?? defaultOptions, title: record.metadata.title)
     }
 
-    private func start(_ text: String, options: ScanOptions, title: String?, scheduledSite: UUID? = nil, attempt: Date? = nil) {
+    func startWithoutBrowser(_ fallback: BrowserFallback) {
+        browserFallback = nil
+        var limited = fallback.options
+        limited.skipBrowserChecks()
+        start(fallback.target, options: limited, title: fallback.title, browserWaived: true)
+    }
+
+    private func start(_ text: String, options: ScanOptions, title: String?, scheduledSite: UUID? = nil,
+                       attempt: Date? = nil, browserWaived: Bool = false) {
         let scheduled = scheduledSite != nil
         guard loaded, !phase.isBusy, !restartingForUpdate else { return }
         do {
@@ -531,7 +626,11 @@ final class Workspace: ObservableObject {
             let profileData = try JSONSerialization.data(withJSONObject: profile)
             var audit: [String] = []
             if options.requiresBrowser {
-                guard let browser = configuredBrowser() else { throw AppError.browserMissing }
+                guard let browser = configuredBrowser() else {
+                    if scheduled { throw AppError.browserMissing }
+                    browserFallback = BrowserFallback(target: target.absoluteString, options: options, title: title)
+                    return
+                }
                 audit += ["--browser", browser.path]
             }
             if profile["quality"] as? Bool == true,
@@ -553,8 +652,8 @@ final class Workspace: ObservableObject {
             let startingSelection = selection
             if !scheduled {
                 completedInBackground = nil
-                self.options = options
-                if options.focusedRule == nil, let data = try? encodePreference(options) {
+                if !browserWaived { self.options = options }
+                if !browserWaived, options.focusedRule == nil, let data = try? encodePreference(options) {
                     defaults.set(data, forKey: "LastScanOptions")
                 }
             }
