@@ -132,7 +132,7 @@ public:
         };
         std::vector<std::wstring> args{win::wide(executable), L"--headless", L"--no-first-run",
             L"--no-default-browser-check", L"--disable-background-networking", L"--disable-extensions",
-            L"--enable-automation", L"--remote-debugging-pipe",
+            L"--enable-automation", L"--enable-logging=stderr", L"--remote-debugging-pipe",
             L"--remote-debugging-io-pipes=" + handle_text(outbound.first.get()) + L"," + handle_text(inbound.second.get()),
             L"--user-data-dir=" + profile.path.wstring(), L"about:blank"};
         auto nil = win::file(L"NUL", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING);
@@ -196,6 +196,17 @@ public:
         close_peer();
         if (fcntl(outbound.second.get(), F_SETFL, O_NONBLOCK) < 0) throw std::runtime_error("Cannot configure browser pipe");
 #endif
+    }
+
+    void capture_startup_evidence(Value& evidence) const {
+#ifdef _WIN32
+        if (child.finished()) {
+            try { evidence["process_exit_code"] = static_cast<Json::UInt64>(child.wait()); }
+            catch (const std::exception&) {}
+        }
+#endif
+        auto log = startup_log();
+        if (!log.empty()) evidence["stderr_tail"] = std::move(log);
     }
 
     string startup_log() const {
@@ -2251,11 +2262,12 @@ void run_browser(const Options& options, const std::vector<Url>& urls, const std
             version = call("Browser.getVersion");
         } catch (const std::exception& error) {
             Value evidence;
-            auto log = browser.startup_log();
-            if (!log.empty()) evidence["stderr_tail"] = log;
+            evidence["phase"] = "DevTools handshake";
+            evidence["browser_executable"] = options.browser.substr(options.browser.find_last_of("/\\") + 1);
+            browser.capture_startup_evidence(evidence);
             report.complete = false;
             report.add("error", "browser.unavailable", report.target, error.what(), {}, 0,
-                       "Check the selected Chromium executable and the browser startup evidence.", evidence);
+                       "Check Technical evidence for browser startup details. Select another Chromium executable in Settings if the error recurs.", evidence);
             return;
         }
         size_t completed = 0;

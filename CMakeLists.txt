@@ -78,7 +78,7 @@ if(WIN32)
         endif()
         target_include_directories(site-audit-desktop PRIVATE "${WINUI_DIR}" "${WINUI_DIR}/include")
         target_compile_options(site-audit-desktop PRIVATE /bigobj /Zc:__cplusplus)
-        target_link_libraries(site-audit-desktop PRIVATE windowsapp windowscodecs)
+        target_link_libraries(site-audit-desktop PRIVATE windowsapp windowscodecs dwmapi)
         set(BOOTSTRAP "${WINUI_DIR}/Microsoft.WindowsAppRuntime.Bootstrap.dll")
         add_custom_command(TARGET site-audit-desktop POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
                            "${BOOTSTRAP}" "${WINUI_DIR}/resources.pri" "$<TARGET_FILE_DIR:site-audit-desktop>")

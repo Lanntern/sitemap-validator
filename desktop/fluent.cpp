@@ -8,11 +8,13 @@
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Microsoft.UI.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Composition.SystemBackdrops.h>
 #include <winrt/Microsoft.UI.Windowing.h>
 #include <winrt/Microsoft.UI.Xaml.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.h>
 #include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Hosting.h>
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
@@ -25,6 +27,7 @@
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <windows.h>
+#include <dwmapi.h>
 #include <robuffer.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Microsoft.UI.Interop.h>
@@ -137,6 +140,7 @@ struct Workspace {
         !GetEnvironmentVariableW(L"SITE_AUDIT_WINUI_TEST",nullptr,0);
     std::chrono::steady_clock::time_point nextUpdate=std::chrono::steady_clock::now()+15s;
     c::WebView2 browser{nullptr};
+    winrt::Microsoft::UI::Composition::CompositionRoundedRectangleGeometry reportClip{nullptr};
     winrt::Windows::Foundation::IAsyncAction initializing{nullptr};
     fs::path reportDirectory, webRuntimeDirectory;
     HMODULE webLoader=nullptr, webCore=nullptr;
@@ -1407,6 +1411,20 @@ struct Workspace {
         webLoader=load(L"WebView2Loader.dll");
         webCore=load(L"Microsoft.Web.WebView2.Core.dll");
     }
+    void clipReportSurface(const c::Grid& surface, winrt::Windows::Foundation::Size size) {
+        if (size.Width <= 0 || size.Height <= 0) return;
+        if (!reportClip) {
+            const auto frame = get<c::Border>(L"ReportFrame");
+            const auto radius = static_cast<float>(std::max(0.0, frame.CornerRadius().TopLeft -
+                                                               frame.BorderThickness().Left));
+            const auto visual = x::Hosting::ElementCompositionPreview::GetElementVisual(surface);
+            const auto compositor = visual.Compositor();
+            reportClip = compositor.CreateRoundedRectangleGeometry();
+            reportClip.CornerRadius({radius, radius});
+            visual.Clip(compositor.CreateGeometricClip(reportClip));
+        }
+        reportClip.Size({size.Width, size.Height});
+    }
     void prepareBrowser() {
         if (browserReady) { navigateReport(); return; }
         if (browserFailed) { unavailable(); return; }
@@ -1595,6 +1613,13 @@ struct Workspace {
                     throw std::runtime_error("Integrated title bar is missing");
                 if (get<c::Grid>(L"ReportHost").Visibility()!=shown)
                     throw std::runtime_error("Report surface is missing");
+                if (root.KeyboardAcceleratorPlacementMode()!=x::Input::KeyboardAcceleratorPlacementMode::Hidden ||
+                    root.KeyboardAccelerators().Size()==0 ||
+                    !c::ToolTipService::GetToolTip(button(L"ImportReport")))
+                    throw std::runtime_error("Workspace shortcuts need control-specific hints");
+                if (!reportClip || reportClip.Size().x<=0 || reportClip.Size().y<=0 ||
+                    reportClip.CornerRadius().x<=0)
+                    throw std::runtime_error("Report surface has no rounded clip");
                 if (!get<c::TextBlock>(L"ReportStatus").Text().empty() || !get<c::TextBlock>(L"Notice").Text().empty())
                     throw std::runtime_error("Report loading remained visible after navigation");
                 resizeSidebar(312);
@@ -1697,6 +1722,9 @@ struct Workspace {
         orderScanLimits();
         get<c::Grid>(L"ReportHost").Children().Append(reportView);
         window.Content(root);
+        get<c::Grid>(L"ReportSurface").SizeChanged([this](auto const& sender, x::SizeChangedEventArgs const& event) {
+            guard([&]{ clipReportSurface(sender.template as<c::Grid>(), event.NewSize()); });
+        });
         using namespace winrt::Windows::ApplicationModel::DataTransfer;
         root.AllowDrop(true);
         root.DragOver([this](auto&&,x::DragEventArgs const& event) {
@@ -1717,6 +1745,10 @@ struct Workspace {
             window.ExtendsContentIntoTitleBar(true);
             window.SetTitleBar(get<c::Grid>(L"TitleBar"));
         }
+        const auto hwnd = winrt::Microsoft::UI::GetWindowFromWindowId(window.AppWindow().Id());
+        const auto corners = DWMWCP_ROUND;
+        // The compositor keeps standard maximized and snapped window behavior.
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
         captionColors();
         root.ActualThemeChanged([this](auto&&,auto&&) {
             guard([this]{captionColors();reportTheme();});

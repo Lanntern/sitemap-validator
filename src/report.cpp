@@ -36,6 +36,8 @@ Diagnosis diagnose(const Finding& f) {
         return {75,"Use the recorded viewport and color scheme. Check the indicated element with keyboard, touch and the accessibility tree.","Accessibility and interaction"};
     if (c.starts_with("headers.") || c.starts_with("http."))
         return {95,"Inspect the document response in Network. Reload with caching enabled and compare any conditional response.","HTTP response policy"};
+    if (c=="browser.unavailable")
+        return {100,"Repeat the scan with browser checks enabled and inspect the startup message and Technical evidence.","Browser startup"};
     if (c.starts_with("browser."))
         return {80,"Open DevTools with Preserve log enabled. Reload and repeat the recorded browser scenario.","Browser behavior"};
     if (c.starts_with("copy.")) return {70,"Find the quoted text on the page and verify its context and language.","Editorial consistency"};
