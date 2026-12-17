@@ -17,7 +17,7 @@
       </Button>
     </StackPanel>
   </ScrollViewer>
-  <Border Grid.Row="1" CornerRadius="12" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+  <Border x:Name="ReportFrame" Grid.Row="1" CornerRadius="12" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
           Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
     <Grid x:Name="ReportSurface">
       <TextBlock x:Name="ReportStatus" Margin="16" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
