@@ -1,4 +1,3 @@
-- Explore discovered pages, incoming and outgoing links, redirect chains, and indexing signals. Filter the inventory and export it as CSV.
-- Check whether a phrase appears in initial HTML, visible Chromium text, or the rendered DOM.
-- Find shared titles, descriptions, and duplicate or similar rendered main content. Compare page fields with an earlier scan and filter by what changed.
-- View Search Console clicks, impressions, CTR, and position alongside audited pages when Search Console data is available.
+- Keep the Ctrl+O hint on the Import report button in Windows.
+- Clip embedded reports to their rounded border and restore rounded Windows window corners.
+- Explain Chromium startup failures and show available handshake diagnostics in Technical evidence.
