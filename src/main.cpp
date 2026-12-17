@@ -50,7 +50,8 @@ Options
   --webdriver ADDRESS   Local W3C endpoint, safari=URL or firefox=URL. Repeatable.
   --pagespeed MODE      Opt in to Google PageSpeed (mobile, desktop or both).
   --pagespeed-pages N   Maximum public pages to send (default 3, maximum 20).
-  --crux                Fetch public field metrics using SITE_AUDIT_CRUX_KEY.
+  --explore-pages N     Render up to N extra audited URLs for Site Explorer (1-30).
+ --crux                Fetch public field metrics using SITE_AUDIT_CRUX_KEY.
   --copy-style PATH     Trusted local JSON dictionary exceptions and preferred forms.
   --quality-pages N     Maximum default quality pages (default 3, maximum 20).
   --axe-script PATH     Trusted local axe-core script for --quality.
@@ -154,6 +155,7 @@ Options parse_args(int argc, char** argv) {
                 throw std::runtime_error("--pagespeed requires mobile, desktop or both");
         }
         else if (flag == "--pagespeed-pages") options.pagespeed_pages = integer(take(), 20, flag, 1);
+        else if (flag == "--explore-pages") options.explore_pages = integer(take(), 30, flag);
         else if (flag == "--crux") options.crux = true;
         else if (flag == "--copy-style") options.copy_style = take();
         else if (flag == "--quality-pages") options.quality_pages = integer(take(), 20, flag, 1);
@@ -220,6 +222,7 @@ Options parse_args(int argc, char** argv) {
         else if (!flag.starts_with('-') && options.target.empty()) options.target = flag;
         else throw std::runtime_error("Unexpected argument: " + flag);
     }
+    if (options.explore_pages && options.browser.empty()) throw std::runtime_error("--explore-pages requires --browser");
     if (!options.gsc_file.empty() && !options.gsc_property.empty()) throw std::runtime_error("Choose a Search Console export or a live property");
     if (options.gsc_inspect && options.gsc_property.empty()) throw std::runtime_error("--gsc-inspect requires --gsc-property");
     if (!options.crawl_state.empty() && !options.crawl_limit) throw std::runtime_error("--crawl-state requires --crawl");

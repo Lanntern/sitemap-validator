@@ -181,6 +181,8 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
     };
     std::map<string,std::set<string>> edges;
     size_t edge_count=0;
+    auto& pages = report.diagnostics["crawl_pages"];
+    pages = Value(Json::arrayValue);
     while (!queue.empty() && attempted < options.crawl_limit) {
         std::vector<Url> batch;
         while (!queue.empty() && batch.size() < options.jobs && batch.size() + attempted < options.crawl_limit) {
@@ -194,10 +196,17 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         if (!batch.empty()) options.step("reachability", {}, attempted);
         for (size_t i = 0; i < batch.size(); ++i) {
             const auto& response = responses[i];
-            if (!response.error.empty() || response.status < 200 || response.status >= 300) { uncertain = true; continue; }
-            Value check;
+            auto page = response_evidence(response);
+            page["url"] = batch[i].absolute;
+            if (!response.error.empty() || response.status < 200 || response.status >= 300) {
+                pages.append(std::move(page));
+                uncertain = true;
+                continue;
+            }
             Report scratch;
-            check_indexing(batch[i], response, options, {}, 0, {}, check, scratch);
+            check_indexing(batch[i], response, options, {}, 0, {}, page, scratch);
+            if (pages.size() < 128 && page.isMember("indexing")) capture_source_text(response, page);
+            auto& check = page;
             if (check["indexing"]["html_noindex"].asBool() || check["indexing"]["header_noindex"].asBool()) {
                 excluded.insert(batch[i].absolute);
                 if (auto final = parse_url(response.final_url); final && final->origin == root.origin) excluded.insert(final->absolute);
@@ -213,6 +222,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
                     edges[batch[i].absolute].insert(url->absolute).second) ++edge_count;
                 if (scheduled.insert(raw).second) queue.push_back(*url);
             }
+            pages.append(std::move(page));
         }
         if (attempted > 0 && attempted % 256 < options.jobs) save();
     }
@@ -235,6 +245,14 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
         } else throw std::runtime_error("Crawl manifest expects a URL array or a routes object");
     }
     auto& result = report.diagnostics["discovery"];
+    auto& observed_edges = report.diagnostics["crawl_edges"];
+    observed_edges = Value(Json::arrayValue);
+    result["link_observations_partial"] = !checkpoint.empty() || !queue.empty() || uncertain || edge_count >= 250000;
+    for (const auto& [source, destinations] : edges) {
+        auto& outgoing = observed_edges.append(Value(Json::arrayValue));
+        outgoing.append(source);
+        for (const auto& destination : destinations) outgoing.append(destination);
+    }
     // A resumed crawl lacks earlier edges. Never compare a partial graph as a complete one.
     if (!seed.empty() && checkpoint.empty() && !edges.empty() && edge_count<250000) {
         std::map<string,unsigned> depth{{seed,0}},incoming;
@@ -274,13 +292,15 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
                 if (change<1e-8) break;
             }
         }
-        for (auto& page:report.pages) {
+        auto add_depth=[&](Value& page) {
             const auto address=page["url"].asString();
-            if (!depth.contains(address)) continue;
+            if (!depth.contains(address)) return;
             if (!rank.empty()) page["internal_pagerank"]=rank[ids.at(address)];
             page["link_depth"]=depth.at(address);
             page["linking_pages"]=incoming[address];
-        }
+        };
+        for (auto& page : pages) add_depth(page);
+        for (auto& page : report.pages) add_depth(page);
     }
     result["attempted"] = attempted;
     result["remaining"] = static_cast<Json::UInt64>(queue.size());

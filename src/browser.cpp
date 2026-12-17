@@ -304,7 +304,27 @@ constexpr auto inspection = R"JS((() => {
     .filter(x => x.rel.toLowerCase().split(/\s+/).includes('canonical')).map(x => x.getAttribute('href') ? x.href : '');
   const robots = [...d.querySelectorAll('head meta[name]')]
     .filter(x => ['robots','googlebot'].includes(x.name.toLowerCase())).map(x => x.content);
+  let text = {};
+  if (html && d.body) {
+    const main = d.querySelector('main,[role="main"],article') || d.body;
+    const visible = (main.innerText || '').trim();
+    const body = (d.body.innerText || '').trim();
+    const skipped = 'script,style,template,noscript,svg,canvas';
+    const walker = d.createTreeWalker(main, NodeFilter.SHOW_TEXT, {
+      acceptNode: node => node.parentElement?.closest(skipped) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    });
+    let dom = '', node;
+    while (dom.length < 8192 && (node = walker.nextNode())) dom += node.data.slice(0,8192) + ' ';
+    const head = value => value.slice(0,8192).replace(/[\uD800-\uDBFF]$/u,'');
+    text = {visible:head(visible), body:head(body), dom:head(dom.trim()),
+      scope:main === d.body ? 'body' : 'main content',
+      limited:visible.length > 8192 || body.length > 8192 || dom.length > 8192,
+      words:(visible.match(/\S+/g)||[]).length};
+  }
   return {url: location.href, content_type: d.contentType, html, title: d.title,
+    crawler_text:text,
+    crawler_links:html ? Array.from(new Set(Array.from(d.querySelectorAll('a[href]')).slice(0,512)
+      .map(a=>a.href).filter(h=>h && h.length <= 2048))).slice(0,256) : [],
     canonical, robots, h1: d.querySelectorAll('h1').length, language: d.documentElement?.lang || '',
     description_text: d.querySelector('head meta[name="description" i]')?.content.trim().slice(0,2048)||'',
     description: [...d.querySelectorAll('head meta[name]')].some(x => x.name.toLowerCase() === 'description' && x.content.trim())};
@@ -913,6 +933,13 @@ public:
         if (state.isMember("exceptionDetails") || !state["result"]["value"].isObject())
             throw std::runtime_error("Browser DOM inspection did not return a result");
         auto& metadata = state["result"]["value"];
+        if (options.focused_retest || !document_success || limited) {
+            metadata.removeMember("crawler_text");
+            metadata.removeMember("crawler_links");
+        }
+        const auto& crawler_text = static_cast<const Value&>(metadata)["crawler_text"];
+        if (crawler_text.isMember("words") && !crawler_text["limited"].asBool() && crawler_text["words"].asUInt() >= 20)
+            metadata["main_content_fingerprint"] = body_fingerprint(crawler_text["visible"].asString());
         if (inline_csp && xml) {
             finding("warning", "browser.xml_viewer_csp",
                     "An inline-style CSP violation occurred while displaying XML. Chromium’s built-in XML tree may be affected.");

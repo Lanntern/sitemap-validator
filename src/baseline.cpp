@@ -1,4 +1,5 @@
 #include "audit.hpp"
+#include "page_inventory.hpp"
 
 #include <algorithm>
 #include <deque>
@@ -76,6 +77,7 @@ Value audit_profile(const Options& options) {
     profile["extension_fetches"] = options.extension_fetches;
     profile["crawl_enabled"] = options.crawl_limit > 0;
     profile["crawl_manifest"] = options.crawl_manifest;
+    if (options.explore_pages) profile["explore_pages"] = options.explore_pages;
     profile["gsc_export"] = options.gsc_file;
     profile["gsc_property"] = options.gsc_property;
     profile["gsc_inspection"] = options.gsc_inspect != 0;
@@ -311,6 +313,10 @@ void Report::compare(const Value& previous) {
         }
     }
     const bool can_resolve = comparable && complete && previous["coverage_complete"].asBool();
+    if (comparable) {
+        const auto rows = page_inventory::collect(pages, browsers, inventory, diagnostics, false);
+        baseline["page_changes"] = page_inventory::changes(rows, previous);
+    }
     baseline["comparable_scope"] = comparable;
     baseline["fixed_eligible"] = can_resolve;
     for (const auto* key : {"new", "recurring", "escalated", "fixed", "unverified"})

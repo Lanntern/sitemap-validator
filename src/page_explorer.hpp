@@ -1,0 +1,275 @@
+#pragma once
+
+#include "page_inventory.hpp"
+#include "text_ops.hpp"
+
+#include <ostream>
+
+inline std::set<string> write_page_explorer(std::ostream& out, const Report& report,
+                                            const string& origin, const string& nonce) {
+    auto rows = page_inventory::collect(report.pages, report.browsers, report.inventory, report.diagnostics, true);
+    if (rows.empty()) return {};
+    std::map<string, std::set<string>> links;
+    const auto add = [&](const string& source, const Value& destination) {
+        if (!destination.isString() || source.empty()) return;
+        auto target = parse_url(destination.asString());
+        if (target && target->origin == origin && target->absolute != source) links[source].insert(target->absolute);
+    };
+    for (const auto& entry : report.diagnostics["crawl_edges"]) {
+        if (!entry.isArray() || entry.empty() || !entry[0].isString()) continue;
+        const auto source = entry[0].asString();
+        for (Json::ArrayIndex i = 1; i < entry.size(); ++i) add(source, entry[i]);
+    }
+    for (const auto& page : report.pages)
+        for (const auto& value : page["outlinks"]) add(page["url"].asString(), value);
+    for (const auto& page : report.browsers)
+        for (const auto& value : page["crawler_links"]) add(page["url"].asString(), value);
+    for (const auto& [source, destinations] : links) {
+        auto& outgoing = rows[source]["outlinks"];
+        for (const auto& destination : destinations) {
+            outgoing.append(destination);
+            rows[destination]["inlinks"].append(source);
+        }
+    }
+
+    Value model(Json::arrayValue);
+    std::set<string> urls;
+    const auto& changes = report.baseline["page_changes"];
+    for (auto& [url,row] : rows) {
+        urls.insert(url);
+        if (changes.isObject() && changes.isMember(url)) row["changes"] = changes[url];
+        auto& item = model.append(Value(Json::arrayValue));
+        item.append(url);
+        item.append(std::move(row));
+    }
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "";
+    writer["emitUTF8"] = true;
+    out << R"HTML(<section id=site-explorer>
+<h2>Site Explorer</h2>
+<p>Find pages and trace observed links. Unobserved values appear as dashes.</p>
+<div class=page-controls>
+<label>Search <input type=search id=page-query placeholder="URL, title or description"></label>
+<label>Show <select id=page-filter><option value=all>All pages</option><option value=errors>HTTP and fetch errors</option>
+<option value=changed>Changed fields</option><option value=rendered>Rendered text</option><option value=listed>In sitemap</option></select></label>
+<label>Sort <select id=page-sort><option value=url>URL</option><option value=clicks>Organic clicks</option>
+<option value=impressions>Impressions</option><option value=inlinks>Inlinks</option><option value=depth>Crawl depth</option></select></label>
+<button type=button id=page-export>Export filtered CSV</button>
+</div>
+<p role=status id=page-count></p>
+<div class=table-scroll><table><thead><tr><th scope=col>Page</th><th scope=col>HTTP</th><th scope=col>Noindex</th>
+<th scope=col>Sitemap</th><th scope=col>Depth</th><th scope=col>Inlinks</th><th scope=col>Clicks</th>
+<th scope=col>Impressions</th></tr></thead><tbody id=page-rows></tbody></table></div>
+<div class=page-controls><button type=button id=page-prev>Previous</button><button type=button id=page-next>Next</button></div>
+<dialog id=page-detail aria-labelledby=page-heading>
+<button type=button id=page-close>Close</button><h3 id=page-heading></h3>
+<dl id=page-fields></dl><div id=page-sections></div>
+</dialog><textarea id=page-model hidden readonly aria-label="Page inventory">)HTML"
+        << text_ops::escape_html(Json::writeString(writer, model))
+        << R"HTML(</textarea>)HTML";
+    const auto& date = report.diagnostics["search_console"]["analytics"];
+    if (date["start_date"].isString() && date["end_date"].isString())
+        out << "<p>Search Console dates " << text_ops::escape_html(date["start_date"].asString()) << " to "
+            << text_ops::escape_html(date["end_date"].asString()) << "</p>";
+    out << R"HTML(</section><script nonce=")HTML" << nonce << R"HTML(">
+(() => {
+    const byId = id => document.getElementById(id);
+    const model = byId('page-model');
+    const pages = JSON.parse(model.value);
+    model.remove();
+    const byUrl = new Map(pages);
+    const query = byId('page-query'), filter = byId('page-filter'), sort = byId('page-sort');
+    const dialog = byId('page-detail'), title = byId('page-heading'), fields = byId('page-fields');
+    const sections = byId('page-sections'), list = byId('page-rows'), count = byId('page-count');
+    const prev = byId('page-prev'), next = byId('page-next');
+    const size = 40;
+    let offset = 0, selection = [], opener;
+    const make = (tag, value) => {
+        const node = document.createElement(tag);
+        if (value !== undefined) node.textContent = value;
+        return node;
+    };
+    const number = value => value == null ? '—' : value;
+    const label = value => value == null ? '—' : Array.isArray(value) ? value.join(', ') || 'None' :
+        typeof value === 'boolean' ? value ? 'Yes' : 'No' : value === '' ? 'Empty' : value;
+    const names = {status:'HTTP',noindex:'Noindex directive',canonical:'Canonical',title:'Title',
+        description:'Meta description',link_depth:'Crawl depth',rendered_title:'Rendered title',
+        rendered_description:'Rendered description',rendered_canonical:'Rendered canonical',
+        headings:'H1 count',inlink_count:'Crawl inlinks',outlink_count:'Crawl outlinks',word_count:'Rendered word count',main_content_fingerprint:'Main content'};
+    function field(name,value) {
+        if (value == null) return;
+        fields.append(make('dt',name),make('dd',label(value)));
+    }
+    function disclosure(name) {
+        const detail = make('details');
+        detail.append(make('summary',name));
+        sections.append(detail);
+        return detail;
+    }
+    function inspectButton(url, caption) {
+        const button = make('button',caption || url);
+        button.type = 'button';
+        button.dataset.exploreUrl = url;
+        return button;
+    }
+    function links(name, urls) {
+        if (!urls?.length) return;
+        const panel = disclosure(name + ' (' + urls.length + ')');
+        panel.addEventListener('toggle', () => {
+            if (!panel.open || panel.dataset.loaded) return;
+            panel.dataset.loaded = 'true';
+            let index = 0;
+            const list = make('ul'), more = make('button','Show more');
+            const batch = () => {
+                for (const url of urls.slice(index, index + 100)) {
+                    const item = make('li');
+                    item.append(byUrl.has(url) ? inspectButton(url) : make('span',url));
+                    list.append(item);
+                }
+                index += 100;
+                more.hidden = index >= urls.length;
+                if (more.hidden && document.activeElement === more) panel.firstElementChild.focus();
+            };
+            more.type = 'button';
+            more.addEventListener('click',batch);
+            panel.append(list,more);
+            batch();
+        });
+    }
+    function crawlerText(row) {
+        const panel = disclosure('Crawler text');
+        panel.open = true;
+        panel.append(make('p','Initial HTML is parsed without scripts. Rendered text comes from local Chromium without clicking or scrolling. Google’s indexed copy may differ.'));
+        const input = make('input'), label = make('label','Check a phrase ');
+        input.type = 'search';
+        label.append(input);
+        const result = make('p');
+        result.setAttribute('role','status');
+        const samples = [
+            ['Initial HTML text',row.source_text,row.source_text_limited],
+            ['Rendered visible text',row.rendered_text?.body,row.rendered_text?.limited],
+            ['Rendered main text',row.rendered_text?.visible,row.rendered_text?.limited],
+            ['Rendered DOM text',row.rendered_text?.dom,row.rendered_text?.limited]
+        ];
+        const normalize = value => value.normalize('NFKC').replace(/\s+/g,' ').trim().toLowerCase();
+        input.addEventListener('input', () => {
+            const phrase = normalize(input.value);
+            result.textContent = phrase ? samples.map(([name,value,limited]) =>
+                name + ' — ' + (value == null ? 'Not captured' : normalize(value).includes(phrase) ?
+                    'Found' : limited ? 'Not found in captured text' : 'Not found')).join(' · ') : '';
+        });
+        panel.append(label,result);
+        for (const [name,value,limited] of samples) {
+            if (value == null) continue;
+            const sample = make('details'), summary = make('summary',name + (limited ? ' (sample)' : ''));
+            sample.open = name === 'Rendered visible text' || !row.rendered_text && name === 'Initial HTML text';
+            const pre = make('pre',value || 'No text captured');
+            sample.append(summary,pre);
+            panel.append(sample);
+        }
+        if (!samples.some(([,value]) => value != null)) panel.append(make('p','No text captured. Scan this URL with browser checks enabled.'));
+    }
+    function open(url, trigger) {
+        const row = byUrl.get(url);
+        if (!row) return;
+        if (!dialog.open) opener = trigger;
+        title.textContent = url;
+        fields.replaceChildren();
+        sections.replaceChildren();
+        for (const key of Object.keys(names)) if (key !== 'main_content_fingerprint') field(names[key],row[key]);
+        if (row.final_url !== url) field('Final URL',row.final_url);
+        field('Google index verdict',row.google_index);
+        field('Organic clicks',row.traffic?.clicks);
+        field('Impressions',row.traffic?.impressions);
+        if (row.traffic?.ctr != null) field('CTR',(row.traffic.ctr*100).toFixed(2) + '%');
+        field('Average position',row.traffic?.position?.toFixed(1));
+        if (row.redirects?.length) {
+            const panel = disclosure('Redirect chain'), list = make('ol');
+            row.redirects.forEach((hop,i) => list.append(make('li',[row.redirect_statuses?.[i],hop].filter(Boolean).join(' '))));
+            panel.append(list);
+        }
+        if (row.changes) {
+            const panel = disclosure('Changes'), list = make('dl');
+            panel.open = true;
+            for (const [key,change] of Object.entries(row.changes)) list.append(make('dt',names[key] || key),
+                make('dd',change.changed ? 'Changed' : label(change.before) + ' → ' + label(change.after)));
+            panel.append(list);
+        }
+        links('Inlinks',row.inlinks);
+        links('Outlinks',row.outlinks);
+        crawlerText(row);
+        if (!dialog.open) dialog.showModal();
+        byId('page-close').focus();
+    }
+    byId('page-close').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('close', () => opener?.focus());
+    document.addEventListener('click',event => {
+        const button = event.target.closest('button[data-explore-url]');
+        if (button) open(button.dataset.exploreUrl,button);
+    });
+    function update() {
+        const term = query.value.toLowerCase().trim();
+        const matches = row => {
+            switch(filter.value) {
+                case 'errors': return row.status === 0 || row.status >= 400;
+                case 'changed': return Boolean(row.changes);
+                case 'rendered': return Boolean(row.rendered_text);
+                case 'listed': return row.sitemap === true;
+                default: return true;
+            }
+        };
+        selection = pages.filter(([url,row]) => matches(row) && (!term ||
+            [url,row.title,row.description,row.rendered_title,row.rendered_description]
+                .some(value => value?.toLowerCase().includes(term))));
+        const metric = row => sort.value === 'depth' ? row.link_depth : sort.value === 'inlinks' ? row.inlinks?.length :
+            row.traffic?.[sort.value];
+        if (sort.value !== 'url') selection.sort((a,b) => sort.value === 'depth' ?
+            (metric(a[1]) ?? Infinity) - (metric(b[1]) ?? Infinity) : (metric(b[1]) ?? -1) - (metric(a[1]) ?? -1));
+        paint();
+    }
+    function paint() {
+        const rows = document.createDocumentFragment();
+        for (const [url,row] of selection.slice(offset,offset+size)) {
+            const tr = make('tr'), cell = make('td');
+            cell.append(inspectButton(url));
+            tr.append(cell);
+            for (const value of [row.status,row.noindex == null ? null : label(row.noindex),row.sitemap ? 'Yes' : null,
+                row.link_depth,row.inlinks?.length,row.traffic?.clicks,row.traffic?.impressions]) tr.append(make('td',number(value)));
+            rows.append(tr);
+        }
+        list.replaceChildren(rows);
+        count.textContent = selection.length ? (offset+1) + '–' + Math.min(offset+size,selection.length) + ' of ' + selection.length + ' pages' : 'No matching pages';
+        prev.disabled = offset === 0;
+        next.disabled = offset+size >= selection.length;
+        byId('page-export').disabled = selection.length === 0;
+    }
+    for (const control of [filter,sort]) control.addEventListener('change',() => { offset=0;update(); });
+    let pending;
+    query.addEventListener('input', () => {
+        clearTimeout(pending);
+        pending = setTimeout(() => { offset=0;update(); },120);
+    });
+    prev.addEventListener('click',() => { offset-=size;paint(); });
+    next.addEventListener('click',() => { offset+=size;paint(); });
+    byId('page-export').addEventListener('click',() => {
+        const csvField = value => {
+            let text = value == null ? '' : String(value);
+            if (/^\s*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text;
+            return '"' + text.replaceAll('"','""') + '"';
+        };
+        const csv = [['URL','HTTP','Title','Description','Canonical','Noindex','Sitemap','Depth','Inlinks','Clicks','Impressions','CTR','Position']];
+        for (const [url,row] of selection) csv.push([url,row.status,row.rendered_title??row.title,row.rendered_description??row.description,
+            row.canonical?.join(' '),row.noindex,row.sitemap,row.link_depth,row.inlinks?.length,row.traffic?.clicks,
+            row.traffic?.impressions,row.traffic?.ctr,row.traffic?.position]);
+        const link = make('a');
+        link.download = 'site-explorer.csv';
+        link.href = URL.createObjectURL(new Blob([csv.map(row=>row.map(csvField).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+        document.body.append(link);
+        link.click();
+        setTimeout(() => { URL.revokeObjectURL(link.href);link.remove(); },5000);
+    });
+    update();
+})();
+</script>)HTML";
+    return urls;
+}

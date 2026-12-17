@@ -2,6 +2,7 @@ import base64
 import binascii
 import gzip
 import hashlib
+import html
 import json
 import os
 import re
@@ -146,6 +147,12 @@ A brief introduction.
             body = '<html><body><a href="/reachable?q=1&amp;x=2">Doc</a><script>window.fake = "<a href=/fake>";</script></body></html>'
         elif self.path.startswith("/site-audit-missing-497da971") or self.path in {"/missing-shell", "/landing.md"}:
             body = "<html><title>Common fallback</title></html>"
+        elif self.path == "/reachable?q=1&x=2":
+            body = """<html><head><title>Crawler fixture</title></head><body><main>
+<p>Initial Skill</p><p hidden>Hidden Skill</p><span id="dynamic"></span><span class="generated"></span>
+<style>.generated::before { content: 'CSS-only Skill'; }</style>
+<script>document.getElementById('dynamic').textContent = 'Rendered Skill';</script>
+</main></body></html>"""
         elif self.path == "/migrate-old":
             status = 308
             extra["Location"] = "/reachable?q=1&x=2"
@@ -795,6 +802,47 @@ class AuditTest(unittest.TestCase):
             self.assertIn("discovery.listed_unreached", csv.read_text())
             self.assertEqual(3, len(report["sitemap_inventory"]))
             self.assertTrue(report["diagnostics"]["fetch_probes"])
+
+    @unittest.skipUnless(os.environ.get("SITE_AUDIT_CHROME"), "Set SITE_AUDIT_CHROME for rendered crawler text")
+    def test_explorer_crawler_text_distinguishes_dom_visibility(self):
+        route = "/reachable?q=1&x=2"
+        report = self.audit("--browser", os.environ["SITE_AUDIT_CHROME"], "--browser-url", route,
+                            "--fail-on", "never", target="/discovery.xml")
+        page = next(item for item in report["browser_pages"] if item["url"] == self.base + route)
+        text = page["crawler_text"]
+        self.assertIn("Rendered Skill", text["visible"])
+        self.assertIn("Initial Skill", text["visible"])
+        self.assertNotIn("Hidden Skill", text["visible"])
+        self.assertNotIn("CSS-only Skill", text["dom"])
+        self.assertIn("Hidden Skill", text["dom"])
+
+    def test_site_explorer_links_traffic_and_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            gsc = directory / "gsc.json"
+            target = self.base + "/reachable?q=1&x=2"
+            gsc.write_text(json.dumps({
+                "property": self.base + "/",
+                "search_analytics": {"start_date": "2026-11-01", "end_date": "2026-11-28",
+                                     "rows": [{"keys": [target], "clicks": 17, "impressions": 70},
+                                              {"keys": ["https://other.invalid/"], "clicks": 1000}]},
+            }))
+            baseline = directory / "baseline.json"
+            output = directory / "report.html"
+            args = ("--only", "sitemap", "--crawl", "10", "--gsc-export", str(gsc), "--fail-on", "never")
+            first = self.audit(*args, target="/discovery.xml")
+            for page in first["diagnostics"]["crawl_pages"]:
+                if page["url"] == target:
+                    page["indexing"]["title"] = "Old fixture title"
+            baseline.write_text(json.dumps(first))
+            second = self.audit(*args, "--baseline", str(baseline), "--html", str(output), target="/discovery.xml")
+            self.assertEqual(17, second["diagnostics"]["search_analytics_pages"][target]["clicks"])
+            self.assertNotIn("https://other.invalid/", second["diagnostics"]["search_analytics_pages"])
+            model = re.search(r'<textarea id=page-model[^>]*>(.*?)</textarea>', output.read_text(encoding="utf-8"), re.S)
+            rows = dict(json.loads(html.unescape(model[1])))
+            self.assertIn(self.base + "/", rows[target]["inlinks"])
+            self.assertEqual(17, rows[target]["traffic"]["clicks"])
+            self.assertEqual("Old fixture title", rows[target]["changes"]["title"]["before"])
 
     def test_crawl_checkpoint_resumes_without_restarting(self):
         with tempfile.TemporaryDirectory() as tmp:

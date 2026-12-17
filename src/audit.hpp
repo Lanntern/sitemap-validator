@@ -70,7 +70,7 @@ struct Options {
     std::vector<string> sitemaps, browser_urls, allow_origins, llms_urls, robots_probes, bots;
     bool check_retired = false, test_journeys = false, experiments = false, sitemap_only = false, quality = false, deep = false, crux = false, delivery = false;
     bool focused_retest = false;
-    unsigned browser_jobs = 1;
+    unsigned browser_jobs = 1, explore_pages = 0;
     unsigned quality_pages = 3, repeat = 3, pagespeed_pages = 3;
     string pagespeed, deployment;
     string axe_script, typo_dictionary, date_format, copy_style;
@@ -153,6 +153,7 @@ Value document_setup_head(const Response& response);
 void audit_site_setup(const Options& options, const Url& url, const std::set<string>& origins,
                       const Response* existing, Report& report);
 std::vector<string> document_links(const Response& response);
+void capture_source_text(const Response& response, Value& page);
 bool html_response(const Response& response);
 string classify_payload(const Response& response);
 void reconcile_search_evidence(const Options& options, const Url& root, Report& report);
