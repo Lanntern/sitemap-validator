@@ -146,8 +146,8 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         const input = make('input'), label = make('label','Check a phrase ');
         input.type = 'search';
         label.append(input);
-        const result = make('p');
-        result.setAttribute('role','status');
+        const result = make('ul');
+        result.setAttribute('aria-live','polite');
         const samples = [
             ['Initial HTML text',row.source_text,row.source_text_limited],
             ['Rendered visible text',row.rendered_text?.body,row.rendered_text?.limited],
@@ -157,9 +157,13 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         const normalize = value => value.normalize('NFKC').replace(/\s+/g,' ').trim().toLowerCase();
         input.addEventListener('input', () => {
             const phrase = normalize(input.value);
-            result.textContent = phrase ? samples.map(([name,value,limited]) =>
-                name + ' — ' + (value == null ? 'Not captured' : normalize(value).includes(phrase) ?
-                    'Found' : limited ? 'Not found in captured text' : 'Not found')).join(' · ') : '';
+            result.replaceChildren();
+            if (!phrase) return;
+            for (const [name,value,limited] of samples) {
+                const state = value == null ? 'Not captured' : normalize(value).includes(phrase) ?
+                    'Found' : limited ? 'Not found in captured text' : 'Not found';
+                result.append(make('li',name + ' — ' + state));
+            }
         });
         panel.append(label,result);
         for (const [name,value,limited] of samples) {

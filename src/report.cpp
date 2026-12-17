@@ -2652,7 +2652,7 @@ window.addEventListener('hashchange', () => {
     }
     reveal();return;
   }
-  if (/^#(experiments|[a-z]+-score-\d+|page-\d+|pages|downloads|controls|overview|lab|setup|comparison|all-findings)$/.test(location.hash)) return;
+  if (/^#(experiments|[a-z]+-score-\d+|page-\d+|pages|site-explorer|downloads|controls|overview|lab|setup|comparison|all-findings)$/.test(location.hash)) return;
   restore(); filter(false); reveal();
 });
 pages?.addEventListener('change', () => filter());
