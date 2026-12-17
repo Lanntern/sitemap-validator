@@ -1012,13 +1012,13 @@ thead button{padding:0;background:transparent;color:inherit;border:none;text-ali
         return std::ranges::any_of(report.findings, [&](const auto& issue) { return issue.code == code; });
     };
     const bool browser_failed = has_issue("browser.unavailable") || has_issue("browser.scan_failed");
-    if (report.pages.size()) out << " · " << report.pages.size() << " HTTP-tested";
-    else if (report.profile.isObject() && !report.page_limit) out << " · HTTP checks skipped";
-    else out << " · No HTTP results";
-    if (report.browsers.size()) out << " · " << report.browsers.size() << " browser-tested";
-    if (browser_failed) out << " · Browser checks " << (report.browsers.size() ? "partly failed" : "failed");
+    if (report.pages.size()) out << "; " << report.pages.size() << " HTTP-tested";
+    else if (report.profile.isObject() && !report.page_limit) out << "; HTTP checks skipped";
+    else out << "; No HTTP results";
+    if (report.browsers.size()) out << "; " << report.browsers.size() << " browser-tested";
+    if (browser_failed) out << "; Browser checks " << (report.browsers.size() ? "partly failed" : "failed");
     else if (report.browsers.empty()) out << (report.profile.get("browser", false).asBool()
-        ? " · No browser results" : " · Browser checks not run");
+        ? "; No browser results" : "; Browser checks not run");
     out << "</p>";
     if (!report.complete || has_issue("audit.page_budget") || has_issue("audit.changed_only")) {
         out << "<p class=muted>";
