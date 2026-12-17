@@ -89,57 +89,82 @@ Value audit_profile(const Options& options) {
 }
 
 namespace {
-int severity(const string& value) {
+int severity(std::string_view value) {
     if (value == "error") return 3;
     if (value == "warning") return 2;
     if (value == "info" || value == "near_miss") return 1;
     return 0;
 }
 
-using Identity = std::tuple<string, string, string, string>;
-Identity identity(const Value& value) {
-    const auto& evidence = value["evidence"];
+std::string_view view(const Value& value) {
+    const char* begin=nullptr;
+    const char* end=nullptr;
+    return value.getString(&begin,&end)?std::string_view(begin,static_cast<size_t>(end-begin)):std::string_view{};
+}
+
+using Identity = std::tuple<std::string_view,std::string_view,std::string_view,string>;
+Identity identity(std::string_view code,std::string_view url,std::string_view sitemap,
+                  std::string_view message,const Value& evidence) {
     string variant;
-    const auto code = value["code"].asString();
-    if ((code.starts_with("browser.console_") || code == "browser.exception") && value["message"].isString()) {
-        auto message = value["message"].asString();
-        variant = message.substr(0, message.find('\n'));
-    }
+    if (code.starts_with("browser.console_") || code == "browser.exception")
+        variant=message.substr(0,message.find('\n'));
     if (evidence.isObject()) {
         for (const auto* key : {"agent", "alternate_url", "hreflang", "resource_url", "source_url", "selector", "scenario", "destination", "anchor", "preferred", "metric"}) {
             if (evidence[key].isString()) {
-                const auto part = evidence[key].asString();
-                variant += "\n" + string(key) + "=" + std::to_string(part.size()) + ":" + part;
+                const auto part=view(evidence[key]);
+                variant+='\n';
+                variant+=key;
+                variant+='=';
+                variant+=std::to_string(part.size());
+                variant+=':';
+                variant+=part;
             }
         }
     }
-    return {value["code"].asString(), value["url"].asString(), value["sitemap"].asString(), variant};
+    return {code,url,sitemap,std::move(variant)};
 }
 
 struct Occurrence {
-    const Value* finding;
     size_t index;
     int severity;
 };
 using Groups = std::map<Identity, std::vector<Occurrence>>;
 
+void order_groups(Groups& groups) {
+    for (auto& [key, list] : groups) {
+        if (list.size()<2) continue;
+        std::stable_sort(list.begin(),list.end(),[](const auto& a,const auto& b) { return a.severity>b.severity; });
+        if (is_asset_cache_finding(std::get<0>(key))) list.resize(1);
+    }
+}
+
 Groups group(const Value& findings) {
     Groups result;
-    for (Json::ArrayIndex index = 0; index < findings.size(); ++index) {
-        const auto& finding = findings[index];
+    for (Json::ArrayIndex index=0; index<findings.size(); ++index) {
+        const auto& finding=findings[index];
         if (!finding.isObject() || !finding["code"].isString() || !finding["url"].isString() ||
-            !finding["severity"].isString() || !severity(finding["severity"].asString()) ||
+            !finding["severity"].isString() || !severity(view(finding["severity"])) ||
             (finding.isMember("sitemap") && !finding["sitemap"].isString()))
             throw std::runtime_error("Baseline contains an invalid finding");
-        result[identity(finding)].push_back({&finding, index, severity(finding["severity"].asString())});
+        result[identity(view(finding["code"]),view(finding["url"]),view(finding["sitemap"]),
+                        view(finding["message"]),finding["evidence"])].push_back({index,severity(view(finding["severity"]))});
     }
-    for (auto& [key, list] : result) {
-        if (list.size() < 2) continue;
-        std::stable_sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.severity > b.severity; });
-        if (list.size() > 1 && is_asset_cache_finding((*list.front().finding)["code"].asString())) list.resize(1);
-    }
+    order_groups(result);
     return result;
 }
+
+Groups group(const std::vector<Finding>& findings) {
+    Groups result;
+    for (size_t index=0;index<findings.size();++index) {
+        const auto& finding=findings[index];
+        const auto rank=severity(finding.severity);
+        if (!rank) throw std::runtime_error("Baseline contains an invalid finding");
+        result[identity(finding.code,finding.url,finding.sitemap,finding.message,finding.evidence)].push_back({index,rank});
+    }
+    order_groups(result);
+    return result;
+}
+
 }
 
 void Report::compare(const Value& previous) {
@@ -341,7 +366,13 @@ void Report::compare(const Value& previous) {
     }
     const auto fingerprint=[](const Identity& key){
         const auto& [code,url,map,variant]=key;
-        return body_fingerprint(code+'\0'+url+'\0'+map+'\0'+variant);
+        string text;
+        text.reserve(code.size()+url.size()+map.size()+variant.size()+3);
+        text.append(code).push_back('\0');
+        text.append(url).push_back('\0');
+        text.append(map).push_back('\0');
+        text.append(variant);
+        return body_fingerprint(text);
     };
     auto old = group(previous["findings"]);
     if (comparable) for (const auto& entry:old) {
@@ -350,9 +381,7 @@ void Report::compare(const Value& previous) {
         if (!history.isMember(id)) history[id]["first"]=run-1;
         history[id]["last"]=run-1;
     }
-    Value values(Json::arrayValue);
-    for (const auto& finding : findings) values.append(finding.json());
-    auto current = group(values);
+    const auto current=group(findings);
     for (const auto& [key, list] : current) {
         auto matched = old.find(key);
         const auto id=fingerprint(key);
@@ -373,9 +402,12 @@ void Report::compare(const Value& previous) {
                 state = item.severity > matched->second[i].severity ? "escalated" : "recurring";
             baseline["current_status"][static_cast<Json::ArrayIndex>(item.index)] = state;
             Value reference;
-            for (const auto* key : {"code", "url", "severity", "sitemap", "line"}) {
-                if (item.finding->isMember(key)) reference[key] = (*item.finding)[key];
-            }
+            const auto& finding=findings[item.index];
+            reference["code"]=finding.code;
+            reference["url"]=finding.url;
+            reference["severity"]=finding.severity;
+            if (!finding.sitemap.empty()) reference["sitemap"]=finding.sitemap;
+            if (finding.line) reference["line"]=finding.line;
             baseline[state].append(reference);
         }
     }
@@ -398,7 +430,7 @@ void Report::compare(const Value& previous) {
         auto found = current.find(key);
         size_t matched = found == current.end() ? 0 : found->second.size();
         for (size_t i = matched; i < list.size(); ++i) {
-            const auto& item = *list[i].finding;
+            const auto& item=previous["findings"][static_cast<Json::ArrayIndex>(list[i].index)];
             auto code = item["code"].asString();
             auto url = item["url"].asString();
             auto sitemap = item["sitemap"].asString();

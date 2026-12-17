@@ -183,6 +183,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
     size_t edge_count=0;
     auto& pages = report.diagnostics["crawl_pages"];
     pages = Value(Json::arrayValue);
+    FetchSession http;
     while (!queue.empty() && attempted < options.crawl_limit) {
         std::vector<Url> batch;
         while (!queue.empty() && batch.size() < options.jobs && batch.size() + attempted < options.crawl_limit) {
@@ -191,7 +192,7 @@ void audit_reachability(const Options& options, const Url& root, const std::set<
             if (blocking_rule(rules, route_key(url))) { uncertain = true; continue; }
             batch.push_back(std::move(url));
         }
-        auto responses = fetch_batch(batch, origins, options.timeout, 256 * 1024, options.jobs, true);
+        auto responses = http.batch(batch, origins, options.timeout, 256 * 1024, options.jobs, true);
         attempted += static_cast<unsigned>(batch.size());
         if (!batch.empty()) options.step("reachability", {}, attempted);
         for (size_t i = 0; i < batch.size(); ++i) {

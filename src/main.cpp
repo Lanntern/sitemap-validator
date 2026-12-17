@@ -448,12 +448,8 @@ int run_cli(int argc, char** argv) {
                 return 0;
             }
             if (argc==5 && std::string_view(argv[2])=="restore") {
-                const auto contents=archive::restore_bytes(utf8_path(argv[3]));
                 publish_file(utf8_path(argv[4]),[&](const auto& path) {
-                    std::ofstream output(path,std::ios::binary);
-                    output.exceptions(std::ios::failbit|std::ios::badbit);
-                    output.write(contents.data(),static_cast<std::streamsize>(contents.size()));
-                    output.close();
+                    archive::restore_file(utf8_path(argv[3]),path);
                 });
                 return 0;
             }
@@ -541,20 +537,20 @@ int run_cli(int argc, char** argv) {
         options.step("writing");
         if (options.check_retired) check_retired_assets(options,previous,report);
         if (!options.baseline_path.empty()) report.compare(previous);
+        // Comparison has retained only the data required by subsequent exports.
+        previous = Value();
         if (!options.html_path.empty()) publish_file(utf8_path(options.html_path), [&](const auto& file) { write_html(file, report); });
         if (!options.agent_path.empty()) publish_file(utf8_path(options.agent_path), [&](const auto& file) { write_agent_findings(file, report); });
         if (!options.csv_path.empty()) publish_file(utf8_path(options.csv_path), [&](const auto& file) { write_csv(file, report, options.only_rule); });
         if (!options.json_path.empty()) {
-            Json::StreamWriterBuilder writer;
-            writer["indentation"] = "  ";
-            auto data = Json::writeString(writer, report.json());
             if (options.json_path == "-") {
-                std::cout << data << '\n' << std::flush;
+                stream_report_json(std::cout, report);
+                std::cout.flush();
             } else {
                 publish_file(utf8_path(options.json_path), [&](const auto& file) {
-                    std::ofstream output(file);
+                    std::ofstream output(file, std::ios::binary);
                     output.exceptions(std::ios::failbit | std::ios::badbit);
-                    output << data << '\n';
+                    stream_report_json(output, report);
                     output.close();
                 });
             }

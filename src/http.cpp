@@ -104,7 +104,7 @@ Response fetch_with_handle(const CurlHandle& handle, const Url& url, const std::
     configure_system_trust(handle.get());
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
 
-    auto entry = origins.contains(url.origin) ? read_cache(url, limit, cache) : CachedResponse{};
+    auto entry = origins.contains(url.origin) && !validate ? read_cache(url, limit, cache) : CachedResponse{};
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> validators(nullptr, curl_slist_free_all);
     const Response* stored = validate ? validate : entry.stored ? &*entry.stored : nullptr;
     if (stored) {
@@ -170,14 +170,25 @@ Response fetch_with_handle(const CurlHandle& handle, const Url& url, const std::
             return response;
         }
         if (response.status == 304 && response.redirects.empty() && validators && entry.stored && !validate) {
+            if (!entry.load_body()) {
+                // A missing or corrupt cached payload cannot stand in for HTTP 200.
+                // Retry unconditionally, once, within the original time limit.
+                validators.reset();
+                visited.erase(next.absolute);
+                continue;
+            }
+            const auto total_ms = response.total_ms;
             const bool headers_changed = update_cached_headers(*entry.stored, response);
             auto peer_ip = std::move(response.peer_ip);
             response = std::move(*entry.stored);
             response.peer_ip = std::move(peer_ip);
             response.revalidated = true;
+            response.total_ms = total_ms;
             if (headers_changed) save_cache(url, limit, entry, response);
             return response;
         }
+        // On Windows an open stream can prevent replacing the cache file.
+        if (entry.input.is_open()) entry.input.close();
         auto redirect = response.header("location");
         if ((response.status != 301 && response.status != 302 && response.status != 303 &&
              response.status != 307 && response.status != 308) || redirect.empty()) {
@@ -266,38 +277,60 @@ Value response_evidence(const Response& response) {
 }
 
 
-std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
-                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache,
-                                  const std::function<void(size_t)>& progress) {
+struct FetchSession::State {
+    std::vector<CurlHandle> handles;
+};
+
+FetchSession::FetchSession() : state_(std::make_unique<State>()) {}
+FetchSession::~FetchSession() = default;
+
+std::vector<Response> FetchSession::batch(const std::vector<Url>& urls, const std::set<string>& origins,
+                                           unsigned timeout, size_t limit, unsigned jobs, bool retain_body,
+                                           const HttpCache& cache, const std::function<void(size_t)>& progress) {
     std::vector<Response> results(urls.size());
-    std::atomic_size_t position{0};
+    const auto workers_count = std::min<size_t>(jobs, urls.size());
+    auto& handles = state_->handles;
+    while (handles.size() < workers_count) handles.emplace_back(curl_easy_init(), curl_easy_cleanup);
+    std::atomic_size_t position{workers_count};
     std::mutex progress_lock;
     size_t completed = 0;
-    {
+    auto worker = [&](size_t i) {
+        const auto& handle = handles[i];
+        // Reserve one URL per handle before threads start, so a quickly
+        // scheduled worker cannot take another handle's first request.
+        for (size_t index = i; index < urls.size(); index = position++) {
+            try {
+                results[index] = fetch_with_handle(handle, urls[index], origins, timeout, limit, cache, 0, {}, nullptr);
+                if (!retain_body) string().swap(results[index].body);
+            } catch (const std::exception& error) {
+                results[index].error = error.what();
+            }
+            if (progress) {
+                std::lock_guard lock(progress_lock);
+                progress(++completed);
+            }
+        }
+    };
+    if (workers_count == 1) {
+        // A narrow crawl frontier is frequently just one page. Run it on
+        // the calling thread instead of creating and joining a new thread.
+        worker(0);
+    } else {
         std::vector<std::thread> workers;
+        workers.reserve(workers_count);
         struct JoinWorkers {
             std::vector<std::thread>& workers;
             ~JoinWorkers() {
                 for (auto& worker : workers) worker.join();
             }
         } join{workers};
-        for (size_t i = 0; i < std::min<size_t>(jobs, urls.size()); ++i) {
-            workers.emplace_back([&] {
-                const CurlHandle handle(curl_easy_init(), curl_easy_cleanup);
-                for (size_t index = position++; index < urls.size(); index = position++) {
-                    try {
-                        results[index] = fetch_with_handle(handle, urls[index], origins, timeout, limit, cache, 0, {}, nullptr);
-                        if (!retain_body) string().swap(results[index].body);
-                    } catch (const std::exception& error) {
-                        results[index].error = error.what();
-                    }
-                    if (progress) {
-                        std::lock_guard lock(progress_lock);
-                        progress(++completed);
-                    }
-                }
-            });
-        }
+        for (size_t i = 0; i < workers_count; ++i) workers.emplace_back(worker, i);
     }
     return results;
+}
+
+std::vector<Response> fetch_batch(const std::vector<Url>& urls, const std::set<string>& origins,
+                                  unsigned timeout, size_t limit, unsigned jobs, bool retain_body, const HttpCache& cache,
+                                  const std::function<void(size_t)>& progress) {
+    return FetchSession().batch(urls, origins, timeout, limit, jobs, retain_body, cache, progress);
 }

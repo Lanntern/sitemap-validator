@@ -4,47 +4,121 @@
 #include "text_ops.hpp"
 
 #include <ostream>
+#include <streambuf>
+#include <unordered_map>
 
 inline std::set<string> write_page_explorer(std::ostream& out, const Report& report,
-                                            const string& origin, const string& nonce) {
+                                            const string& origin, const string& nonce, bool show_browser) {
     auto rows = page_inventory::collect(report.pages, report.browsers, report.inventory, report.diagnostics, true);
+    if (rows.empty() && !show_browser) return {};
+    out << "<section id=pages-overview><h2>Pages</h2>";
     if (rows.empty()) return {};
-    std::map<string, std::set<string>> links;
-    const auto add = [&](const string& source, const Value& destination) {
-        if (!destination.isString() || source.empty()) return;
-        auto target = parse_url(destination.asString());
-        if (target && target->origin == origin && target->absolute != source) links[source].insert(target->absolute);
+    // Map keys are stable, so the graph shares canonical URL storage
+    // with the inventory even before converting it to row indices.
+    std::map<std::string_view, std::set<std::string_view>> links;
+    struct Destination {
+        std::string canonical;
+        const std::string* key = nullptr;
+    };
+    // A site-wide navigation menu can repeat the same href on every page.
+    // Normalize each commonly repeated href once; bound extra state for
+    // reports with mostly unique URLs.
+    std::unordered_map<std::string_view, Destination> normalized;
+    constexpr size_t normalization_limit = 8192;
+    const auto add = [&](const string& source, const Value& destination, std::set<std::string_view>*& outgoing) {
+        const char* begin;
+        const char* end;
+        if (source.empty() || !destination.getString(&begin, &end)) return;
+        const std::string_view raw(begin, static_cast<size_t>(end - begin));
+        auto normalize = [&] {
+            auto target = parse_url(string(raw));
+            return target && target->origin == origin ? std::move(target->absolute) : string();
+        };
+        auto found = normalized.find(raw);
+        Destination one_use;
+        if (found == normalized.end()) {
+            if (normalized.size() < normalization_limit)
+                found = normalized.emplace(raw, Destination{normalize()}).first;
+            else one_use.canonical = normalize();
+        }
+        auto& next = found != normalized.end() ? found->second : one_use;
+        if (next.key) {
+            if (*next.key == source) return;
+        } else {
+            if (next.canonical.empty() || next.canonical == source) return;
+            next.key = &rows.try_emplace(std::move(next.canonical)).first->first;
+        }
+        if (!outgoing) outgoing = &links[rows.try_emplace(source).first->first];
+        outgoing->insert(*next.key);
     };
     for (const auto& entry : report.diagnostics["crawl_edges"]) {
         if (!entry.isArray() || entry.empty() || !entry[0].isString()) continue;
         const auto source = entry[0].asString();
-        for (Json::ArrayIndex i = 1; i < entry.size(); ++i) add(source, entry[i]);
+        std::set<std::string_view>* outgoing = nullptr;
+        for (Json::ArrayIndex i = 1; i < entry.size(); ++i) add(source, entry[i], outgoing);
     }
-    for (const auto& page : report.pages)
-        for (const auto& value : page["outlinks"]) add(page["url"].asString(), value);
-    for (const auto& page : report.browsers)
-        for (const auto& value : page["crawler_links"]) add(page["url"].asString(), value);
-    for (const auto& [source, destinations] : links) {
-        auto& outgoing = rows[source]["outlinks"];
-        for (const auto& destination : destinations) {
-            outgoing.append(destination);
-            rows[destination]["inlinks"].append(source);
+    const auto add_pages = [&](const Value& pages, const char* key) {
+        for (const auto& page : pages) {
+            const auto source = page["url"].asString();
+            std::set<std::string_view>* outgoing = nullptr;
+            for (const auto& value : page[key]) add(source, value, outgoing);
         }
-    }
-
-    Value model(Json::arrayValue);
-    std::set<string> urls;
-    const auto& changes = report.baseline["page_changes"];
-    for (auto& [url,row] : rows) {
-        urls.insert(url);
-        if (changes.isObject() && changes.isMember(url)) row["changes"] = changes[url];
-        auto& item = model.append(Value(Json::arrayValue));
-        item.append(url);
-        item.append(std::move(row));
+    };
+    add_pages(report.pages, "outlinks");
+    add_pages(report.browsers, "crawler_links");
+    normalized.clear();
+    // Both endpoints are in the same inventory. Encode each edge with an
+    // integer row ID instead of repeating long URLs twice per edge.
+    if (!links.empty()) {
+        struct RowIndex { Json::ArrayIndex id; Value* row; };
+        std::unordered_map<std::string_view, RowIndex> ids;
+        ids.reserve(rows.size());
+        for (auto& [url,row] : rows) {
+            const auto next = static_cast<Json::ArrayIndex>(ids.size());
+            ids.emplace(url, RowIndex{next, &row});
+        }
+        for (const auto& [source, destinations] : links) {
+            const auto& from = ids.at(source);
+            auto& outgoing = (*from.row)["outlinks"];
+            for (const auto& destination : destinations) {
+                const auto& to = ids.at(destination);
+                outgoing.append(to.id);
+                (*to.row)["inlinks"].append(from.id);
+            }
+        }
+        links.clear();
     }
     Json::StreamWriterBuilder writer;
     writer["indentation"] = "";
     writer["emitUTF8"] = true;
+    writer["commentStyle"] = "None";
+    // JSON in a data script is not HTML entity decoded. Escaping all raw
+    // '<' prevents an input string ending the script or entering HTML's
+    // script-comment state. Stream JSON directly to the report output.
+    class ScriptData final : public std::streambuf {
+        std::ostream& out;
+        std::streamsize xsputn(const char* data, std::streamsize size) override {
+            std::string_view pending(data, static_cast<size_t>(size));
+            while (!pending.empty()) {
+                const auto mark = pending.find('<');
+                const auto prefix = mark == pending.npos ? pending.size() : mark;
+                out.write(pending.data(), static_cast<std::streamsize>(prefix));
+                if (mark == pending.npos) break;
+                out << "\\u003c";
+                pending.remove_prefix(mark + 1);
+            }
+            return size;
+        }
+        int_type overflow(int_type value) override {
+            if (!traits_type::eq_int_type(value, traits_type::eof())) {
+                const char ch = traits_type::to_char_type(value);
+                xsputn(&ch, 1);
+            }
+            return traits_type::not_eof(value);
+        }
+    public:
+        explicit ScriptData(std::ostream& target) : out(target) {}
+    };
     out << R"HTML(<section id=site-explorer>
 <h2>Site Explorer</h2>
 
@@ -65,9 +139,23 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
 <dialog id=page-detail aria-labelledby=page-heading>
 <button type=button id=page-close>Close</button><h3 id=page-heading></h3>
 <dl id=page-fields></dl><div id=page-sections></div>
-</dialog><textarea id=page-model hidden readonly aria-label="Page inventory">)HTML"
-        << text_ops::escape_html(Json::writeString(writer, model))
-        << R"HTML(</textarea>)HTML";
+</dialog><script id=page-model type=application/json>[)HTML";
+    std::set<string> urls;
+    const auto& changes = report.baseline["page_changes"];
+    ScriptData buffer(out);
+    std::ostream json(&buffer);
+    json.exceptions(std::ios::badbit | std::ios::failbit);
+    const std::unique_ptr<Json::StreamWriter> stream(writer.newStreamWriter());
+    for (auto& [url,row] : rows) {
+        if (!urls.empty()) json << ',';
+        urls.insert(url);
+        if (changes.isObject() && changes.isMember(url)) row["changes"] = changes[url];
+        Value item(Json::arrayValue);
+        item.append(url);
+        item.append(std::move(row));
+        stream->write(item, &json);
+    }
+    out << "]</script>";
     const auto& date = report.diagnostics["search_console"]["analytics"];
     if (date["start_date"].isString() && date["end_date"].isString())
         out << "<p>Search Console dates " << text_ops::escape_html(date["start_date"].asString()) << " to "
@@ -76,7 +164,7 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
 (() => {
     const byId = id => document.getElementById(id);
     const model = byId('page-model');
-    const pages = JSON.parse(model.value);
+    const pages = JSON.parse(model.textContent);
     model.remove();
     const byUrl = new Map(pages);
     window.auditPageMatches=query=>pages.filter(([url,row])=>[url,row.title,row.rendered_title]
@@ -137,10 +225,10 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         button.dataset.exploreUrl = url;
         return button;
     }
-    function links(name, urls, limited = false) {
-        if (!urls?.length && !limited) return;
-        urls ||= [];
-        const panel = disclosure(name + ' (' + (limited ? '≥' : '') + urls.length + ')');
+    function links(name, ids, limited = false) {
+        if (!ids?.length && !limited) return;
+        ids ||= [];
+        const panel = disclosure(name + ' (' + (limited ? '≥' : '') + ids.length + ')');
         if (limited) panel.append(make('p','Partial link capture. Scan this page directly for another sample.'));
         panel.addEventListener('toggle', () => {
             if (!panel.open || panel.dataset.loaded) return;
@@ -148,13 +236,14 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
             let index = 0;
             const list = make('ul'), more = make('button','Show more');
             const batch = () => {
-                for (const url of urls.slice(index, index + 100)) {
+                for (const id of ids.slice(index, index + 100)) {
+                    const url = pages[id][0];
                     const item = make('li');
-                    item.append(byUrl.has(url) ? inspectButton(url) : make('span',url));
+                    item.append(inspectButton(url));
                     list.append(item);
                 }
                 index += 100;
-                more.hidden = index >= urls.length;
+                more.hidden = index >= ids.length;
                 if (more.hidden && document.activeElement === more) panel.firstElementChild.focus();
             };
             more.type = 'button';

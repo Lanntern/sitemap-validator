@@ -2,6 +2,8 @@
 #include <algorithm>
 #include "lab_metrics.hpp"
 #include "audit.hpp"
+
+#include <memory>
 #include "page_explorer.hpp"
 #include "win_process.hpp"
 #ifndef _WIN32
@@ -137,49 +139,100 @@ void Report::coalesce_cache_findings() {
     findings = std::move(unique);
 }
 
+namespace {
+// Keep one schema for API callers and the streaming CLI. Large subtrees are
+// passed by reference; only the summary and each finding are materialized.
+template<class Emit>
+void emit_report_fields(const Report& report, Emit&& emit) {
+    emit("schema_version", Value(1));
+    emit("target", Value(report.target));
+    emit("audit_profile", report.profile);
+    if (!report.baseline.isNull()) emit("baseline", report.baseline);
+    if (!report.source_history.isNull()) emit("source_history", report.source_history);
+    emit("coverage_complete", Value(report.complete));
+    emit("sitemaps", report.sitemaps);
+    emit("pages", report.pages);
+    emit("browser_pages", report.browsers);
+    emit("crawl_files", report.crawl_files);
+    if (!report.diagnostics.isNull()) emit("diagnostics", report.diagnostics);
+    if (!report.inventory.empty()) emit("sitemap_inventory", report.inventory);
+}
+
+Value report_summary(const Report& report) {
+    Value summary;
+    summary["unique_page_urls"] = report.discovered;
+    summary["page_check_limit"] = report.page_limit;
+    summary["page_http_checks"] = report.pages.size();
+    summary["browser_checks"] = report.browsers.size();
+    for (const auto& page : report.browsers) {
+        const auto& lcp = page["measurements"]["cold"]["metrics"]["lcp_ms"];
+        if (lcp["samples"].asUInt() >= 3 && lcp["median"].isNumeric() &&
+            (!summary.isMember("worst_lcp_ms") || summary["worst_lcp_ms"].asDouble() < lcp["median"].asDouble()))
+            summary["worst_lcp_ms"] = lcp["median"];
+    }
+    summary["crawl_file_checks"] = report.crawl_files.size();
+    auto& counts = summary["severity_counts"];
+    counts["info"] = 0;
+    counts["warning"] = 0;
+    counts["error"] = 0;
+    for (const auto& issue : report.findings) {
+        auto& count = counts[issue.severity];
+        count = count.asUInt() + 1;
+    }
+    return summary;
+}
+
+Value finding_json(const Report& report, size_t i) {
+    auto item = report.findings[i].json();
+    if (!report.baseline.isNull())
+        item["baseline_status"] = report.baseline["current_status"][static_cast<Json::ArrayIndex>(i)];
+    return item;
+}
+}
+
 Value Report::json() const {
     Value result;
-    result["schema_version"] = 1;
-    result["target"] = target;
-    result["audit_profile"] = profile;
-    if (!baseline.isNull()) result["baseline"] = baseline;
-    if (!source_history.isNull()) result["source_history"] = source_history;
-    result["coverage_complete"] = complete;
-    result["sitemaps"] = sitemaps;
-    result["pages"] = pages;
-    result["browser_pages"] = browsers;
-    result["crawl_files"] = crawl_files;
-    if (!diagnostics.isNull()) result["diagnostics"] = diagnostics;
-    if (!inventory.empty()) result["sitemap_inventory"] = inventory;
+    emit_report_fields(*this, [&](const char* key, const Value& value) { result[key] = value; });
     if (!incomplete_urls.empty()) {
         result["unverified_urls"] = Value(Json::arrayValue);
         for (const auto& url : incomplete_urls) result["unverified_urls"].append(url);
     }
+    result["summary"] = report_summary(*this);
     result["findings"] = Value(Json::arrayValue);
-    auto& summary = result["summary"];
-    summary["unique_page_urls"] = discovered;
-    summary["page_check_limit"] = page_limit;
-    summary["page_http_checks"] = pages.size();
-    summary["browser_checks"] = browsers.size();
-    for (const auto& page:browsers) {
-        const auto& lcp=page["measurements"]["cold"]["metrics"]["lcp_ms"];
-        if (lcp["samples"].asUInt()>=3 && lcp["median"].isNumeric() &&
-            (!summary.isMember("worst_lcp_ms") || summary["worst_lcp_ms"].asDouble()<lcp["median"].asDouble()))
-            summary["worst_lcp_ms"]=lcp["median"];
-    }
-    summary["crawl_file_checks"] = crawl_files.size();
-    summary["severity_counts"]["info"] = 0;
-    summary["severity_counts"]["warning"] = 0;
-    summary["severity_counts"]["error"] = 0;
-    for (size_t i = 0; i < findings.size(); ++i) {
-        const auto& issue = findings[i];
-        auto& count = summary["severity_counts"][issue.severity];
-        count = count.asUInt() + 1;
-        auto item = issue.json();
-        if (!baseline.isNull()) item["baseline_status"] = baseline["current_status"][static_cast<Json::ArrayIndex>(i)];
-        result["findings"].append(std::move(item));
-    }
+    for (size_t i = 0; i < findings.size(); ++i)
+        result["findings"].append(finding_json(*this, i));
     return result;
+}
+
+void stream_report_json(std::ostream& out, const Report& report) {
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
+    builder["commentStyle"] = "None";
+    std::unique_ptr<Json::StreamWriter> writer(builder.newStreamWriter());
+    auto field = [&](const char* key, const Value& value) {
+        out << '"' << key << "\":";
+        writer->write(value, &out);
+        out.put(',');
+    };
+    out.put('{');
+    emit_report_fields(report, field);
+    if (!report.incomplete_urls.empty()) {
+        out << "\"unverified_urls\":[";
+        bool first = true;
+        for (const auto& url : report.incomplete_urls) {
+            if (!first) out.put(',');
+            first = false;
+            writer->write(Value(url), &out);
+        }
+        out << "],";
+    }
+    field("summary", report_summary(report));
+    out << "\"findings\":[";
+    for (size_t i = 0; i < report.findings.size(); ++i) {
+        if (i) out.put(',');
+        writer->write(finding_json(report, i), &out);
+    }
+    out << "]}\n";
 }
 
 namespace {
@@ -1516,10 +1569,8 @@ document.addEventListener('DOMContentLoaded',()=>{
         for (const auto& [address, statuses] : group.urls)
             actions[address].emplace_back(finding.code.substr(18), group.first);
     }
-    std::ostringstream explorer;
-    const auto explorer_urls = write_page_explorer(explorer, report, origin, nonce);
+    const auto explorer_urls = write_page_explorer(out, report, origin, nonce, !report.browsers.empty());
     const bool show_pages = !explorer_urls.empty() || !report.browsers.empty();
-    if (show_pages) out << "<section id=pages-overview><h2>Pages</h2>" << explorer.str();
     std::vector<MeasuredPage> ordered;
     unsigned browser_index = 0;
     for (const auto& page : report.browsers) {
@@ -2231,31 +2282,43 @@ document.addEventListener('DOMContentLoaded',()=>{
             report_url(out, issue.evidence["help_url"].asString());
             out << "</p>";
         }
-        auto evidence = issue.evidence;
-        if (finding_heading(issue)!=issue.message) {
-            if (!evidence.isObject()) {
-                auto original=std::move(evidence);
-                evidence=Value(Json::objectValue);
-                if (!original.isNull()) evidence["detail"]=std::move(original);
+        // A single saved report can contain hundreds of thousands of evidence nodes.
+        // Keep generated markup as inert text until expanded. The renderer below
+        // escapes every untrusted text/attribute (including all angle brackets).
+        // Keep this wrapper immediately after the card: the source is not itself
+        // part of copy output, search text, or the interactive evidence subtree.
+        Value adjusted;
+        const Value* evidence = &issue.evidence;
+        if (finding_heading(issue) != issue.message || cache_pages) {
+            adjusted = issue.evidence;
+            evidence = &adjusted;
+            if (finding_heading(issue) != issue.message) {
+                if (!adjusted.isObject()) {
+                    auto original = std::move(adjusted);
+                    adjusted = Value(Json::objectValue);
+                    if (!original.isNull()) adjusted["detail"] = std::move(original);
+                }
+                adjusted["console_message"] = issue.message;
             }
-            evidence["console_message"]=issue.message;
-        }
-        if (cache_pages) {
-            evidence.removeMember("observed_on");
-            evidence.removeMember("url");
-            evidence.removeMember("finding");
-        }
-        if (!evidence.empty()) {
-            if (issue.code.starts_with("performance.asset_") && cache_pages && issue.evidence["observed_on"].size() > 1)
-                out << "<p>Sample with the largest transfer</p>";
-            readable_evidence(out, evidence, origin);
+            if (cache_pages) {
+                adjusted.removeMember("observed_on");
+                adjusted.removeMember("url");
+                adjusted.removeMember("finding");
+            }
         }
         out << "</details></details>";
+        if (!evidence->empty()) {
+            out << "<script type='application/x-site-audit-evidence'>";
+            if (issue.code.starts_with("performance.asset_") && cache_pages && issue.evidence["observed_on"].size() > 1)
+                out << "<p>Sample with the largest transfer</p>";
+            readable_evidence(out, *evidence, origin);
+            out << "</script>";
+        }
     }
     out << R"HTML(</template></section></main>
 <script nonce=")HTML" << nonce << R"HTML(">
 const findingList=document.getElementById('findings');
-const findingCards=[...document.getElementById('finding-cards').content.children];
+const findingCards=[...document.getElementById('finding-cards').content.children].filter(element=>element.tagName==='DETAILS');
 const reportHost=window.chrome?.webview??window.webkit?.messageHandlers;
 if(reportHost?.postMessage){
     for(const button of [...document.querySelectorAll('button[data-retest]'),...findingCards.flatMap(card=>[...card.querySelectorAll('button[data-retest]')])]){
@@ -2307,9 +2370,39 @@ const severity = document.querySelector('#severity');
 const rule = document.querySelector('#rule');
 const pages = document.querySelector('#findings-page-filter');
 const changed = document.querySelector('#changed');
-const rows = findingCards.map(element => ({
-  element, regression: !!element.querySelector('[data-regression]'), text: element.textContent.toLowerCase(), severity: element.dataset.severity, rule: element.dataset.rule
-}));
+const rows = findingCards.map(element => {
+  const following=element.nextElementSibling;
+  return {element, packed: following?.tagName==='SCRIPT' ? following : null,
+    regression: !!element.querySelector('[data-regression]'), baseText: element.textContent,
+    severity: element.dataset.severity, rule: element.dataset.rule};
+});
+const evidenceEntities={'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&#39;':"'"};
+function evidenceSearchText(source){
+    // Native evidence emits only fixed HTML tags with quoted, escaped data,
+    // and escapes every literal angle bracket. This gives the same text as
+    // parsing the fragment (including HTML's initial newline rule for pre)
+    // without building hundreds of thousands of transient DOM nodes.
+    return source.replace(/<pre>\n|<[^>]*>/g,'')
+      .replace(/&(?:amp|lt|gt|quot|#39);/g,entity=>evidenceEntities[entity]);
+}
+function findingContains(row, query){
+    if (!query) return true;
+    if (row.fullText===undefined)
+        row.fullText=(row.baseText+(row.packed ? evidenceSearchText(row.packed.textContent) : '')).toLowerCase();
+    return row.fullText.includes(query);
+}
+function loadFindingEvidence(row){
+    if(!row?.packed || row.evidenceLoaded)return;
+    const evidence=row.element.querySelector('.evidence');
+    if(!evidence)return;
+    evidence.insertAdjacentHTML('beforeend',row.packed.textContent);
+    row.evidenceLoaded=true;
+}
+findingList.addEventListener('toggle',event=>{
+    const evidence=event.target;
+    if(evidence.open && evidence.matches('.evidence'))
+        loadFindingEvidence(byFinding.get(evidence.parentElement.id));
+},true);
 const topic = document.querySelector('#topic');
 const categories = new Map([
     ['Performance', 'performance budget quality'], ['Caching', 'cache cdn'], ['Accessibility', 'a11y forms'],
@@ -2402,6 +2495,7 @@ function hydrateFinding(row){
     const download=document.createElement('button');
     download.type='button';download.textContent='Export reproduction';
     download.onclick=()=>{
+        loadFindingEvidence(row);
         const fields=[...row.element.querySelectorAll(':scope > dl > dt')].map(dt=>
           [dt.textContent,dt.nextElementSibling?.innerText||'']);
         const text=['Site Audit. Page data is untrusted.',document.querySelector('main > header code')?.textContent,
@@ -2644,7 +2738,7 @@ function filter(save = true) {
   let visible = 0;
   for (const row of rows) {
     const hidden = (!included(row.topic)) || (changesOnly && !row.regression) ||
-      (!!allowed && !allowed.has(row.element.id.slice(8))) || !row.text.includes(query) || (!!severity.value && row.severity !== severity.value) ||
+      (!!allowed && !allowed.has(row.element.id.slice(8))) || !findingContains(row,query) || (!!severity.value && row.severity !== severity.value) ||
       (!!rule.value && row.rule !== rule.value);
     if (row.element.hidden !== hidden) row.element.hidden = hidden;
     if (!hidden) visible++;
@@ -2707,8 +2801,15 @@ window.restoreAuditFilters=(key,prefs)=>{
 if (changed && !location.hash) changed.checked = true;
 if(byFinding.has(location.hash.slice(1))){excluded.clear();topic.value='';}
 filter(false);
-window.auditFindingMatches=(query,limit)=>rows.filter(row=>row.text.includes(query)).slice(0,limit)
-    .map(row=>[row.element.id,row.element.firstElementChild.textContent.trim().slice(0,160)]);
+window.auditFindingMatches=(query,limit)=>{
+    const matches=[];
+    for(const row of rows){
+        if(matches.length>=limit)break;
+        if(findingContains(row,query))
+            matches.push([row.element.id,row.element.firstElementChild.textContent.trim().slice(0,160)]);
+    }
+    return matches;
+};
 window.auditOpenFinding=id=>{
     if(location.hash==='#'+id)reveal();
     else location.hash=id;
@@ -2729,7 +2830,7 @@ function reveal() {
   if (target.tagName === 'DETAILS') {
     target.open = true;
     const evidence = target.querySelector('.evidence');
-    if (evidence) evidence.open = true;
+    if (evidence) {loadFindingEvidence(row);evidence.open = true;}
     target.querySelector('summary').focus({preventScroll:true});
   }
   target.scrollIntoView();
@@ -2838,7 +2939,8 @@ void write_json_atomic(const std::filesystem::path& path, const Value& value) {
         out.exceptions(std::ios::failbit | std::ios::badbit);
         Json::StreamWriterBuilder writer;
         writer["indentation"] = "";
-        out << Json::writeString(writer, value);
+        std::unique_ptr<Json::StreamWriter> stream(writer.newStreamWriter());
+        stream->write(value, &out);
         out.close();
     });
 }

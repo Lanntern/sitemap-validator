@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import unittest
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 
 class FindingsWindowTest(unittest.TestCase):
@@ -22,6 +22,11 @@ class FindingsWindowTest(unittest.TestCase):
             "findings": [{"url": url, "severity": "warning", "code": "seo.fixture",
                           "message": f"Finding {i:03d}"} for i, url in enumerate(urls)],
         }
+        # Exercise evidence-only search and inert markup across a page boundary.
+        # These characters must remain visible text after the lazy HTML parse.
+        literal = '</script><img src=x onerror=alert(1)> & café'
+        report["pages"][0]["outlinks"] = [urls[82]]
+        report["findings"][82]["evidence"] = {"html": literal, "id": "last-card-only"}
         binary = Path(os.environ.get("SITE_AUDIT_BINARY", "build/site-audit")).resolve()
         with tempfile.TemporaryDirectory() as temp, sync_playwright() as pw:
             saved, html = Path(temp) / "report.json", Path(temp) / "report.html"
@@ -40,6 +45,15 @@ class FindingsWindowTest(unittest.TestCase):
                 self.assertIn("41–80", page.locator("#finding-range").inner_text())
                 page.locator("#search").fill("Finding 082")
                 self.assertEqual(cards.count(), 1)
+                page.locator("#search").fill("LAST-CARD-ONLY")
+                self.assertEqual(cards.count(), 1)
+                self.assertEqual(cards.first.get_attribute("id"), "finding-82")
+                self.assertEqual(cards.locator(".evidence-fields").count(), 0)
+                self.assertEqual(page.evaluate("window.auditFindingMatches('last-card-only', 1)")[0][0], "finding-82")
+                cards.first.locator(":scope > summary").click()
+                cards.locator(".evidence > summary").click()
+                expect(cards.locator(".evidence pre")).to_have_text(literal)
+                self.assertEqual(cards.locator(".evidence img").count(), 0)
                 page.locator("#reset").click()
                 page.locator("#more-filters > summary").click()
                 page.locator("#findings-page-filter").select_option(index=1)
@@ -47,6 +61,11 @@ class FindingsWindowTest(unittest.TestCase):
                 self.assertEqual(page.locator("#site-explorer #page-filter").input_value(), "all")
                 page.evaluate("location.hash='finding-82'")
                 page.locator("#finding-82[open]").wait_for()
+                page.locator("#site-explorer #page-rows button").first.click()
+                page.locator("#page-detail summary").filter(has_text="Outlinks").click()
+                page.get_by_role("button", name=urls[82], exact=True).last.click()
+                self.assertEqual(page.locator("#page-heading").inner_text(), urls[82])
+                page.locator("#page-close").click()
                 page.evaluate("window.auditJump()")
                 page.locator('input[aria-label="Search report"]').fill("page-082")
                 page.locator('dialog[open] button').first.click()

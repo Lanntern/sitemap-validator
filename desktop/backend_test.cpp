@@ -31,10 +31,10 @@ int main() {
         check(archive::restore(dir)==sample);
     }
     auto key=read_json(first/"archive.json")["chunks"][0].asString();
-    check(fs::equivalent(first/"chunks"/key,second/"chunks"/key));
+    check(fs::equivalent(first/"chunks-v2"/key,second/"chunks-v2"/key));
     fs::remove_all(first);
     check(archive::restore(second)==sample);
-    std::ofstream(second/"chunks"/key)<<"corrupt";
+    std::ofstream(second/"chunks-v2"/key)<<"corrupt";
     bool rejected=false;
     try { archive::restore(second); } catch (const std::exception&) { rejected=true; }
     check(rejected);

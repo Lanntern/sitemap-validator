@@ -13,7 +13,7 @@ struct ReportArchive: Decodable {
         guard let size = try manifest.resourceValues(forKeys: [.fileSizeKey]).fileSize,
               size <= 8 * 1024 * 1024 else { throw AppError.invalidReport }
         let value = try JSONDecoder().decode(Self.self, from: Data(contentsOf: manifest))
-        guard value.version == 1, (1...maximumBytes).contains(value.size),
+        guard [1, 2].contains(value.version), (1...maximumBytes).contains(value.size),
               !value.chunks.isEmpty, (try? ScanTarget.parse(value.snapshot.target)) != nil
         else { throw AppError.invalidReport }
         return value
