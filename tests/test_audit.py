@@ -1178,8 +1178,8 @@ class AuditTest(unittest.TestCase):
             subprocess.run([BINARY, "report", saved, "--baseline", previous, "--html", html], check=True, timeout=15)
             view = html.read_text(encoding="utf-8")
             self.assertIn("class=priority href='#finding-2'", view)
-            self.assertRegex(view, r"""value='1' data-url="[^"]+" data-ids='0 ' data-changes=''""")
-            self.assertRegex(view, r"""value='2' data-url="[^"]+" data-ids='0 3 ' data-changes='0 3 '""")
+            self.assertRegex(view, r"""value='1' data-ids='0 ' data-changes=''""")
+            self.assertRegex(view, r"""value='2' data-ids='0 3 ' data-changes='0 3 '""")
             self.assertIn("data-page=2>2 issues", view)
             if not os.environ.get("SITE_AUDIT_CHROME"):
                 return
@@ -1728,7 +1728,7 @@ class AuditTest(unittest.TestCase):
             saved.write_text(json.dumps(report), encoding="utf-8")
             subprocess.run([BINARY, "report", saved, "--html", html], check=True, timeout=15)
             rendered = html.read_text(encoding="utf-8")
-            self.assertEqual(rendered.count('data-rule="cache.asset_short_ttl" aria-labelledby=finding-title-'), 1)
+            self.assertEqual(rendered.count('data-rule="cache.asset_short_ttl"><h3'), 1)
             self.assertIn(f'href="{self.base}/tiers/quality"><code>/tiers/quality</code>', rendered)
             self.assertIn("<dt>Crawl status</dt><dd>Incomplete</dd>", rendered)
             self.assertIn("<dt>URLs remaining</dt><dd>36</dd>", rendered)

@@ -331,10 +331,12 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
         field('In sitemap',row.sitemap ? 'Yes' : 'Not observed');
         if (row.title || row.rendered_title) field('Title',row.rendered_title ?? row.title);
         if (row.description || row.rendered_description) field('Meta description',row.rendered_description ?? row.description);
-        const related = make('button','View related findings');
-        related.type = 'button';
-        related.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('audit:page-findings',{detail:{url}})));
-        sections.append(related);
+        if (window.auditHasPageFindings?.(url)) {
+            const related = make('button','View related findings');
+            related.type = 'button';
+            related.addEventListener('click',()=>document.dispatchEvent(new CustomEvent('audit:page-findings',{detail:{url}})));
+            sections.append(related);
+        }
         if (row.final_url !== url) field('Final URL',row.final_url);
         field('Search Console index verdict',row.google_index);
         field('Crawl depth',row.link_depth);
@@ -409,7 +411,10 @@ inline std::set<string> write_page_explorer(std::ostream& out, const Report& rep
     });
     document.addEventListener('click',event => {
         const button = event.target.closest('button[data-explore-url]');
-        if (button) open(button.dataset.exploreUrl,button);
+        if (button) { open(button.dataset.exploreUrl,button); return; }
+        const finding = event.target.closest('button[data-inspect-finding]');
+        const link = finding?.previousElementSibling;
+        if (link?.matches('a[href]')) open(link.getAttribute('href'),finding);
     });
     function update() {
         const term = query.value.toLowerCase().trim();

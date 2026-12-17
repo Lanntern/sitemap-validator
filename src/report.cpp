@@ -2365,12 +2365,16 @@ document.addEventListener('DOMContentLoaded',()=>{
     if (!page_ids.empty()) {
         out << "<label>Page<select id=findings-page-filter><option value=''>All</option>";
         for (const auto& [address, index] : page_ids) {
-            out << "<option value='" << index << "' data-url=\"" << escape(address) << "\" data-ids='";
+            const auto label = visible_address(address, origin);
+            out << "<option value='" << index << "'";
+            if (address != origin + label && address != label)
+                out << " data-url=\"" << escape(address) << "\"";
+            out << " data-ids='";
             for (auto id : by_page.at(address)) out << id << " ";
             out << "' data-changes='";
             if (auto changed = changed_by_page.find(address); changed != changed_by_page.end())
                 for (auto id : changed->second) out << id << " ";
-            out << "'>" << escape(visible_address(address, origin)) << "</option>";
+            out << "'>" << escape(label) << "</option>";
         }
         out << "</select></label>";
     }
@@ -2387,8 +2391,7 @@ document.addEventListener('DOMContentLoaded',()=>{
         const auto& issue = report.findings[i];
         const bool multiple = group.urls.size() > 1;
         out << "<article id=finding-" << i << " data-severity=\"" << escape(issue.severity) << "\" data-rule=\"" << escape(issue.code)
-            << "\" aria-labelledby=finding-title-" << i << "><h3 class=finding-heading tabindex=-1 id=finding-title-" << i
-            << "><span class=tag>" << escape(severity_label(issue.severity)) << "</span> <strong class=finding-title>"
+            << "\"><h3 class=finding-heading><span class=tag>" << escape(severity_label(issue.severity)) << "</span> <strong class=finding-title>"
             << escape(finding_heading(issue));
         if (issue.severity=="near_miss" && issue.evidence.isObject() && issue.evidence["margin"].isNumeric())
             out<<" +"<<display_number(issue.evidence["margin"].asDouble(),issue.code.ends_with("_ms")?2:3)<<(issue.code.ends_with("_ms")?" ms":"");
@@ -2402,8 +2405,8 @@ document.addEventListener('DOMContentLoaded',()=>{
         for (const auto& [address, statuses] : group.urls) {
             out << "<div>";
             report_url(out, address, origin);
-            if (explorer_urls.contains(address))
-                out << " <button type=button data-explore-url=\"" << escape(address) << "\">Inspect page</button>";
+            if (explorer_urls.contains(address) && (address.starts_with("https://") || address.starts_with("http://")))
+                out << " <button type=button data-inspect-finding>Inspect page</button>";
             const auto& traffic = report.diagnostics["search_analytics_pages"][address];
             if (traffic["clicks"].isNumeric()) out << " " << badge(traffic["clicks"].asString() + " organic clicks");
             const auto& files = report.source_history["affected_sources"][address];
@@ -2548,6 +2551,15 @@ const search = document.querySelector('#search');
 const severity = document.querySelector('#severity');
 const rule = document.querySelector('#rule');
 const pages = document.querySelector('#findings-page-filter');
+const findingPageOrigin = (() => {
+    try { return new URL(document.querySelector('main > header code').textContent).origin; }
+    catch { return ''; }
+})();
+const pageOptionsByURL = new Map((pages ? [...pages.options].slice(1) : []).map(option => {
+    const label = option.textContent;
+    return [option.dataset.url || (label.startsWith('/') ? findingPageOrigin + label : label), option];
+}));
+window.auditHasPageFindings = url => pageOptionsByURL.has(url);
 const changed = document.querySelector('#changed');
 const rows = findingCards.map(element => {
   const following=element.nextElementSibling;
@@ -2652,6 +2664,10 @@ copyVisible.onclick=()=>copyRows(copyVisible,matched);
 function hydrateFinding(row){
     if(row.hydrated)return;
     row.hydrated=true;
+    const heading=row.element.firstElementChild;
+    heading.id=row.element.id+'-title';
+    heading.tabIndex=-1;
+    row.element.setAttribute('aria-labelledby',heading.id);
     addPin(row);
     const button=document.createElement('button');
     button.type='button';button.textContent='Copy task';
@@ -3077,7 +3093,7 @@ window.addEventListener('hashchange', () => {
   restore(); filter(false); reveal();
 });
 document.addEventListener('audit:page-findings',event=>{
-  const option=pages&&[...pages.options].find(option=>option.dataset.url===event.detail?.url);
+  const option=pageOptionsByURL.get(event.detail?.url);
   if(!option)return;
   search.value=severity.value=rule.value=topic.value='';
   delete chooser.dataset.custom;
